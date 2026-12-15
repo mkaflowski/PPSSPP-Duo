@@ -21,6 +21,7 @@
 #include "Common/UI/ScreenManager.h"
 #include "Common/Data/Text/Parsers.h"
 #include "Common/StringUtils.h"
+#include "Common/Thread/ThreadUtil.h"
 #include "Common/Net/HTTPClient.h"
 #include "Core/HLE/sceNetAdhoc.h"
 #include "UI/MiscViews.h"
@@ -217,12 +218,12 @@ private:
 };
 
 AdhocServerCompactInfo::AdhocServerCompactInfo(const AdhocServerListEntry &entry, UI::LayoutParams *layoutParams)
-	: UI::LinearLayout(ORIENT_HORIZONTAL, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT, UI::Margins(5.0f, 0.0f))), entry_(entry) {
+	: UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams ? layoutParams : new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT)), entry_(entry) {
 	using namespace UI;
 
 	SetSpacing(5.0f);
 
-	LinearLayout *lines = Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(Margins(5, 5))));
+	LinearLayout *lines = Add(new LinearLayout(ORIENT_VERTICAL));
 	lines->SetSpacing(0.0f);
 	TextView *name = lines->Add(new TextView(entry.name));
 
@@ -234,21 +235,15 @@ AdhocServerCompactInfo::AdhocServerCompactInfo(const AdhocServerListEntry &entry
 
 	lines->Add(new TextView(secondLine))->SetTextSize(TextSize::Small)->SetWordWrap();
 
-	Add(new Spacer(0.0f, new LinearLayoutParams(1.0f, Margins(0.0f, 5.0f))));
+	Add(new Spacer(0.0f, new LinearLayoutParams(1.0f)));
 
 	if (entry.mode == AdhocDataMode::AemuPostoffice) {
-		TextView *relay = Add(new TextView(n->T("Relay"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER, Margins(10.0))));
+		TextView *relay = Add(new TextView(n->T("Relay"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER, Margins(0.0))));
 	}
 
 	Add(new Choice(ImageID("I_FILE_COPY"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)))->OnClick.Add([host = entry_.host](UI::EventParams &) {
 		System_CopyStringToClipboard(host);
 	});
-}
-
-void AdhocServerCompactInfo::Draw(UIContext &dc) {
-	UI::LinearLayout::Draw(dc);
-	// Underline
-	dc.Draw()->DrawImageCenterTexel(dc.GetTheme().whiteImage, bounds_.x, bounds_.y2() - 2, bounds_.x2(), bounds_.y2(), dc.GetTheme().popupTitleStyle.fgColor);
 }
 
 static UI::View *CreateInfoItemWithButton(std::string_view text, ImageID buttonImage, std::function<void(UI::EventParams &)> onClick) {
@@ -318,6 +313,7 @@ void CreateAdhocServerGameList(UI::ViewGroup *content, const std::vector<AdhocGa
 		std::string title = game.name + " - " + ApplySafeSubstitutions(ni->T("players: %1"), game.usercount) + " " + ApplySafeSubstitutions(ni->T("groups: %1"), (int)game.groups.size());
 		CollapsibleSection *gameSection = content->Add(new CollapsibleSection(title));
 		gameSection->Header()->SetUnderline(false);
+		gameSection->SetSpacing(8.0f);
 		for (const AdhocGroup &group : game.groups) {
 			std::string groupName(StripSpaces(group.name));
 			if (groupName.empty()) {
@@ -372,23 +368,18 @@ void AdhocServerInfoScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	auto ni = GetI18NCategory(I18NCat::NETWORKING);
 
-	Margins contentMargins(12, 0);
-
-	parent->Add(new AdhocServerCompactInfo(entry_, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, contentMargins)));
-	parent->Add(new Spacer(5.0f));
+	parent->Add(new AdhocServerCompactInfo(entry_, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
 
 	ScrollView *scroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f));
 	LinearLayout *content = new LinearLayout(ORIENT_VERTICAL);
-	content->SetSpacing(6.0f);
+	content->SetSpacing(12.0f);
 	if (!entry_.ip.empty()) {
 		content->Add(new InfoItem(entry_.ip, ""));
 	}
-	TextView *desc = content->Add(new TextView(entry_.description, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, contentMargins)));
-	desc->SetTextSize(TextSize::Small);
-	desc->SetWordWrap();
+	content->Add(new HintView(entry_.description));
 
-	LinearLayout *buttonStrip = content->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, contentMargins)));
-	buttonStrip->SetSpacing(8);
+	LinearLayout *buttonStrip = content->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	buttonStrip->SetSpacing(12);
 	if (!entry_.web.empty() || !entry_.discord.empty()) {
 		if (!entry_.web.empty()) {
 			buttonStrip->Add(CreateLinkButton(entry_.web));
@@ -405,12 +396,18 @@ void AdhocServerInfoScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		if (!entry_.statusWebUrl.empty()) {
 			buttonStrip->Add(CreateLinkButton(entry_.statusWebUrl, ni->T("Status")));
 		}
-		if (!entry_.statusXmlUrl.empty()) {
-			buttonStrip->Add(CreateLinkButton(entry_.statusXmlUrl, ni->T("Status")));
-		}
+	} else if (statusFailed_) {
+		auto di = GetI18NCategory(I18NCat::DIALOG);
+		content->Add(new NoticeView(NoticeLevel::WARN, di->T("Failed to connect to server, check your internet connection."), ""))->SetWrapText(true);
 	} else {
 		CreateAdhocServerGameList(content, games_, statusRequest_.get() ? true : false);
 	}
+
+	if (buttonStrip->GetNumSubviews() == 0) {
+		// No links for this server.
+		buttonStrip->SetVisibility(V_GONE);
+	}
+	buttonStrip->SetRoundCorners();
 
 	scroll->Add(content);
 	parent->Add(scroll);
@@ -420,8 +417,11 @@ void AdhocServerInfoScreen::update() {
 	UI::PopupScreen::update();
 	if (statusRequest_ && statusRequest_->Done()) {
 		std::string data;
+		statusFailed_ = statusRequest_->Failed();
 		statusRequest_->buffer().TakeAll(&data);
-		if (endsWith(statusRequest_->url(), ".xml")) {
+		if (statusFailed_) {
+			games_.clear();
+		} else if (endsWith(statusRequest_->url(), ".xml")) {
 			games_ = ParseStatusXML(data);
 		} else {
 			games_ = ParseDataJson(data);
@@ -500,16 +500,17 @@ private:
 };
 
 AdhocServerRow::AdhocServerRow(std::string *editValue, const AdhocServerListEntry &entry, bool showDeleteButton, ScreenManager *screenManager, UI::LayoutParams *layoutParams)
-	: UI::LinearLayout(ORIENT_HORIZONTAL, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT, UI::Margins(5.0f, 0.0f))), value_(editValue), entry_(entry) {
+	: UI::LinearLayout(ORIENT_HORIZONTAL, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT)), value_(editValue), entry_(entry) {
 	using namespace UI;
 
 	SetSpacing(5.0f);
+	SetPadding(Margins(10.0f, 2.0f, 0.0f, 2.0f));
 	// Show as radio button to make it really clear that selection actually is the choice.
 	int number = 0;
 	Add(new ImageView([editValue, host = entry.host]() { return host == *editValue ? ImageID("I_RADIO_SELECTED") : ImageID("I_RADIO_EMPTY"); },
-		new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER, Margins(5, 0, 0, 0))));
+		new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER, Margins(0.0f, 0.0f, 6.0f, 0.0f))));
 
-	LinearLayout *lines = Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(Margins(5, 5))));
+	LinearLayout *lines = Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(Margins(0.0f, 5))));
 	lines->SetSpacing(0.0f);
 	ClickableTextView *name = lines->Add(new ClickableTextView(entry.name));
 	name->SetFocusable(true);
@@ -547,25 +548,23 @@ AdhocServerRow::AdhocServerRow(std::string *editValue, const AdhocServerListEntr
 			e.v = this;
 			screenManager->push(new AdhocServerInfoScreen(copy));
 		});
+		infoButton->SetRoundCorners();
 	}
 }
 
 AdhocServerScreen::AdhocServerScreen(std::string *value, std::string_view title)
 	: UI::PopupScreen(title, T(I18NCat::DIALOG, "OK"), T(I18NCat::DIALOG, "Cancel")), value_(value) {
-	resolver_ = std::thread([](AdhocServerScreen *thiz) {
-		thiz->ResolverThread();
-	}, this);
+	resolver_ = std::make_shared<Resolver>();
+	std::thread(&AdhocServerScreen::ResolverThread, resolver_).detach();
 	editValue_ = *value;
 	AdhocLoadServerList(AdhocLoadListMode::AllSourcesAsync);
 }
 
 AdhocServerScreen::~AdhocServerScreen() {
-	{
-		std::unique_lock<std::mutex> guard(resolverLock_);
-		resolverState_ = ResolverState::QUIT;
-		resolverCond_.notify_one();
-	}
-	resolver_.join();
+	// The thread exits on its own, after any lookup it's in the middle of.
+	std::unique_lock<std::mutex> guard(resolver_->lock);
+	resolver_->state = ResolverState::QUIT;
+	resolver_->cond.notify_one();
 }
 
 void AdhocServerScreen::sendMessage(UIMessage message, const char *value) {
@@ -613,6 +612,9 @@ void AdhocServerScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		localhostEntry.name = "localhost";
 		localhostEntry.host = "localhost";
 		localEntries.push_back(localhostEntry);
+		if (editValue_ == localhostEntry.host) {
+			currentServerFound = true;
+		}
 
 		std::vector<std::string> listIP;
 		net::GetLocalIP4List(listIP);
@@ -697,10 +699,12 @@ void AdhocServerScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		row->SetTag(entry.host);
 	};
 
-	if (!customEntries.empty()) {
+	// The current server gets a custom entry if it's in none of the lists.
+	const bool addCurrentServer = !currentServerFound && !editValue_.empty();
+	if (!customEntries.empty() || addCurrentServer) {
 		CollapsibleSection *customSection = innerView->Add(new CollapsibleSection(n->T("Custom server list"), new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
 
-		if (!currentServerFound) {
+		if (addCurrentServer) {
 			// Add the entry to one of the lists.
 			AdhocServerListEntry entry;
 			entry.name = editValue_;
@@ -741,23 +745,34 @@ void AdhocServerScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	progressView_->SetVisibility(UI::V_GONE);
 }
 
-void AdhocServerScreen::ResolverThread() {
-	std::unique_lock<std::mutex> guard(resolverLock_);
+void AdhocServerScreen::ResolverThread(std::shared_ptr<Resolver> resolver) {
+	SetCurrentThreadName("AdhocResolver");
+	std::unique_lock<std::mutex> guard(resolver->lock);
 
-	while (resolverState_ != ResolverState::QUIT) {
-		resolverCond_.wait(guard);
-
-		if (resolverState_ == ResolverState::QUEUED) {
-			resolverState_ = ResolverState::PROGRESS;
-
-			addrinfo *resolved = nullptr;
-			std::string err;
-			toResolveResult_ = net::DNSResolve(toResolve_, "80", &resolved, err);
-			if (resolved)
-				net::DNSResolveFree(resolved);
-
-			resolverState_ = ResolverState::READY;
+	while (true) {
+		resolver->cond.wait(guard, [&] {
+			return resolver->state == ResolverState::QUEUED || resolver->state == ResolverState::QUIT;
+		});
+		if (resolver->state == ResolverState::QUIT) {
+			break;
 		}
+		resolver->state = ResolverState::PROGRESS;
+		const std::string host = resolver->toResolve;
+
+		// Not under the lock, this can block for a long time.
+		guard.unlock();
+		addrinfo *resolved = nullptr;
+		std::string err;
+		const bool result = net::DNSResolve(host, "80", &resolved, err);
+		if (resolved)
+			net::DNSResolveFree(resolved);
+		guard.lock();
+
+		if (resolver->state == ResolverState::QUIT) {
+			break;
+		}
+		resolver->result = result;
+		resolver->state = ResolverState::READY;
 	}
 }
 
@@ -772,12 +787,8 @@ bool AdhocServerScreen::CanComplete(DialogResult result) {
 		return true;
 	}
 
-	// Currently running.
-	if (resolverState_ == ResolverState::PROGRESS)
-		return false;
-
-	std::lock_guard<std::mutex> guard(resolverLock_);
-	switch (resolverState_) {
+	std::lock_guard<std::mutex> guard(resolver_->lock);
+	switch (resolver_->state) {
 	case ResolverState::PROGRESS:
 	case ResolverState::QUIT:
 		return false;
@@ -787,12 +798,12 @@ bool AdhocServerScreen::CanComplete(DialogResult result) {
 		break;
 
 	case ResolverState::READY:
-		if (toResolve_ == value) {
+		if (resolver_->toResolve == value) {
 			// Reset the state, nothing there now.
-			resolverState_ = ResolverState::WAITING;
-			toResolve_.clear();
+			resolver_->state = ResolverState::WAITING;
+			resolver_->toResolve.clear();
 			lastResolved_ = value;
-			lastResolvedResult_ = toResolveResult_;
+			lastResolvedResult_ = resolver_->result;
 
 			if (lastResolvedResult_) {
 				progressView_->SetVisibility(UI::V_GONE);
@@ -808,9 +819,9 @@ bool AdhocServerScreen::CanComplete(DialogResult result) {
 		break;
 	}
 
-	resolverState_ = ResolverState::QUEUED;
-	toResolve_ = value;
-	resolverCond_.notify_one();
+	resolver_->state = ResolverState::QUEUED;
+	resolver_->toResolve = value;
+	resolver_->cond.notify_one();
 
 	progressView_->SetText(n->T("Validating address..."));
 	progressView_->SetLevel(NoticeLevel::INFO);
@@ -867,7 +878,8 @@ void AskToEditCurrentServer(int requestToken, ScreenManager *screenManager) {
 		});
 		return;
 	}
-	static std::string editText = g_Config.sProAdhocServer;
+	static std::string editText;
+	editText = g_Config.sProAdhocServer;
 	TextEditPopupScreen *popupScreen = new TextEditPopupScreen(&editText, editText, n->T("Ad hoc server address"), 256);
 	if (System_GetPropertyBool(SYSPROP_KEYBOARD_IS_SOFT)) {
 		popupScreen->SetAlignTop(true);

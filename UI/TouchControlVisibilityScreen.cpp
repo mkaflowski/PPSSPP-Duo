@@ -60,10 +60,19 @@ void TouchControlVisibilityScreen::CreateContextMenu(UI::ViewGroup *parent) {
 	Choice *toggleAll = parent->Add(new Choice(di->T("Toggle All")));
 	toggleAll->OnClick.Add([this](UI::EventParams &e) {
 		// TODO: Is this a meaningful operation to support?
-		for (auto toggle : toggles_) {
-			*toggle.show = nextToggleAll_;
+		// Shows them all, unless they all are already. Pause is left alone where it can't be hidden.
+		const bool lockedPause = !System_GetPropertyBool(SYSPROP_HAS_BACK_BUTTON);
+		bool allShown = true;
+		for (const auto &toggle : toggles_) {
+			if (!(lockedPause && toggle.key == "Pause") && !*toggle.show) {
+				allShown = false;
+			}
 		}
-		nextToggleAll_ = !nextToggleAll_;
+		for (const auto &toggle : toggles_) {
+			if (!(lockedPause && toggle.key == "Pause")) {
+				*toggle.show = !allShown;
+			}
+		}
 	});
 }
 
@@ -92,6 +101,7 @@ void TouchControlVisibilityScreen::CreateDialogViews(UI::ViewGroup *parent) {
 	toggles_.push_back({ "R", &touch.touchRKey.show, ImageID("I_R"), nullptr });
 	toggles_.push_back({ "Start", &touch.touchStartKey.show, ImageID("I_START"), nullptr });
 	toggles_.push_back({ "Select", &touch.touchSelectKey.show, ImageID("I_SELECT"), nullptr });
+	toggles_.push_back({ "Home", &touch.touchHomeKey.show, ImageID("I_HOME"), nullptr });
 	toggles_.push_back({ "Dpad", &touch.touchDpad.show, ImageID::invalid(), nullptr });
 	toggles_.push_back({ "Analog Stick", &touch.touchAnalogStick.show, ImageID::invalid(), nullptr });
 	toggles_.push_back({ "Right Analog Stick", &touch.touchRightAnalogStick.show, ImageID::invalid(), [=](EventParams &e) {
@@ -122,7 +132,7 @@ void TouchControlVisibilityScreen::CreateDialogViews(UI::ViewGroup *parent) {
 			char translated[256];
 			int i = 0;
 			if (sscanf(toggle.key.c_str(), "Custom %d", &i) == 1) {
-				snprintf(translated, sizeof(translated), mc->T_cstr("Custom %d"), i);
+				truncate_cpy(translated, sizeof(translated), ApplySafeSubstitutions(mc->T("Custom %1"), i).c_str());
 			} else {
 				truncate_cpy(translated, sizeof(translated), mc->T(toggle.key));
 			}

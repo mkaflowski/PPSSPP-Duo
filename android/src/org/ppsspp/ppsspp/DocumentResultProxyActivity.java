@@ -23,7 +23,12 @@ public class DocumentResultProxyActivity extends AppCompatActivity {
 			returnIntent.putExtra("result_path", resultPath);
 		}
 		returnIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-		startActivity(returnIntent);
+		try {
+			startActivity(returnIntent);
+		} catch (RuntimeException e) {
+			// Seen in the wild: ActivityNotFoundException, and a NullPointerException thrown inside system_server.
+			Log.e(TAG, "DocumentResultProxy: Couldn't return to PpssppActivity: " + e);
+		}
 		finish();
 	}
 
@@ -52,19 +57,29 @@ public class DocumentResultProxyActivity extends AppCompatActivity {
 
 					if (uri != null) {
 						Log.i(TAG, "DocumentResultProxy: Selected URI: " + uri);
+						final boolean isTree = pickerIntent != null && Intent.ACTION_OPEN_DOCUMENT_TREE.equals(pickerIntent.getAction());
+						// A created document gets written to after the picker is gone.
+						final boolean isCreate = pickerIntent != null && Intent.ACTION_CREATE_DOCUMENT.equals(pickerIntent.getAction());
 						try {
-							if (pickerIntent != null && Intent.ACTION_OPEN_DOCUMENT_TREE.equals(pickerIntent.getAction())) {
+							if (isTree || isCreate) {
 								getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+							} else {
+								getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+							}
+						} catch (Exception e) {
+							Log.w(TAG, "DocumentResultProxy: Exception taking the URI permission: " + e);
+						}
+						// Even without a persistable grant, native needs the document URI, not the bare tree URI.
+						if (isTree) {
+							try {
 								DocumentFile documentFile = DocumentFile.fromTreeUri(this, uri);
 								if (documentFile != null) {
 									uri = documentFile.getUri();
 									Log.i(TAG, "DocumentResultProxy: DocumentFile URI: " + uri);
 								}
-							} else {
-								getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+							} catch (Exception e) {
+								Log.w(TAG, "DocumentResultProxy: Exception getting DocumentFile: " + e);
 							}
-						} catch (Exception e) {
-							Log.w(TAG, "DocumentResultProxy: Exception getting permissions or DocumentFile: " + e);
 						}
 						resultPath = uri.toString();
 					} else {

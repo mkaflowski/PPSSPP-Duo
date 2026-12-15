@@ -211,6 +211,7 @@ namespace MainWindow {
 		TranslateMenuItem(menu, ID_FILE_LOAD);
 		TranslateMenuItem(menu, ID_FILE_LOAD_DIR);
 		TranslateMenuItem(menu, ID_FILE_LOAD_MEMSTICK);
+		TranslateMenuItem(menu, ID_FILE_LOAD_VSH);
 		TranslateMenuItem(menu, ID_FILE_OPEN_NEW_INSTANCE);
 		TranslateMenuItem(menu, ID_FILE_MEMSTICK);
 		TranslateMenuItem(menu, ID_FILE_SAVESTATE_SLOT_MENU, useDefHotkey(VIRTKEY_NEXT_SLOT) ? L"\tF3" : L"");
@@ -245,6 +246,7 @@ namespace MainWindow {
 		TranslateMenuItem(menu, ID_DEBUG_SAVEFRAMEDUMP);
 		TranslateMenuItem(menu, ID_DEBUG_SHOWDEBUGSTATISTICS);
 		TranslateMenuItem(menu, ID_DEBUG_RESTARTGRAPHICS);
+		TranslateMenuItem(menu, ID_DEBUG_IMDEBUGGER);
 		TranslateMenuItem(menu, ID_DEBUG_DISASSEMBLY, g_Config.bSystemControls ? L"\tCtrl+D" : L"");
 		TranslateMenuItem(menu, ID_DEBUG_GEDEBUGGER, g_Config.bSystemControls ? L"\tCtrl+G" : L"");
 		TranslateMenuItem(menu, ID_DEBUG_EXTRACTFILE);
@@ -263,7 +265,6 @@ namespace MainWindow {
 
 		// Movie menu
 		TranslateMenuItem(menu, ID_FILE_DUMPFRAMES);
-		TranslateMenuItem(menu, ID_FILE_USEFFV1);
 		TranslateMenuItem(menu, ID_FILE_DUMP_VIDEO_OUTPUT);
 		TranslateMenuItem(menu, ID_FILE_DUMPAUDIO);
 
@@ -282,7 +283,7 @@ namespace MainWindow {
 
 		TranslateMenuItem(menu, ID_OPTIONS_RENDERMODE_MENU);
 		TranslateMenuItem(menu, ID_OPTIONS_SKIP_BUFFER_EFFECTS);
-		TranslateMenuItem(menu, ID_OPTIONS_FRAMESKIP_MENU, g_Config.bSystemControls ? L"\tF7" : L"");
+		TranslateMenuItem(menu, ID_OPTIONS_FRAMESKIP_MENU);
 		TranslateMenuItem(menu, ID_OPTIONS_FRAMESKIP_AUTO);
 		TranslateMenuItem(menu, ID_OPTIONS_FRAMESKIP_0);
 		// Skip frameskipping 1-8..
@@ -303,7 +304,6 @@ namespace MainWindow {
 		TranslateMenuItem(menu, ID_TEXTURESCALING_BICUBIC);
 		TranslateMenuItem(menu, ID_TEXTURESCALING_HYBRID_BICUBIC);
 		TranslateMenuItem(menu, ID_TEXTURESCALING_DEPOSTERIZE);
-		TranslateMenuItem(menu, ID_OPTIONS_HARDWARETRANSFORM);
 		TranslateMenuItem(menu, ID_EMULATION_SOUND);
 		TranslateMenuItem(menu, ID_EMULATION_CHEATS, g_Config.bSystemControls ? L"\tCtrl+T" : L"");
 		TranslateMenuItem(menu, ID_EMULATION_CHAT, g_Config.bSystemControls ? L"\tCtrl+C" : L"");
@@ -388,8 +388,8 @@ namespace MainWindow {
 	}
 
 	static void UmdSwitchAction(RequesterToken token) {
-		auto mm = GetI18NCategory(I18NCat::MAINMENU);
-		System_BrowseForFile(token, mm->T("Switch UMD"), BrowseFileType::BOOTABLE, [](std::string_view value, int) {
+		auto des = GetI18NCategory(I18NCat::DESKTOPUI);
+		System_BrowseForFile(token, des->T("Switch UMD"), BrowseFileType::BOOTABLE, [](std::string_view value, int) {
 			// This is safe because the callback runs on the emu thread.
 			__UmdReplace(Path(value));
 		});
@@ -509,13 +509,13 @@ namespace MainWindow {
 			break;
 
 		case ID_EMULATION_STOP:
-			System_PostUIMessage(UIMessage::REQUEST_GAME_STOP);
+			// The UI asks first, with the same popup as the pause screen's Exit.
+			System_PostUIMessage(UIMessage::REQUEST_GAME_STOP, "confirm");
 			break;
 
 		case ID_EMULATION_RESET:
-			if (MainWindow::ConfirmAction(hWnd, true)) {
-				System_PostUIMessage(UIMessage::REQUEST_GAME_RESET);
-			}
+			// The UI asks first, with the same popup as the pause screen's Reset.
+			System_PostUIMessage(UIMessage::REQUEST_GAME_RESET, "confirm");
 			break;
 
 		case ID_EMULATION_SWITCH_UMD:
@@ -733,15 +733,6 @@ namespace MainWindow {
 			System_PostUIMessage(UIMessage::REQUEST_CLEAR_JIT);
 			break;
 
-		case ID_OPTIONS_HARDWARETRANSFORM:
-			System_RunOnMainThread([]() {
-				auto gr = GetI18NCategory(I18NCat::GRAPHICS);
-				g_Config.bHardwareTransform = !g_Config.bHardwareTransform;
-				System_PostUIMessage(UIMessage::GPU_CONFIG_CHANGED);
-				g_OSD.ShowOnOff(gr->T("Hardware Transform"), g_Config.bHardwareTransform);
-			});
-			break;
-
 		case ID_OPTIONS_DISPLAY_LAYOUT:
 			System_PostUIMessage(UIMessage::SHOW_DISPLAY_LAYOUT_EDITOR);
 			break;
@@ -758,7 +749,7 @@ namespace MainWindow {
 		case ID_OPTIONS_FRAMESKIP_8:    setFrameSkipping(FRAMESKIP_MAX); break;
 
 		case ID_FILE_EXIT:
-			if (MainWindow::ConfirmAction(hWnd, false)) {
+			if (MainWindow::ConfirmExit(hWnd)) {
 				DestroyWindow(hWnd);
 			}
 			break;
@@ -809,6 +800,10 @@ namespace MainWindow {
 		case ID_DEBUG_RESETSYMBOLTABLE:
 			Core_RunOnCPUThread([&] { g_symbolMap->Clear(); });
 			NotifyDebuggerMapLoaded();
+			break;
+
+		case ID_DEBUG_IMDEBUGGER:
+			g_Config.bShowImDebugger = !g_Config.bShowImDebugger;
 			break;
 
 		case ID_DEBUG_DISASSEMBLY:
@@ -975,10 +970,6 @@ namespace MainWindow {
 			g_Config.bDumpFrames = !g_Config.bDumpFrames;
 			break;
 
-		case ID_FILE_USEFFV1:
-			g_Config.bUseFFV1 = !g_Config.bUseFFV1;
-			break;
-
 		case ID_FILE_DUMP_VIDEO_OUTPUT:
 			g_Config.bDumpVideoOutput = !g_Config.bDumpVideoOutput;
 			break;
@@ -1047,8 +1038,8 @@ namespace MainWindow {
 #define CHECKITEM(item,value) 	CheckMenuItem(menu,item,MF_BYCOMMAND | ((value) ? MF_CHECKED : MF_UNCHECKED));
 		CHECKITEM(ID_DEBUG_IGNOREILLEGALREADS, g_Config.bIgnoreBadMemAccess);
 		CHECKITEM(ID_DEBUG_SHOWDEBUGSTATISTICS, (DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::DEBUG_STATS);
-		CHECKITEM(ID_OPTIONS_HARDWARETRANSFORM, g_Config.bHardwareTransform);
 		CHECKITEM(ID_DEBUG_BREAKONLOAD, !g_Config.bAutoRun);
+		CHECKITEM(ID_DEBUG_IMDEBUGGER, g_Config.bShowImDebugger);
 		CHECKITEM(ID_OPTIONS_FRAMESKIP_AUTO, g_Config.bAutoFrameSkip);
 		CHECKITEM(ID_OPTIONS_FRAMESKIP, g_Config.iFrameSkip != FRAMESKIP_OFF);
 		CHECKITEM(ID_OPTIONS_VSYNC, g_Config.bVSync);
@@ -1060,7 +1051,6 @@ namespace MainWindow {
 		CHECKITEM(ID_EMULATION_CHEATS, g_Config.bEnableCheats);
 		CHECKITEM(ID_OPTIONS_IGNOREWINKEY, g_Config.bIgnoreWindowsKey);
 		CHECKITEM(ID_FILE_DUMPFRAMES, g_Config.bDumpFrames);
-		CHECKITEM(ID_FILE_USEFFV1, g_Config.bUseFFV1);
 		CHECKITEM(ID_FILE_DUMP_VIDEO_OUTPUT, g_Config.bDumpVideoOutput);
 		CHECKITEM(ID_FILE_DUMPAUDIO, g_Config.bDumpAudio);
 		CHECKITEM(ID_OPTIONS_SKIP_BUFFER_EFFECTS, g_Config.bSkipBufferEffects);

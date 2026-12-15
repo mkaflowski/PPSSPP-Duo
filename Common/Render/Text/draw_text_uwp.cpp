@@ -14,6 +14,7 @@
 #if defined(_WIN32)
 
 #include <string>
+#include <cmath>
 
 #include <d3d11.h>
 #include <dxgi1_3.h>
@@ -42,13 +43,23 @@ public:
 			fontStyle = DWRITE_FONT_STYLE_ITALIC;
 		}
 
+		std::wstring wFontName = ConvertUTF8ToWString(fontName);
+
+		// A font override from the language ini (like "Microsoft YaHei") is a system font, not one of ours.
+		// A null collection makes DirectWrite use the system font collection.
+		UINT32 familyIndex = 0;
+		BOOL exists = FALSE;
+		if (FAILED(fontCollection->FindFamilyName(wFontName.c_str(), &familyIndex, &exists)) || !exists) {
+			fontCollection = nullptr;
+		}
+
 		HRESULT hr = factory->CreateTextFormat(
-			ConvertUTF8ToWString(fontName).c_str(),
+			wFontName.c_str(),
 			fontCollection,
 			weight,
 			fontStyle,
 			DWRITE_FONT_STRETCH_NORMAL,
-			(float)MulDiv(height, (int)(96.0f * (1.0f / dpiScale)), 72),
+			roundf(height * 96.0f / (72.0f * dpiScale)),  // Same as the GDI drawer.
 			L"en-us",
 			&textFmt
 		);
@@ -190,7 +201,7 @@ TextDrawerUWP::TextDrawerUWP(Draw::DrawContext *draw) : TextDrawer(draw), ctx_(n
 
 		std::string nname = ConvertWStringToUTF8(name);
 
-		NOTICE_LOG(Log::G3D, "Font family: %s", nname.c_str());
+		// INFO_LOG(Log::G3D, "Font family: %s", nname.c_str());
 
 		names->Release();
 		family->Release();
@@ -251,28 +262,23 @@ TextDrawerUWP::~TextDrawerUWP() {
 	delete ctx_;
 }
 
-void TextDrawerUWP::SetOrCreateFont(const FontStyle &style) {
-	auto iter = fontMap_.find(style);
-	if (iter != fontMap_.end()) {
-		fontStyle_ = style;
+void TextDrawerUWP::EnsureFont(const FontStyle &style) {
+	_dbg_assert_(style.sizePts > 0);
+	if (fontMap_.find(style) != fontMap_.end()) {
 		return;
 	}
-
 	fontMap_[style] = std::make_unique<TextDrawerFontContext>(style, dpiScale_, m_dwriteFactory, m_fontCollection);
-	fontStyle_ = style;
 }
 
-void TextDrawerUWP::MeasureStringInternal(std::string_view str, float *w, float *h) {
+void TextDrawerUWP::MeasureStringInternal(const FontStyle &style, std::string_view str, float *w, float *h) {
 	IDWriteTextFormat *format = nullptr;
-	auto iter = fontMap_.find(fontStyle_);
+	auto iter = fontMap_.find(style);
 	if (iter != fontMap_.end()) {
 		format = iter->second->textFmt;
 	}
 	if (!format) return;
 
 	std::wstring wstr = ConvertUTF8ToWString(ReplaceAll(str, "\n", "\r\n"));
-
-	format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 
 	IDWriteTextLayout *layout = nullptr;
 	HRESULT hr = m_dwriteFactory->CreateTextLayout(
@@ -293,7 +299,7 @@ void TextDrawerUWP::MeasureStringInternal(std::string_view str, float *w, float 
 	*h = (int)(metrics.height + 1.0f);
 }
 
-bool TextDrawerUWP::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStringEntry &entry, Draw::DataFormat texFormat, std::string_view str, int align, bool fullColor) {
+bool TextDrawerUWP::DrawStringBitmap(const FontStyle &style, std::vector<uint8_t> &bitmapData, TextStringEntry &entry, Draw::DataFormat texFormat, std::string_view str, int align, bool fullColor) {
 	if (str.empty()) {
 		bitmapData.clear();
 		return false;
@@ -303,7 +309,7 @@ bool TextDrawerUWP::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStrin
 	SIZE size;
 
 	IDWriteTextFormat *format = nullptr;
-	auto iter = fontMap_.find(fontStyle_);
+	auto iter = fontMap_.find(style);
 	if (iter != fontMap_.end()) {
 		format = iter->second->textFmt;
 	}
@@ -311,13 +317,6 @@ bool TextDrawerUWP::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStrin
 		bitmapData.clear();
 		return false;
 	}
-
-	if (align & ALIGN_HCENTER)
-		format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-	else if (align & ALIGN_LEFT)
-		format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-	else if (align & ALIGN_RIGHT)
-		format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
 
 	IDWriteTextLayout *layout = nullptr;
 	HRESULT hr = m_dwriteFactory->CreateTextLayout(
@@ -332,6 +331,16 @@ bool TextDrawerUWP::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStrin
 		bitmapData.clear();
 		return false;
 	}
+
+	// Set on the layout, not on the format, which all strings in this style share.
+	// ALIGN_LEFT is 0, so it's the fallback.
+	DWRITE_TEXT_ALIGNMENT textAlign = DWRITE_TEXT_ALIGNMENT_LEADING;
+	if (align & ALIGN_HCENTER) {
+		textAlign = DWRITE_TEXT_ALIGNMENT_CENTER;
+	} else if (align & ALIGN_RIGHT) {
+		textAlign = DWRITE_TEXT_ALIGNMENT_TRAILING;
+	}
+	layout->SetTextAlignment(textAlign);
 
 	DWRITE_TEXT_METRICS metrics;
 	layout->GetMetrics(&metrics);
@@ -392,7 +401,8 @@ bool TextDrawerUWP::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStrin
 				if (fullColor) {
 					if (swap)
 						v = (v & 0xFF00FF00) | ((v >> 16) & 0xFF) | ((v << 16) & 0xFF0000);
-					bitmapData32[entry.bmWidth * y + x] = RGBAToPremul8888(v);
+					// The D2D bitmap is premultiplied already.
+					bitmapData32[entry.bmWidth * y + x] = v;
 				} else {
 					bitmapData32[entry.bmWidth * y + x] = AlphaToPremul8888(v >> 24);
 				}

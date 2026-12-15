@@ -9,6 +9,7 @@
 #include "Common/Data/Text/I18n.h"
 #include "Common/UI/UI.h"
 #include "Common/UI/View.h"
+#include "Common/UI/ViewGroup.h"
 #include "Common/UI/Context.h"
 #include "Common/UI/Tween.h"
 #include "Common/UI/Root.h"
@@ -38,7 +39,7 @@ void MeasureBySpec(Size sz, float contentDim, MeasureSpec spec, float *measured)
 			*measured = std::max(spec.size, contentDim);
 		else
 			*measured = spec.size;
-	} else if (spec.type == EXACTLY || (spec.type == AT_MOST && *measured > spec.size)) {
+	} else if (spec.type == EXACTLY || (spec.type == AT_MOST && sz > spec.size)) {
 		*measured = spec.size;
 	} else {
 		*measured = sz;
@@ -203,7 +204,11 @@ Clickable::Clickable(LayoutParams *layoutParams)
 	bgColor_->Persist();
 }
 
-void Clickable::DrawBG(UIContext &dc, const Style &style) {
+void View::DrawFocusOutline(UIContext &dc, float radius) const {
+	dc.Draw()->DrawRoundRect(bounds_, radius, dc.GetTheme().itemFocusedStyle.background.color, RoundRectStyle::OutlineThin, roundCorners_);
+}
+
+void Clickable::DrawBG(UIContext &dc, const Style &style, float radius) {
 	if (style.background.type == DRAW_SOLID_COLOR) {
 		if (time_now_d() - bgColorLast_ >= 0.25f) {
 			bgColor_->Reset(style.background.color);
@@ -211,10 +216,16 @@ void Clickable::DrawBG(UIContext &dc, const Style &style) {
 			bgColor_->Divert(style.background.color, down_ ? 0.05f : 0.1f);
 		}
 		bgColorLast_ = time_now_d();
-
-		dc.FillRect(Drawable(bgColor_->CurrentValue()), bounds_);
+		dc.FillRoundRect(Drawable(bgColor_->CurrentValue()), bounds_, radius, roundCorners_);
 	} else {
-		dc.FillRect(style.background, bounds_);
+		dc.FillRoundRect(style.background, bounds_, radius, roundCorners_);
+	}
+	if (highlighted_) {
+		dc.Draw()->DrawRoundRect(bounds_, radius, 0xFFFFFFFF, RoundRectStyle::OutlineThin, roundCorners_);
+	}
+	// Disabled items can be focused (to read them), but keep their disabled background.
+	if (HasFocus() && !IsEnabled()) {
+		DrawFocusOutline(dc, radius);
 	}
 }
 
@@ -240,8 +251,22 @@ bool Clickable::Touch(const TouchInput &input) {
 	if (!IsEnabled()) {
 		dragging_ = false;
 		down_ = false;
+		// A tap on a disabled item doesn't click it, but the app gets to say why it's disabled.
+		if ((input.flags & TouchInputFlags::MOUSE) && (input.buttons & 1) == 0) {
+			return contains;
+		}
+		if (input.flags & TouchInputFlags::DOWN) {
+			disabledTap_ = contains;
+		}
+		if (input.flags & TouchInputFlags::UP) {
+			if (disabledTap_ && contains && !(input.flags & TouchInputFlags::CANCEL)) {
+				NotifyDisabledActivation(this);
+			}
+			disabledTap_ = false;
+		}
 		return contains;
 	}
+	disabledTap_ = false;
 
 	// Ignore buttons other than the left one.
 	if ((input.flags & TouchInputFlags::MOUSE) && (input.buttons & 1) == 0) {
@@ -353,6 +378,11 @@ bool StickyChoice::Touch(const TouchInput &touch) {
 		return contains;
 	}
 
+	// Ignore buttons other than the left one.
+	if ((touch.flags & TouchInputFlags::MOUSE) && (touch.buttons & 1) == 0) {
+		return contains;
+	}
+
 	if (touch.flags & TouchInputFlags::DOWN) {
 		if (contains) {
 			dragging_ = true;
@@ -383,7 +413,7 @@ bool StickyChoice::Key(const KeyInput &key) {
 	if (key.flags & KeyInputFlags::DOWN) {
 		if (IsAcceptKey(key)) {
 			down_ = true;
-			UI::PlayUISound(UI::UISound::TOGGLE_ON);
+			// Choice::ClickInternal plays the sound.
 			ClickInternal();
 			return true;
 		}
@@ -423,17 +453,54 @@ ClickableItem::ClickableItem(LayoutParams *layoutParams) : Clickable(layoutParam
 void ClickableItem::Draw(UIContext &dc) {
 	Style style = dc.GetTheme().itemStyle;
 
-	if (!IsEnabled()) {
-		style = dc.GetTheme().itemDisabledStyle;
-	}
 	if (HasFocus()) {
 		style = dc.GetTheme().itemFocusedStyle;
 	}
 	if (down_) {
 		style = dc.GetTheme().itemDownStyle;
 	}
+	if (!IsEnabled()) {
+		style = dc.GetTheme().itemDisabledStyle;
+	}
 
-	DrawBG(dc, style);
+	DrawBG(dc, style, dc.GetTheme().choiceRoundRadius);
+}
+
+static constexpr float HINT_PADDING_X = 12.0f;
+static constexpr float HINT_PADDING_BOTTOM = 8.0f;
+// How far the hint is pulled up into the bottom padding of the item's title row,
+// tightening the space between the title and the hint.
+static constexpr float HINT_TITLE_OVERLAP = 8.0f;
+
+void ClickableItem::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert) {
+	Clickable::Measure(dc, horiz, vert);
+	hintHeight_ = 0.0f;
+	if (hintText_.empty()) {
+		return;
+	}
+	float availWidth = measuredWidth_ - HintIndent() - HINT_PADDING_X;
+	if (availWidth <= 0.0f) {
+		availWidth = MAX_ITEM_SIZE;
+	}
+	float w, h;
+	dc.MeasureTextRect(dc.GetTheme().uiFontTiny, 1.0f, 1.0f, hintText_, availWidth, &w, &h, FLAG_WRAP_TEXT);
+	hintHeight_ = h + HINT_PADDING_BOTTOM - HINT_TITLE_OVERLAP;
+	measuredHeight_ += hintHeight_;
+}
+
+void ClickableItem::DrawHint(UIContext &dc, const Style &style) const {
+	if (hintText_.empty()) {
+		return;
+	}
+	dc.SetFontScale(1.0f, 1.0f);
+	const float textHeight = hintHeight_ - HINT_PADDING_BOTTOM + HINT_TITLE_OVERLAP;
+	const float indent = HintIndent();
+	Bounds hintBounds(bounds_.x + indent, bounds_.y2() - HINT_PADDING_BOTTOM - textHeight, bounds_.w - indent - HINT_PADDING_X, textHeight);
+	dc.DrawTextRect(dc.GetTheme().uiFontTiny, hintText_, hintBounds, style.fgColor, ALIGN_TOPLEFT | FLAG_WRAP_TEXT);
+}
+
+float ClickableItem::HintIndent() const {
+	return HINT_PADDING_X;
 }
 
 void Choice::ClickInternal() {
@@ -442,34 +509,43 @@ void Choice::ClickInternal() {
 }
 
 void Choice::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const {
+	MeasureWithTextPadding(dc, horiz, textPadding_, w, h);
+}
+
+// The text's left and right padding, the same in measuring and drawing so the text wraps the same.
+void Choice::GetTextPadding(const UIContext &dc, float *left, float *right) const {
+	// An image goes in a square slot on the left. It's ITEM_HEIGHT wide, rather than as wide as the
+	// choice is tall, since the height isn't known yet when measuring.
+	*left = image_.isValid() ? ITEM_HEIGHT : 12.0f;
+	*right = 12.0f;
+	if (rightIconImage_.isValid()) {
+		float imgW, imgH;
+		dc.Draw()->GetAtlas()->measureImage(rightIconImage_, &imgW, &imgH);
+		*right = std::max(ITEM_HEIGHT, imgW);
+	}
+}
+
+void Choice::MeasureWithTextPadding(const UIContext &dc, MeasureSpec horiz, const Padding &textPadding, float &w, float &h) const {
 	float totalW = 0.0f;
 	float totalH = 0.0f;
 	if (!text_.empty() && !hideTitle_) {
-		int paddingLeft = 12;
-		int paddingRight = 12;
-		if (rightIconImage_.isValid()) {
-			float imgW, imgH;
-			dc.Draw()->GetAtlas()->measureImage(rightIconImage_, &imgW, &imgH);
-			paddingRight = std::max(ITEM_HEIGHT, imgW);
-		}
+		float paddingLeft, paddingRight;
+		GetTextPadding(dc, &paddingLeft, &paddingRight);
 
-		float availWidth = horiz.size - paddingLeft - paddingRight - textPadding_.horiz() - totalW;
+		float availWidth = horiz.size - paddingLeft - paddingRight - textPadding.horiz();
 		if (availWidth < 0.0f) {
 			// Let it have as much space as it needs.
 			availWidth = MAX_ITEM_SIZE;
 		}
 		if (horiz.type != EXACTLY && layoutParams_->width > 0.0f && availWidth > layoutParams_->width)
 			availWidth = layoutParams_->width;
-		float scale = dc.CalculateTextScale(text_, availWidth);
+		float scale = dc.CalculateTextScale(dc.GetTheme().uiFont, text_, availWidth);
 		float textW = 0.0f, textH = 0.0f;
 		dc.MeasureTextRect(dc.GetTheme().uiFont, scale, scale, text_, availWidth, &textW, &textH, FLAG_WRAP_TEXT);
 		textW += 4;  // We need a small fudge factor here, not sure why yet.
 		totalH = std::max(totalH, textH);
-		totalW += textW;
-		if (image_.isValid()) {
-			totalW += 12;
-			totalW += totalH;
-		}
+		// The 24 added below covers 12 of padding on each side, so only add what the image slot takes beyond that.
+		totalW += textW + paddingLeft - 12.0f;
 	} else {
 		if (image_.isValid()) {
 			dc.Draw()->GetAtlas()->measureImage(image_, &w, &h);
@@ -489,62 +565,52 @@ void Choice::Draw(UIContext &dc) {
 	if (down_) style = dc.GetTheme().itemDownStyle;
 	if (!IsEnabled()) style = dc.GetTheme().itemDisabledStyle;
 
-	DrawBG(dc, style);
+	DrawBG(dc, style, dc.GetTheme().choiceRoundRadius);
+
+	const Bounds bounds = ContentBounds();
 
 	if (image_.isValid() && text_.empty()) {
-		dc.Draw()->DrawImageRotated(image_, bounds_.centerX(), bounds_.centerY(), imgScale_, imgRot_, style.fgColor, imgFlipH_);
+		dc.Draw()->DrawImageRotated(image_, bounds.centerX(), bounds.centerY(), imgScale_, imgRot_, style.fgColor, imgFlipH_);
 		if (shine_) {
-			Bounds b = Bounds::FromCenter(bounds_.centerX(), bounds_.centerY(), bounds_.h * 0.4f);
+			Bounds b = Bounds::FromCenter(bounds.centerX(), bounds.centerY(), bounds.h * 0.4f);
 			DrawIconShine(dc, b.Inset(5.0f, 5.0f), 0.65f, false);
 		}
 	} else if (!text_.empty() && !hideTitle_) {
-		dc.SetFontStyle(dc.GetTheme().uiFont);
-
-		int paddingLeft = 12;
-		int paddingRight = 12;
+		float paddingLeft, paddingRight;
+		GetTextPadding(dc, &paddingLeft, &paddingRight);
 
 		if (image_.isValid()) {
-			paddingLeft = 0;
-			const AtlasImage *image = dc.Draw()->GetAtlas()->getImage(image_);
-			if (image) {
-				_dbg_assert_(image);
-				// TODO: Use scale rotation and flip here as well (DrawImageRotated is always ALIGN_CENTER for now)
-				dc.Draw()->DrawImage(image_, bounds_.x + bounds_.h * 0.5f + paddingLeft, bounds_.centerY(), 1.0f, style.fgColor, ALIGN_CENTER);
-
-				paddingLeft += bounds_.h;
-			}
+			// TODO: Use scale rotation and flip here as well (DrawImageRotated is always ALIGN_CENTER for now)
+			dc.Draw()->DrawImage(image_, bounds.x + paddingLeft * 0.5f, bounds.centerY(), 1.0f, style.fgColor, ALIGN_CENTER);
 		}
 
-		if (rightIconImage_.isValid()) {
-			float imgW, imgH;
-			dc.Draw()->GetAtlas()->measureImage(rightIconImage_, &imgW, &imgH);
-			paddingRight = std::max(ITEM_HEIGHT, imgW);
-		}
-
-		float availWidth = bounds_.w - (paddingLeft + paddingRight + textPadding_.horiz());
+		float availWidth = bounds.w - (paddingLeft + paddingRight + textPadding_.horiz());
+		Bounds textBounds(bounds.x + paddingLeft + textPadding_.left, bounds.y, availWidth, bounds.h);
 
 		if (centered_) {
-			dc.DrawTextRectSqueeze(text_, bounds_, style.fgColor, ALIGN_CENTER | FLAG_WRAP_TEXT | drawTextFlags_);
+			// Centered in the same space it was measured in.
+			dc.DrawTextRectSqueeze(dc.GetTheme().uiFont, text_, textBounds, style.fgColor, ALIGN_CENTER | FLAG_WRAP_TEXT | drawTextFlags_);
 		} else {
 			if (rightIconImage_.isValid()) {
 				uint32_t col = rightIconKeepColor_ ? 0xffffffff : style.fgColor; // Don't apply theme to gold icon
 
-				float iconX = bounds_.x2() - paddingRight + ITEM_HEIGHT * 0.5f;
+				float iconX = bounds.x2() - paddingRight + ITEM_HEIGHT * 0.5f;
 
 				if (shine_) {
-					Bounds b = Bounds::FromCenter(iconX, bounds_.centerY(), bounds_.h * 0.4f);
+					Bounds b = Bounds::FromCenter(iconX, bounds.centerY(), bounds.h * 0.4f);
 					DrawIconShine(dc, b.Inset(5.0f, 5.0f), 0.65f, false);
 				}
-				dc.Draw()->DrawImageRotated(rightIconImage_, iconX, bounds_.centerY(), rightIconScale_, rightIconRot_, col, rightIconFlipH_);
+				dc.Draw()->DrawImageRotated(rightIconImage_, iconX, bounds.centerY(), rightIconScale_, rightIconRot_, col, rightIconFlipH_);
 			}
-			Bounds textBounds(bounds_.x + paddingLeft + textPadding_.left, bounds_.y, availWidth, bounds_.h);
-			dc.DrawTextRectSqueeze(text_, textBounds, style.fgColor, ALIGN_VCENTER | FLAG_WRAP_TEXT | drawTextFlags_);
+			dc.DrawTextRectSqueeze(dc.GetTheme().uiFont, text_, textBounds, style.fgColor, ALIGN_VCENTER | FLAG_WRAP_TEXT | drawTextFlags_);
 		}
 		dc.SetFontScale(1.0f, 1.0f);
 	}
 
+	DrawHint(dc, style);
+
 	if (selected_) {
-		dc.Draw()->DrawImage(ImageID("I_CHECKMARK"), bounds_.x2() - 30, bounds_.centerY(), 1.0f, style.fgColor, ALIGN_CENTER);
+		dc.Draw()->DrawImage(ImageID("I_CHECKMARK"), bounds.x2() - 30, bounds.centerY(), 1.0f, style.fgColor, ALIGN_CENTER);
 	}
 }
 
@@ -563,9 +629,22 @@ InfoItem::InfoItem(std::string_view text, int rightValue, LayoutParams *layoutPa
 
 void InfoItem::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const {
 	float w1, h1, w2, h2;
+
+	if (rightText_.empty()) {
+		// There's only one text, and that should wrap. Draw wraps it to any width we get, exact ones too.
+		if (horiz.type != MeasureSpecType::UNSPECIFIED) {
+			float availableWidth = horiz.size - 24;
+			dc.MeasureTextRect(dc.GetTheme().uiFont, 1.0f, 1.0f, text_, availableWidth, &w, &h, FLAG_WRAP_TEXT);
+		} else {
+			dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, text_, &w, &h, 0);
+		}
+		h += 24;
+		return;
+	}
+
 	dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, text_, &w1, &h1, 0);
 
-	if (horiz.type == MeasureSpecType::AT_MOST) {
+	if (horiz.type != MeasureSpecType::UNSPECIFIED) {
 		float availableWidth = horiz.size - w1 - 24;
 		dc.MeasureTextRect(dc.GetTheme().uiFont, 1.0f, 1.0f, rightText_, availableWidth, &w2, &h2, FLAG_WRAP_TEXT);
 	} else {
@@ -580,9 +659,19 @@ void InfoItem::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz
 void InfoItem::Draw(UIContext &dc) {
 	Item::Draw(dc);
 
-	UI::Style style = HasFocus() ? dc.GetTheme().itemFocusedStyle : dc.GetTheme().infoStyle;
+	const UI::Style &style = dc.GetTheme().itemStyle;
 
-	dc.FillRect(style.background, bounds_);
+	dc.FillRoundRect(style.background, bounds_, dc.GetTheme().choiceRoundRadius, roundCorners_);
+	if (HasFocus()) {
+		DrawFocusOutline(dc, dc.GetTheme().choiceRoundRadius);
+	}
+
+	if (rightText_.empty()) {
+		int paddingX = 12;
+		Bounds padBounds = bounds_.Expand(-paddingX, 0);
+		dc.DrawTextRect(dc.GetTheme().uiFont, text_, padBounds, style.fgColor, ALIGN_VCENTER | FLAG_WRAP_TEXT);
+		return;
+	}
 
 	int paddingX = 12;
 	Bounds padBounds = bounds_.Expand(-paddingX, 0);
@@ -590,11 +679,11 @@ void InfoItem::Draw(UIContext &dc) {
 	float leftWidth, leftHeight;
 	dc.MeasureTextRect(dc.GetTheme().uiFont, 1.0f, 1.0f, text_, padBounds.w, &leftWidth, &leftHeight, ALIGN_VCENTER);
 
-	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.DrawTextRect(text_, padBounds, style.fgColor, ALIGN_VCENTER);
+	dc.DrawTextRect(dc.GetTheme().uiFont, text_, padBounds, style.fgColor, ALIGN_VCENTER);
 
+	// The info item should not look too clickable even if it has a background. Make the right side dimmed a little.
 	Bounds rightBounds(padBounds.x + leftWidth, padBounds.y, padBounds.w - leftWidth, padBounds.h);
-	dc.DrawTextRect(rightText_, rightBounds, style.fgColor, ALIGN_VCENTER | ALIGN_RIGHT | FLAG_WRAP_TEXT);
+	dc.DrawTextRect(dc.GetTheme().uiFont, rightText_, rightBounds, alphaMul(style.fgColor, 0.75f), ALIGN_VCENTER | ALIGN_RIGHT | FLAG_WRAP_TEXT);
 }
 
 std::string InfoItem::DescribeText() const {
@@ -609,11 +698,11 @@ ItemHeader::ItemHeader(std::string_view text, LayoutParams *layoutParams)
 }
 
 void ItemHeader::Draw(UIContext &dc) {
-	dc.SetFontStyle(large_ ? dc.GetTheme().uiFont : dc.GetTheme().uiFontSmall);
+	const FontStyle &fontStyle = large_ ? dc.GetTheme().uiFont : dc.GetTheme().uiFontSmall;
 
-	const UI::Style &style = popupStyle_ ? dc.GetTheme().popupStyle : dc.GetTheme().headerStyle;
-	dc.FillRect(style.background, bounds_);
-	dc.DrawText(text_, bounds_.x + 8, bounds_.centerY(), style.fgColor, ALIGN_LEFT | ALIGN_VCENTER);
+	const UI::Style &style = dc.GetTheme().itemStyle;
+	dc.FillRoundRect(style.background, bounds_, dc.GetTheme().choiceRoundRadius, roundCorners_);
+	dc.DrawText(fontStyle, text_, bounds_.x + 12, bounds_.centerY(), style.fgColor, ALIGN_LEFT | ALIGN_VCENTER);
 	dc.Draw()->DrawImageCenterTexel(dc.GetTheme().whiteImage, bounds_.x, bounds_.y2()-2, bounds_.x2(), bounds_.y2(), style.fgColor);
 }
 
@@ -632,6 +721,58 @@ std::string ItemHeader::DescribeText() const {
 	return ApplySafeSubstitutions(u->T("%1 heading"), text_);
 }
 
+PopupHeader::PopupHeader(std::string_view text, LayoutParams *layoutParams)
+	: Item(layoutParams), text_(text) {
+	layoutParams_->width = FILL_PARENT;
+	layoutParams_->height = 44;
+}
+
+void PopupHeader::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const {
+	float availWidth = layoutParams_->width;
+	if (availWidth < 0) {
+		// If there's no size, let's grow as big as we want.
+		availWidth = horiz.size == 0 ? MAX_ITEM_SIZE : horiz.size;
+	}
+	ApplyBoundBySpec(availWidth, horiz);
+	dc.MeasureTextRect(dc.GetTheme().uiFontBig, 1.0f, 1.0f, text_, availWidth, &w, &h, ALIGN_LEFT | ALIGN_VCENTER);
+}
+
+void PopupHeader::Draw(UIContext &dc) {
+	const float availableWidth = bounds_.w;
+
+	float tw, th;
+	dc.MeasureText(dc.GetTheme().uiFontBig, 1.0f, 1.0f, text_, &tw, &th, 0);
+
+	float sineWidth = std::max(0.0f, (tw - availableWidth)) / 2.0f;
+
+	float tx = 0;
+	if (availableWidth < tw) {
+		float overageRatio = 1.5f * availableWidth * 1.0f / tw;
+		tx -= (1.0f + sin(time_now_d() * overageRatio)) * sineWidth;
+		Bounds tb = bounds_;
+		tb.x = bounds_.x;
+		tb.w = bounds_.w;
+		dc.PushScissor(tb);
+	}
+
+	// Header background
+	dc.FillRoundRect(dc.GetTheme().popupTitleStyle.background, bounds_, dc.GetTheme().choiceRoundRadius, roundCorners_);
+	// Header title text
+	dc.DrawText(dc.GetTheme().uiFontBig, text_, bounds_.x + tx, bounds_.centerY(), dc.GetTheme().popupTitleStyle.fgColor, ALIGN_LEFT | ALIGN_VCENTER);
+
+	// Underline. Skipping it with the new style.
+	// dc.Draw()->DrawImageCenterTexel(dc.GetTheme().whiteImage, bounds_.x, bounds_.y2()-2, bounds_.x2(), bounds_.y2(), dc.GetTheme().popupTitleStyle.fgColor);
+
+	if (availableWidth < tw) {
+		dc.PopScissor();
+	}
+}
+
+std::string PopupHeader::DescribeText() const {
+	auto u = GetI18NCategory(I18NCat::UI_ELEMENTS);
+	return ApplySafeSubstitutions(u->T("%1 heading"), text_);
+}
+
 CollapsibleHeader::CollapsibleHeader(bool *toggle, std::string_view text, LayoutParams *layoutParams)
 	: CheckBox(toggle, text, "", layoutParams) {
 	layoutParams_->width = FILL_PARENT;
@@ -644,12 +785,11 @@ void CollapsibleHeader::Draw(UIContext &dc) {
 	if (down_) style = dc.GetTheme().itemDownStyle;
 	if (!IsEnabled()) style = dc.GetTheme().itemDisabledStyle;
 
-	DrawBG(dc, style);
+	DrawBG(dc, style, dc.GetTheme().choiceRoundRadius);
 
 	float xoff = 37.0f;
 
-	dc.SetFontStyle(dc.GetTheme().uiFontSmall);
-	dc.DrawText(text_, bounds_.x + 6 + xoff, bounds_.centerY(), style.fgColor, ALIGN_LEFT | ALIGN_VCENTER);
+	dc.DrawText(dc.GetTheme().uiFontSmall, text_, bounds_.x + 6 + xoff, bounds_.centerY(), style.fgColor, ALIGN_LEFT | ALIGN_VCENTER);
 	if (underline_) {
 		dc.Draw()->DrawImageCenterTexel(dc.GetTheme().whiteImage, bounds_.x, bounds_.y2() - 2, bounds_.x2(), bounds_.y2(), style.fgColor);
 	}
@@ -704,43 +844,6 @@ void BorderView::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec hor
 	h = (borderFlags_ & BORDER_HORIZ) != 0 ? bounds.h : 0;
 }
 
-void PopupHeader::Draw(UIContext &dc) {
-	const float paddingHorizontal = 12;
-	const float availableWidth = bounds_.w - paddingHorizontal * 2;
-
-	float tw, th;
-	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.MeasureText(dc.GetFontStyle(), 1.0f, 1.0f, text_, &tw, &th, 0);
-
-	float sineWidth = std::max(0.0f, (tw - availableWidth)) / 2.0f;
-
-	float tx = paddingHorizontal;
-	if (availableWidth < tw) {
-		float overageRatio = 1.5f * availableWidth * 1.0f / tw;
-		tx -= (1.0f + sin(time_now_d() * overageRatio)) * sineWidth;
-		Bounds tb = bounds_;
-		tb.x = bounds_.x + paddingHorizontal;
-		tb.w = bounds_.w - paddingHorizontal * 2;
-		dc.PushScissor(tb);
-	}
-
-	// Header background
-	dc.FillRect(dc.GetTheme().popupTitleStyle.background, bounds_);
-	// Header title text
-	dc.DrawText(text_, bounds_.x + tx, bounds_.centerY(), dc.GetTheme().popupTitleStyle.fgColor, ALIGN_LEFT | ALIGN_VCENTER);
-	// Underline
-	dc.Draw()->DrawImageCenterTexel(dc.GetTheme().whiteImage, bounds_.x, bounds_.y2()-2, bounds_.x2(), bounds_.y2(), dc.GetTheme().popupTitleStyle.fgColor);
-
-	if (availableWidth < tw) {
-		dc.PopScissor();
-	}
-}
-
-std::string PopupHeader::DescribeText() const {
-	auto u = GetI18NCategory(I18NCat::UI_ELEMENTS);
-	return ApplySafeSubstitutions(u->T("%1 heading"), text_);
-}
-
 void CheckBox::Toggle() {
 	if (toggle_) {
 		*toggle_ = !(*toggle_);
@@ -764,19 +867,21 @@ void CheckBox::Draw(UIContext &dc) {
 	if (!IsEnabled()) {
 		style = dc.GetTheme().itemDisabledStyle;
 	}
+	// A focused disabled checkbox keeps its disabled look, DrawBG outlines it.
+	const bool focused = HasFocus() && IsEnabled();
 	ImageID image = Toggled() ? dc.GetTheme().checkOn : dc.GetTheme().checkOff;
 
 	// In image mode, light up instead of showing a checkbox.
 	if (imageID_.isValid()) {
 		image = imageID_;
 		if (Toggled()) {
-			if (HasFocus()) {
+			if (focused) {
 				style = dc.GetTheme().itemDownStyle;
 			} else {
 				style = dc.GetTheme().itemFocusedStyle;
 			}
 		} else {
-			if (HasFocus()) {
+			if (focused) {
 				style = dc.GetTheme().itemDownStyle;
 			} else {
 				style = dc.GetTheme().itemStyle;
@@ -788,7 +893,7 @@ void CheckBox::Draw(UIContext &dc) {
 		}
 
 	} else {
-		if (HasFocus()) {
+		if (focused) {
 			style = dc.GetTheme().itemFocusedStyle;
 		}
 		if (down_) {
@@ -796,9 +901,8 @@ void CheckBox::Draw(UIContext &dc) {
 		}
 	}
 
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 
-	DrawBG(dc, style);
+	DrawBG(dc, style, dc.GetTheme().choiceRoundRadius);
 
 	float imageW, imageH;
 	dc.Draw()->MeasureImage(image, &imageW, &imageH);
@@ -807,11 +911,13 @@ void CheckBox::Draw(UIContext &dc) {
 	// Padding right of the checkbox image too.
 	const float availWidth = bounds_.w - paddingX * 2 - imageW - paddingX;
 
+	const Bounds bounds = ContentBounds();
 	if (!text_.empty()) {
-		Bounds textBounds(bounds_.x + paddingX, bounds_.y, availWidth, bounds_.h);
-		dc.DrawTextRectSqueeze(text_, textBounds, style.fgColor, ALIGN_VCENTER | FLAG_WRAP_TEXT);
+		Bounds textBounds(bounds.x + paddingX, bounds.y, availWidth, bounds.h);
+		dc.DrawTextRectSqueeze(dc.GetTheme().uiFont, text_, textBounds, style.fgColor, ALIGN_VCENTER | FLAG_WRAP_TEXT);
 	}
-	dc.Draw()->DrawImage(image, bounds_.x2() - paddingX, bounds_.centerY(), 1.0f, style.fgColor, ALIGN_RIGHT | ALIGN_VCENTER);
+	dc.Draw()->DrawImage(image, bounds.x2() - paddingX, bounds.centerY(), 1.0f, style.fgColor, ALIGN_RIGHT | ALIGN_VCENTER);
+	DrawHint(dc, style);
 	dc.SetFontScale(1.0f, 1.0f);
 }
 
@@ -825,6 +931,10 @@ std::string CheckBox::DescribeText() const {
 }
 
 void CheckBox::GetContentDimensions(const UIContext &dc, float &w, float &h) const {
+	GetContentDimensionsBySpec(dc, MeasureSpec(UNSPECIFIED), MeasureSpec(UNSPECIFIED), w, h);
+}
+
+void CheckBox::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const {
 	ImageID image = Toggled() ? dc.GetTheme().checkOn : dc.GetTheme().checkOff;
 	if (imageID_.isValid()) {
 		image = imageID_;
@@ -841,25 +951,33 @@ void CheckBox::GetContentDimensions(const UIContext &dc, float &w, float &h) con
 		return;
 	}
 
-	// The below code is kinda wacky, we shouldn't involve bounds_ here.
+	// The width we'll be laid out, and so drawn, with. Measuring against bounds_ instead used the previous
+	// layout's width, which is 0 before the first one.
+	float width = layoutParams_->width;
+	if (width < 0.0f) {
+		width = horiz.type == UNSPECIFIED ? 0.0f : horiz.size;
+	} else {
+		ApplyBoundBySpec(width, horiz);
+	}
 
-	// Padding right of the checkbox image too.
-	float availWidth = bounds_.w - paddingX * 2 - imageW - paddingX;
-	if (availWidth < 0.0f) {
+	// Padding right of the checkbox image too. Same as in Draw.
+	float availWidth = width - paddingX * 2 - imageW - paddingX;
+	if (availWidth <= 0.0f) {
 		// Let it have as much space as it needs.
 		availWidth = MAX_ITEM_SIZE;
 	}
 
+	float textW = 0.0f;
 	if (!text_.empty()) {
-		float scale = dc.CalculateTextScale(text_, availWidth);
+		float scale = dc.CalculateTextScale(dc.GetTheme().uiFont, text_, availWidth);
 
-		float actualWidth, actualHeight;
-		dc.MeasureTextRect(dc.GetTheme().uiFont, scale, scale, text_, availWidth, &actualWidth, &actualHeight, ALIGN_VCENTER | FLAG_WRAP_TEXT);
+		float actualHeight;
+		dc.MeasureTextRect(dc.GetTheme().uiFont, scale, scale, text_, availWidth, &textW, &actualHeight, ALIGN_VCENTER | FLAG_WRAP_TEXT);
 		h = std::max(actualHeight, ITEM_HEIGHT);
 	} else {
 		h = std::max(imageH, ITEM_HEIGHT);
 	}
-	w = bounds_.w;
+	w = width > 0.0f ? width : textW + paddingX * 3 + imageW;
 }
 
 BitCheckBox::BitCheckBox(uint32_t *bitfield, uint32_t bit, std::string_view text, std::string_view smallText, LayoutParams *layoutParams)
@@ -937,7 +1055,8 @@ void Button::Draw(UIContext &dc) {
 	if (!IsEnabled()) style = dc.GetTheme().itemDisabledStyle;
 
 	// dc.Draw()->DrawImage4Grid(style.image, bounds_.x, bounds_.y, bounds_.x2(), bounds_.y2(), style.bgColor);
-	DrawBG(dc, style);
+	DrawBG(dc, style, dc.GetTheme().choiceRoundRadius * 0.5f);  // Smaller radius since button is smaller than choice.
+
 	float tw, th;
 	dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, text_, &tw, &th);
 	tw *= scale_;
@@ -953,7 +1072,6 @@ void Button::Draw(UIContext &dc) {
 	if (tw > bounds_.w || imageId.isValid()) {
 		dc.PushScissor(bounds_);
 	}
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 	dc.SetFontScale(scale_, scale_);
 	if (imageId.isValid() && (ignoreText_ || text_.empty())) {
 		dc.Draw()->DrawImage(imageId, bounds_.centerX(), bounds_.centerY(), scale_, style.fgColor, ALIGN_CENTER);
@@ -966,7 +1084,7 @@ void Button::Draw(UIContext &dc) {
 				textX += img->w / 2.0f;
 			}
 		}
-		dc.DrawText(text_, textX, bounds_.centerY(), style.fgColor, ALIGN_CENTER);
+		dc.DrawText(dc.GetTheme().uiFont, text_, textX, bounds_.centerY(), style.fgColor, ALIGN_CENTER);
 	}
 	dc.SetFontScale(1.0f, 1.0f);
 
@@ -975,17 +1093,24 @@ void Button::Draw(UIContext &dc) {
 	}
 }
 
-void RadioButton::GetContentDimensions(const UIContext &dc, float &w, float &h) const {
-	w = 0.0f;
-	h = 0.0f;
-
+void RadioButton::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const {
+	// Padding on both sides, and between the radio image and the text.
+	const float decorationW = paddingW_ * 3.0f + radioRadius_ * 2.0f;
+	float textW = 0.0f, textH = 0.0f;
 	if (!text_.empty()) {
-		dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, text_, &w, &h);
+		float availWidth = horiz.size - decorationW;
+		if (horiz.type == UNSPECIFIED || availWidth <= 0.0f) {
+			availWidth = MAX_ITEM_SIZE;
+		}
+		dc.MeasureTextRect(dc.GetTheme().uiFont, 1.0f, 1.0f, text_, availWidth, &textW, &textH, FLAG_WRAP_TEXT);
 	}
+	w = textW + decorationW;
+	// Same height as a CheckBox, taller if the text wraps.
+	h = std::max(std::max(textH + 16.0f, radioRadius_ * 2), ITEM_HEIGHT);
+}
 
-	// Add some internal padding to not look totally ugly
-	w += paddingW_ * 3.0f + radioRadius_ * 2.0f;
-	h = std::max(h, radioRadius_ * 2) + paddingH_ * 2;
+void RadioButton::GetContentDimensions(const UIContext &dc, float &w, float &h) const {
+	GetContentDimensionsBySpec(dc, MeasureSpec(UNSPECIFIED), MeasureSpec(UNSPECIFIED), w, h);
 }
 
 std::string RadioButton::DescribeText() const {
@@ -1008,34 +1133,20 @@ void RadioButton::Draw(UIContext &dc) {
 	if (down_) style = dc.GetTheme().itemDownStyle;
 	if (!IsEnabled()) style = dc.GetTheme().itemDisabledStyle;
 
-	DrawBG(dc, style);
+	DrawBG(dc, style, dc.GetTheme().choiceRoundRadius);
 
-	dc.Flush();
-	dc.BeginNoTex();
-	dc.Draw()->Circle(bounds_.x + paddingW_ + radioRadius_, bounds_.centerY(), radioRadius_, 2.5f, 36, 0, style.fgColor, 1.0f);
-	if (checked) {
-		dc.Draw()->FillCircle(bounds_.x + paddingW_ + radioRadius_, bounds_.centerY(), radioInnerRadius_, 36, style.fgColor);
-	}
-	dc.Flush();
-	dc.Begin();
+	const Bounds bounds = ContentBounds();
 
-	float tw, th;
-	dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, text_, &tw, &th);
-
-	if (tw > bounds_.w) {
-		dc.PushScissor(bounds_);
-	}
-
-	dc.SetFontStyle(dc.GetTheme().uiFont);
+	const ImageID image(checked ? "I_RADIO_SELECTED" : "I_RADIO_EMPTY");
+	dc.Draw()->DrawImage(image, bounds.x + paddingW_ + radioRadius_, bounds.centerY(), 1.0f, style.fgColor, ALIGN_CENTER);
 
 	if (!text_.empty()) {
-		float textX = bounds_.x + paddingW_ * 2.0f + radioRadius_ * 2.0f;
-		dc.DrawText(text_, textX, bounds_.centerY(), style.fgColor, ALIGN_LEFT | ALIGN_VCENTER);
+		const float textX = bounds.x + paddingW_ * 2.0f + radioRadius_ * 2.0f;
+		const Bounds textBounds(textX, bounds.y, bounds.x2() - paddingW_ - textX, bounds.h);
+		dc.DrawTextRect(dc.GetTheme().uiFont, text_, textBounds, style.fgColor, ALIGN_LEFT | ALIGN_VCENTER | FLAG_WRAP_TEXT);
 	}
 
-	if (tw > bounds_.w) {
-		dc.PopScissor();
-	}
+	DrawHint(dc, style);
 }
 
 ImageView::ImageView(ImageID atlasImage, const std::string &text, LayoutParams *layoutParams)
@@ -1070,8 +1181,7 @@ void SimpleTextView::GetContentDimensions(const UIContext &dc, float &w, float &
 
 void SimpleTextView::Draw(UIContext &dc) {
 	uint32_t textColor = dc.GetTheme().itemStyle.fgColor;
-	dc.SetFontStyle(*ComputeStyle(dc));
-	dc.DrawText(text_, bounds_.x, bounds_.y, textColor, 0);
+	dc.DrawText(*ComputeStyle(dc), text_, bounds_.x, bounds_.y, textColor, 0);
 }
 
 const FontStyle *SimpleTextView::ComputeStyle(const UIContext &dc) const {
@@ -1126,7 +1236,7 @@ void TextView::GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz
 }
 
 TextView *TextView::SetWordWrap() {
-	textAlign_ |= FLAG_WRAP_TEXT; return this;
+	textAlign_ = (TextFlags)((u32)textAlign_ | FLAG_WRAP_TEXT); return this;
 }
 
 void TextView::Draw(UIContext &dc) {
@@ -1146,15 +1256,15 @@ void TextView::Draw(UIContext &dc) {
 		dc.Flush();
 		dc.PushScissor(bounds_);
 	}
+	if (frame_) {
+		dc.Draw()->DrawRoundRect(bounds_, dc.GetTheme().choiceRoundRadius, textColor, RoundRectStyle::OutlineThin);
+	}
 	// In case it's been made focusable.
 	if (HasFocus()) {
-		UI::Style style = dc.GetTheme().itemFocusedStyle;
-		style.background.color &= 0x7fffffff;
-		dc.FillRect(style.background, bounds_);
+		DrawFocusOutline(dc, dc.GetTheme().choiceRoundRadius);
 	}
 
 	const FontStyle *style = GetTextStyle(dc, textSize_);
-	dc.SetFontStyle(*style);
 
 	Bounds textBounds = bounds_;
 
@@ -1171,15 +1281,16 @@ void TextView::Draw(UIContext &dc) {
 
 	textBounds = textBounds.Inset(pad_.left, pad_.top, pad_.right, pad_.bottom);
 
-	if (shadow_) {
+	int textFlags = textAlign_;
+	if (shadow_ && !(textAlign_ & FLAG_DYNAMIC_ASCII)) {
+		textFlags |= FLAG_DROP_SHADOW;
+	} else if (shadow_) {
+		// Old-fashioned double-draw shadow.
 		uint32_t shadowColor = 0x80000000;
-		dc.DrawTextRect(text_, textBounds.Offset(1.0f, 1.0f), shadowColor, textAlign_);
+		dc.DrawTextRect(*style, text_, textBounds.Offset(1.0f, 1.0f), shadowColor, textFlags);
 	}
-	dc.DrawTextRect(text_, textBounds, textColor, textAlign_);
-	if (textSize_ != TextSize::Normal) {
-		// If we changed font style, reset it.
-		dc.SetFontStyle(dc.GetTheme().uiFont);
-	}
+
+	dc.DrawTextRect(*style, text_, textBounds, textColor, textFlags);
 	if (clip) {
 		dc.PopScissor();
 	}
@@ -1269,10 +1380,9 @@ void TextEdit::FocusChanged(FocusFlags focusFlags) {
 void TextEdit::Draw(UIContext &dc) {
 	Bounds textBounds = bounds_.Inset(padding_.left, padding_.top, padding_.right, padding_.bottom);
 
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 
 	// TODO: make background themeable?
-	dc.FillRect(HasFocus() ? UI::Drawable(0x80000000) : UI::Drawable(0x30000000), bounds_);
+	dc.FillRoundRect(HasFocus() ? UI::Drawable(0x80000000) : UI::Drawable(0x30000000), bounds_, dc.GetTheme().choiceRoundRadius * 0.5f);
 	dc.PushScissor(textBounds);
 	Bounds origTextBounds = textBounds;
 	uint32_t textColor = popupStyle_ ? dc.GetTheme().popupStyle.fgColor : dc.GetTheme().infoStyle.fgColor;
@@ -1281,24 +1391,30 @@ void TextEdit::Draw(UIContext &dc) {
 
 	textBounds.x = textX - scrollPos_;
 
-	std::string textToDisplay = text_;
-	if (passwordMasking_) {
-		for (int i = 0; i < textToDisplay.size(); i++) {
-			textToDisplay[i] = '*';
+	// What's shown of the text up to a byte offset. Masked, that's one star per character, not per byte.
+	auto displayPrefix = [this](int end) {
+		if (!passwordMasking_) {
+			return text_.substr(0, end);
 		}
-	}
+		int numChars = 0;
+		for (int i = 0; i < end; u8_inc(text_.c_str(), &i)) {
+			numChars++;
+		}
+		return std::string(numChars, '*');
+	};
+	const std::string textToDisplay = displayPrefix((int)text_.size());
 
 	if (text_.empty()) {
 		if (placeholderText_.size()) {
 			uint32_t c = textColor & 0x50FFFFFF;
-			dc.DrawTextRect(placeholderText_, origTextBounds, c, ALIGN_CENTER);
+			dc.DrawTextRect(dc.GetTheme().uiFont, placeholderText_, origTextBounds, c, ALIGN_CENTER);
 		}
 	} else {
-		dc.DrawTextRect(textToDisplay, textBounds, textColor, ALIGN_VCENTER | ALIGN_LEFT | align_);
+		dc.DrawTextRect(dc.GetTheme().uiFont, textToDisplay, textBounds, textColor, ALIGN_VCENTER | ALIGN_LEFT | align_);
 	}
 
 	// Hack to find the caret position. Might want to find a better way...
-	dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, textToDisplay.substr(0, caret_), &w, &h, ALIGN_VCENTER | ALIGN_LEFT | align_);
+	dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, displayPrefix(caret_), &w, &h, ALIGN_VCENTER | ALIGN_LEFT | align_);
 	float caretX = w - scrollPos_;
 	if (caretX > origTextBounds.w) {
 		scrollPos_ += caretX - origTextBounds.w;
@@ -1312,7 +1428,7 @@ void TextEdit::Draw(UIContext &dc) {
 	if (selectAtX_ >= 0) {
 		caret_ = -1;
 		for (int i = 0; i <= text_.size(); ) {
-			dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, textToDisplay.substr(0, i), &w, &h, ALIGN_VCENTER | ALIGN_LEFT | align_);
+			dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, displayPrefix(i), &w, &h, ALIGN_VCENTER | ALIGN_LEFT | align_);
 			float charX = w - scrollPos_;
 			if (charX >= selectAtX_ - 3) {
 				caret_ = i;
@@ -1360,10 +1476,38 @@ static std::string FirstLine(const std::string &text) {
 	return text;
 }
 
+void TextEdit::OpenInputDialog() {
+	System_InputBoxGetString(inputDialogToken_, title_, text_, passwordMasking_, [this](std::string_view value, int) {
+		text_ = value;
+		if (text_.size() > maxLen_) {
+			// Don't cut a UTF-8 character in half.
+			int len = 0;
+			while (len < (int)text_.size()) {
+				int next = len;
+				u8_inc(text_.c_str(), &next);
+				if (next > (int)maxLen_) {
+					break;
+				}
+				len = next;
+			}
+			text_.resize(len);
+		}
+		caret_ = (int)text_.size();
+		scrollPos_ = 0;
+		EventParams e{};
+		e.v = this;
+		OnTextChange.Trigger(e);
+	});
+}
+
 bool TextEdit::Touch(const TouchInput &touch) {
 	if (touch.flags & TouchInputFlags::DOWN) {
 		if (bounds_.Contains(touch.x, touch.y)) {
 			SetFocusedView(this, UI::FocusFlags::CAUSE_FORCED, true);
+			if (inputDialogToken_ >= 0) {
+				OpenInputDialog();
+				return true;
+			}
 			Bounds textBounds = bounds_.Inset(padding_.left, padding_.top, padding_.right, padding_.bottom);
 			if (textBounds.Contains(touch.x, touch.y)) {
 				int relativeX = touch.x - textBounds.x + scrollPos_;
@@ -1393,15 +1537,38 @@ bool TextEdit::Backspace() {
 		u8_dec(text_.c_str(), &begCaret);
 		undo_ = text_;
 		text_.erase(text_.begin() + begCaret, text_.begin() + caret_);
-		caret_--;
+		caret_ = begCaret;
 		return true;
 	}
 	return false;
 }
 
+// Deletes back to the start of the previous word, skipping any spaces in front of the caret first.
+bool TextEdit::BackspaceWord() {
+	if (caret_ <= 0) {
+		return false;
+	}
+	int begCaret = caret_;
+	// UTF-8 continuation bytes are never spaces, so checking single bytes is safe.
+	while (begCaret > 0 && text_[begCaret - 1] == ' ') {
+		begCaret--;
+	}
+	while (begCaret > 0 && text_[begCaret - 1] != ' ') {
+		begCaret--;
+	}
+	undo_ = text_;
+	text_.erase(text_.begin() + begCaret, text_.begin() + caret_);
+	caret_ = begCaret;
+	return true;
+}
+
 bool TextEdit::Key(const KeyInput &input) {
 	if (!HasFocus())
 		return false;
+	if (inputDialogToken_ >= 0 && (input.flags & KeyInputFlags::DOWN) && IsAcceptKey(input)) {
+		OpenInputDialog();
+		return true;
+	}
 	bool textChanged = false;
 	// Process hardcoded navigation keys. These aren't chars.
 	if (input.flags & KeyInputFlags::DOWN) {
@@ -1430,10 +1597,18 @@ bool TextEdit::Key(const KeyInput &input) {
 			}
 			break;
 		case NKCODE_DEL:
-			if (Backspace()) {
+		{
+			// Ctrl+Backspace deletes a word, or Option+Backspace on Apple platforms.
+#if PPSSPP_PLATFORM(MAC) || PPSSPP_PLATFORM(IOS)
+			const KeyInputFlags wordMod = KeyInputFlags::ModAlt;
+#else
+			const KeyInputFlags wordMod = KeyInputFlags::ModCtrl;
+#endif
+			if ((input.flags & wordMod) ? BackspaceWord() : Backspace()) {
 				textChanged = true;
 			}
 			break;
+		}
 		case NKCODE_ENTER:
 		case NKCODE_NUMPAD_ENTER:
 			{
@@ -1450,7 +1625,7 @@ bool TextEdit::Key(const KeyInput &input) {
 			break;
 		}
 
-		if ((input.flags & KeyInputFlags::ModCtrl) || (input.flags & KeyInputFlags::ModMeta)) {
+		if (input.flags & KEY_MOD_SHORTCUT) {
 			switch (input.keyCode) {
 			case NKCODE_C:
 				// Just copy the entire text contents, until we get selection support.
@@ -1468,12 +1643,15 @@ bool TextEdit::Key(const KeyInput &input) {
 
 						size_t maxPaste = maxLen_ - text_.size();
 						if (clipText.size() > maxPaste) {
+							// Keep the whole characters that fit.
 							int end = 0;
-							while ((size_t)end < maxPaste) {
-								u8_inc(clipText.c_str(), &end);
-							}
-							if (end > 0) {
-								u8_dec(clipText.c_str(), &end);
+							while (true) {
+								int next = end;
+								u8_inc(clipText.c_str(), &next);
+								if ((size_t)next > maxPaste) {
+									break;
+								}
+								end = next;
 							}
 							clipText = clipText.substr(0, end);
 						}
@@ -1483,7 +1661,10 @@ bool TextEdit::Key(const KeyInput &input) {
 				}
 				break;
 			case NKCODE_Z:
-				text_ = undo_;
+				if (text_ != undo_) {
+					text_ = undo_;
+					textChanged = true;
+				}
 				break;
 			default:
 				break;
@@ -1524,6 +1705,10 @@ bool TextEdit::Key(const KeyInput &input) {
 void TextEdit::InsertAtCaret(const char *text) {
 	_dbg_assert_(caret_ >= 0 && caret_ <= (int)text_.size());
 	size_t len = strlen(text);
+	// The on-screen keyboard comes straight here.
+	if (text_.size() + len > maxLen_) {
+		return;
+	}
 	for (size_t i = 0; i < len; i++) {
 		text_.insert(text_.begin() + caret_, text[i]);
 		caret_++;
@@ -1537,9 +1722,15 @@ void ProgressBar::GetContentDimensions(const UIContext &dc, float &w, float &h) 
 void ProgressBar::Draw(UIContext &dc) {
 	char temp[32];
 	snprintf(temp, sizeof(temp), "%d%%", (int)(progress_ * 100.0f));
-	dc.Draw()->DrawImageCenterTexel(dc.GetTheme().whiteImage, bounds_.x, bounds_.y, bounds_.x + bounds_.w * progress_, bounds_.y2(), 0xc0c0c0c0);
-	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.DrawTextRect(temp, bounds_, 0xFFFFFFFF, ALIGN_CENTER);
+	// The track, then the part that's done.
+	const float radius = dc.GetTheme().choiceRoundRadius;
+	dc.FillRoundRect(dc.GetTheme().itemStyle.background, bounds_, radius, roundCorners_);
+	if (progress_ > 0.0f) {
+		Bounds done = bounds_;
+		done.w = std::max(bounds_.w * progress_, std::min(bounds_.w, radius * 2.0f));
+		dc.FillRoundRect(dc.GetTheme().itemFocusedStyle.background, done, radius, roundCorners_);
+	}
+	dc.DrawTextRect(dc.GetTheme().uiFont, temp, bounds_, 0xFFFFFFFF, ALIGN_CENTER);
 }
 
 std::string ProgressBar::DescribeText() const {
@@ -1616,17 +1807,51 @@ void TriggerButton::GetContentDimensions(const UIContext &dc, float &w, float &h
 	dc.Draw()->GetAtlas()->measureImage(imageBackground_, &w, &h);
 }
 
+void SliderKeyRepeat::Start(InputKeyCode key) {
+	key_ = key;
+	startTime_ = time_now_d();
+	lastTime_ = startTime_;
+	accum_ = 0.0;
+}
+
+int SliderKeyRepeat::Update(int numSteps) {
+	if (key_ == NKCODE_UNKNOWN) {
+		return 0;
+	}
+	// Starts at startRate steps per second and doubles every doublingTime seconds, up to a rate
+	// that crosses the whole range in two seconds.
+	const double delay = 0.3;
+	const double startRate = 6.0;
+	const double doublingTime = 0.6;
+	const double now = time_now_d();
+	const double held = now - startTime_ - delay;
+	if (held <= 0.0) {
+		lastTime_ = now;
+		return 0;
+	}
+	const double maxRate = std::max(startRate, numSteps * 0.5);
+	const double rate = std::min(maxRate, startRate * pow(2.0, held / doublingTime));
+	accum_ += rate * (now - lastTime_);
+	lastTime_ = now;
+	const int steps = (int)accum_;
+	accum_ -= steps;
+	return steps;
+}
+
 bool Slider::Key(const KeyInput &input) {
 	if (HasFocus() && (input.flags & KeyInputFlags::DOWN) && !(input.flags & KeyInputFlags::IS_REPEAT)) {
+		// The focus code sends its own repeats of a held key (without IS_REPEAT). We repeat it ourselves.
+		if (repeat_.IsHeld(input.keyCode)) {
+			return true;
+		}
 		if (ApplyKey(input.keyCode)) {
 			Clamp();
-			repeat_ = 0;
-			repeatCode_ = input.keyCode;
+			repeat_.Start(input.keyCode);
 			return true;
 		}
 		return false;
-	} else if ((input.flags & KeyInputFlags::UP) && input.keyCode == repeatCode_) {
-		repeat_ = -1;
+	} else if ((input.flags & KeyInputFlags::UP) && repeat_.IsHeld(input.keyCode)) {
+		repeat_.Stop();
 		return false;
 	} else {
 		return false;
@@ -1648,7 +1873,7 @@ bool Slider::ApplyKey(InputKeyCode keyCode) {
 		case NKCODE_DPAD_LEFT:
 		case NKCODE_MINUS:
 		case NKCODE_NUMPAD_SUBTRACT:
-		case NKCODE_PAGE_DOWN:
+		case NKCODE_PAGE_UP:
 			if (curIndex >= 1) {
 				*value_ = fixedChoices_[curIndex - 1];
 			}
@@ -1656,7 +1881,7 @@ bool Slider::ApplyKey(InputKeyCode keyCode) {
 		case NKCODE_DPAD_RIGHT:
 		case NKCODE_PLUS:
 		case NKCODE_NUMPAD_ADD:
-		case NKCODE_PAGE_UP:
+		case NKCODE_PAGE_DOWN:
 			if (curIndex < numFixedChoices_ - 1) {
 				*value_ = fixedChoices_[curIndex + 1];
 			}
@@ -1699,6 +1924,8 @@ bool Slider::ApplyKey(InputKeyCode keyCode) {
 		}
 	}
 
+	// So the handler doesn't see a value past the ends.
+	Clamp();
 	EventParams params{};
 	params.v = this;
 	params.a = (uint32_t)(*value_);
@@ -1723,7 +1950,7 @@ bool Slider::Touch(const TouchInput &input) {
 	}
 
 	// Cancel any key repeat.
-	repeat_ = -1;
+	repeat_.Stop();
 	return contains;
 }
 
@@ -1759,8 +1986,7 @@ void Slider::Draw(UIContext &dc) {
 		snprintf(temp, sizeof(temp), "%d%%", *value_);
 	else
 		snprintf(temp, sizeof(temp), "%d", *value_);
-	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.DrawText(temp, bounds_.x2() - 22, bounds_.centerY(), sliderColor, ALIGN_CENTER | FLAG_DYNAMIC_ASCII);
+	dc.DrawText(dc.GetTheme().uiFont, temp, bounds_.x2() - 22, bounds_.centerY(), sliderColor, ALIGN_CENTER | FLAG_DYNAMIC_ASCII);
 }
 
 std::string Slider::DescribeText() const {
@@ -1771,18 +1997,10 @@ std::string Slider::DescribeText() const {
 
 void Slider::Update() {
 	View::Update();
-	if (repeat_ >= 0) {
-		repeat_++;
-	}
-
-	if (repeat_ >= 47) {
-		ApplyKey(repeatCode_);
-		if ((maxValue_ - minValue_) / step_ >= 300) {
-			ApplyKey(repeatCode_);
-		}
-		Clamp();
-	} else if (repeat_ >= 12 && (repeat_ & 1) == 1) {
-		ApplyKey(repeatCode_);
+	const int numSteps = numFixedChoices_ ? (int)numFixedChoices_ : (maxValue_ - minValue_) / step_;
+	const int steps = repeat_.Update(numSteps);
+	for (int i = 0; i < steps; i++) {
+		ApplyKey(repeat_.Key());
 		Clamp();
 	}
 }
@@ -1819,15 +2037,18 @@ void Slider::GetContentDimensions(const UIContext &dc, float &w, float &h) const
 
 bool SliderFloat::Key(const KeyInput &input) {
 	if (HasFocus() && (input.flags & KeyInputFlags::DOWN) && !(input.flags & KeyInputFlags::IS_REPEAT)) {
+		// See Slider::Key.
+		if (repeat_.IsHeld(input.keyCode)) {
+			return true;
+		}
 		if (ApplyKey(input.keyCode)) {
 			Clamp();
-			repeat_ = 0;
-			repeatCode_ = input.keyCode;
+			repeat_.Start(input.keyCode);
 			return true;
 		}
 		return false;
-	} else if ((input.flags & KeyInputFlags::UP) && input.keyCode == repeatCode_) {
-		repeat_ = -1;
+	} else if ((input.flags & KeyInputFlags::UP) && repeat_.IsHeld(input.keyCode)) {
+		repeat_.Stop();
 		return false;
 	} else {
 		return false;
@@ -1864,6 +2085,7 @@ bool SliderFloat::ApplyKey(InputKeyCode keyCode) {
 
 	_dbg_assert_(!my_isnanorinf(*value_));
 
+	Clamp();
 	EventParams params{};
 	params.v = this;
 	params.a = (uint32_t)(*value_);
@@ -1886,7 +2108,7 @@ bool SliderFloat::Touch(const TouchInput &input) {
 	}
 
 	// Cancel any key repeat.
-	repeat_ = -1;
+	repeat_.Stop();
 	return contains;
 }
 
@@ -1916,8 +2138,7 @@ void SliderFloat::Draw(UIContext &dc) {
 	dc.Draw()->DrawImage(dc.GetTheme().sliderKnob, knobX, bounds_.centerY(), 1.0f, sliderColor, ALIGN_CENTER);
 	char temp[64];
 	snprintf(temp, sizeof(temp), "%0.2f", *value_);
-	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.DrawText(temp, bounds_.x2() - 22, bounds_.centerY(), sliderColor, ALIGN_CENTER);
+	dc.DrawText(dc.GetTheme().uiFont, temp, bounds_.x2() - 22, bounds_.centerY(), sliderColor, ALIGN_CENTER);
 }
 
 std::string SliderFloat::DescribeText() const {
@@ -1926,15 +2147,10 @@ std::string SliderFloat::DescribeText() const {
 
 void SliderFloat::Update() {
 	View::Update();
-	if (repeat_ >= 0) {
-		repeat_++;
-	}
-
-	if (repeat_ >= 47) {
-		ApplyKey(repeatCode_);
-		Clamp();
-	} else if (repeat_ >= 12 && (repeat_ & 1) == 1) {
-		ApplyKey(repeatCode_);
+	// ApplyKey steps by a 50th of the range.
+	const int steps = repeat_.Update(50);
+	for (int i = 0; i < steps; i++) {
+		ApplyKey(repeat_.Key());
 		Clamp();
 	}
 }

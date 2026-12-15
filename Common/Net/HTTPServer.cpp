@@ -13,6 +13,7 @@
 
 #else
 
+#include <sys/select.h>       /*  FD_SETSIZE                */
 #include <sys/socket.h>       /*  socket definitions        */
 #include <sys/types.h>        /*  socket types              */
 #include <sys/wait.h>         /*  for waitpid()             */
@@ -43,10 +44,14 @@
 #include "Common/Log.h"
 
 
-void NewThreadExecutor::Run(std::function<void()> func) {
+bool NewThreadExecutor::Run(std::function<void()> func) {
 	// Every connection gets a thread, and we only ever joined them at shutdown - so a server that
 	// had served N connections was still holding N joinable std::threads. Reap the finished ones.
 	Prune();
+	if (workers_.size() >= MAX_WORKERS) {
+		// Otherwise anyone who can connect gets a thread per connection, until creating one throws.
+		return false;
+	}
 
 	auto done = std::make_shared<std::atomic<bool>>(false);
 	Worker worker;
@@ -56,6 +61,7 @@ void NewThreadExecutor::Run(std::function<void()> func) {
 		done->store(true, std::memory_order_release);
 	});
 	workers_.push_back(std::move(worker));
+	return true;
 }
 
 void NewThreadExecutor::Prune() {
@@ -210,7 +216,11 @@ bool Server::Listen(int port, const char *reason, net::DNSType type) {
 	return success;
 }
 
-bool Server::Listen4(int port, const char *reason) {
+bool Server::ListenLoopback(int port, const char *reason) {
+	return Listen4(port, reason, true);
+}
+
+bool Server::Listen4(int port, const char *reason, bool loopback) {
 	listenerSock_ = socket(AF_INET, SOCK_STREAM, 0);
 	if (listenerSock_ < 0)
 		return false;
@@ -218,7 +228,7 @@ bool Server::Listen4(int port, const char *reason) {
 	struct sockaddr_in server_addr;
 	memset(&server_addr, 0, sizeof(server_addr));
 	server_addr.sin_family = AF_INET;
-	server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	server_addr.sin_addr.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);
 	server_addr.sin_port = htons(port);
 
 	SetPortReusePolicy(listenerSock_);
@@ -328,7 +338,18 @@ bool Server::RunSlice(double timeout) {
 	socklen_t client_addr_size = sizeof(client_addr);
 	int conn_fd = accept(listenerSock_, &client_addr.sa, &client_addr_size);
 	if (conn_fd >= 0) {
-		executor_->Run(std::bind(&Server::HandleConnection, this, conn_fd));
+#if !PPSSPP_PLATFORM(WINDOWS)
+		// The sinks and the WebSocket server wait on the socket with select().
+		if (conn_fd >= FD_SETSIZE) {
+			WARN_LOG(Log::HTTP, "Too many open files, dropping connection");
+			closesocket(conn_fd);
+			return true;
+		}
+#endif
+		if (!executor_->Run(std::bind(&Server::HandleConnection, this, conn_fd))) {
+			WARN_LOG(Log::HTTP, "Too many connections, dropping one");
+			closesocket(conn_fd);
+		}
 		return true;
 	}
 	else {

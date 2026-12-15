@@ -1,9 +1,11 @@
+#include <algorithm>
 #include <cstdint>
 
 #include <map>
 #include <sstream>
 
 #include "Common/Log.h"
+#include "Common/Profiler/Profiler.h"
 #include "Common/StringUtils.h"
 #include "Common/TimeUtil.h"
 
@@ -26,8 +28,13 @@
 
 using namespace PPSSPP_VK;
 
+// See BindFramebufferAsRenderTarget.
+static const size_t MAX_STEPS_PER_SUBMIT = 1000;
+
 // renderPass is an example of the "compatibility class" or RenderPassType type.
 bool VKRGraphicsPipeline::Create(VulkanContext *vulkan, VkRenderPass compatibleRenderPass, RenderPassType rpType, VkSampleCountFlagBits sampleCount, double scheduleTime, int countToCompile) {
+	PROFILE_THIS_SCOPE("pipeline_create");
+	PROFILE_LABEL_COPY(tag_.c_str());
 	// Good torture test to test the shutdown-while-precompiling-shaders issue on PC where it's normally
 	// hard to catch because shaders compile so fast.
 	// sleep_ms(200);
@@ -50,8 +57,12 @@ bool VKRGraphicsPipeline::Create(VulkanContext *vulkan, VkRenderPass compatibleR
 	}
 
 	// Fill in the last part of the desc since now it's time to block.
-	VkShaderModule vs = desc->vertexShader->BlockUntilReady();
-	VkShaderModule fs = desc->fragmentShader->BlockUntilReady();
+	VkShaderModule vs, fs;
+	{
+		PROFILE_THIS_SCOPE("wait_shaders");
+		vs = desc->vertexShader->BlockUntilReady();
+		fs = desc->fragmentShader->BlockUntilReady();
+	}
 
 	if (!vs || !fs) {
 		ERROR_LOG(Log::G3D, "Failed creating graphics pipeline - missing shader modules");
@@ -89,7 +100,7 @@ bool VKRGraphicsPipeline::Create(VulkanContext *vulkan, VkRenderPass compatibleR
 
 	VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	ms.rasterizationSamples = multisample ? sampleCount : VK_SAMPLE_COUNT_1_BIT;
-	if (multisample && (flags_ & PipelineFlags::USES_DISCARD)) {
+	if (multisample && (flags_ & PipelineFlags::WANTS_SAMPLE_SHADING)) {
 		// Extreme quality
 		ms.sampleShadingEnable = true;
 		ms.minSampleShading = 1.0f;
@@ -123,9 +134,13 @@ bool VKRGraphicsPipeline::Create(VulkanContext *vulkan, VkRenderPass compatibleR
 	pipe.basePipelineIndex = 0;
 	pipe.subpass = 0;
 
+	std::unique_lock<std::mutex> compileLock = vulkan->LockShaderCompile();
 	double start = time_now_d();
 	VkPipeline vkpipeline;
 	VkResult result = vkCreateGraphicsPipelines(vulkan->GetDevice(), desc->pipelineCache, 1, &pipe, nullptr, &vkpipeline);
+	if (compileLock.owns_lock()) {
+		compileLock.unlock();
+	}
 
 	double now = time_now_d();
 	double taken_ms_since_scheduling = (now - scheduleTime) * 1000.0;
@@ -170,8 +185,8 @@ bool VKRGraphicsPipeline::Create(VulkanContext *vulkan, VkRenderPass compatibleR
 void VKRGraphicsPipeline::DestroyVariants(VulkanContext *vulkan, bool msaaOnly) {
 	// Called from InvalidateMSAAPipelines on the main thread, mid-frame, while the render thread may be
 	// reading and replacing these same slots in PerformRenderPass - so take the lock that's documented
-	// as protecting the array. It also has to be held across the delete below, or the render thread can
-	// be left holding a freed Promise.
+	// as protecting the array. The render thread waits for a Promise without the lock, so the Promise
+	// is deleted later, like the VkPipeline.
 	std::lock_guard<std::mutex> lock(mutex_);
 
 	for (size_t i = 0; i < (size_t)RenderPassType::TYPE_COUNT; i++) {
@@ -187,7 +202,9 @@ void VKRGraphicsPipeline::DestroyVariants(VulkanContext *vulkan, bool msaaOnly) 
 		}
 		// The array owns the Promise - DestroyVariantsInstant deletes it too. Forgetting it here leaked
 		// one per destroyed variant on every MSAA or resolution change.
-		delete this->pipeline[i];
+		vulkan->Delete().QueueCallback([promise = this->pipeline[i]](VulkanContext *vulkan) {
+			delete promise;
+		});
 		this->pipeline[i] = nullptr;
 	}
 	sampleCount_ = VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM;
@@ -310,14 +327,15 @@ VulkanRenderManager::VulkanRenderManager(VulkanContext *vulkan, bool useThread, 
 	useRenderThread_(useThread),
 	frameTimeHistory_(frameTimeHistory)
 {
-	inflightFramesAtStart_ = vulkan_->GetInflightFrames();
-
 	// For present timing experiments. Disabled for now.
 	measurePresentTime_ = false;
 
 	frameDataShared_.Init(vulkan, useThread, measurePresentTime_);
 
-	for (int i = 0; i < inflightFramesAtStart_; i++) {
+	// All of them, not just the current inflight frame count: that can go up later (on the next
+	// CreateBackbuffers after SetInflightFrames), and the VulkanContext keeps its count across render
+	// managers.
+	for (int i = 0; i < VulkanContext::MAX_INFLIGHT_FRAMES; i++) {
 		frameData_[i].Init(vulkan, i);
 	}
 
@@ -359,6 +377,41 @@ bool VulkanRenderManager::CreateBackbuffers() {
 	return true;
 }
 
+// A view of a swapchain image, in the main swapchain's format, and a semaphore to present it with.
+static void InitSwapchainImageData(VulkanContext *vulkan, VkImage image, SwapchainImageData *data) {
+	static const VkSemaphoreCreateInfo semaphoreCreateInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+	data->image = image;
+	VkResult res = vkCreateSemaphore(vulkan->GetDevice(), &semaphoreCreateInfo, nullptr, &data->renderingCompleteSemaphore);
+	_dbg_assert_(res == VK_SUCCESS);
+
+	VkImageViewCreateInfo color_image_view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+	color_image_view.format = vulkan->GetSwapchainFormat();
+
+	_dbg_assert_(color_image_view.format != VK_FORMAT_UNDEFINED);
+
+	color_image_view.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+	color_image_view.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+	color_image_view.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+	color_image_view.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+	color_image_view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	color_image_view.subresourceRange.baseMipLevel = 0;
+	color_image_view.subresourceRange.levelCount = 1;
+	color_image_view.subresourceRange.baseArrayLayer = 0;
+	const int layers = vulkan->GetBackbufferLayers();
+	color_image_view.subresourceRange.layerCount = layers;
+	color_image_view.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+	color_image_view.flags = 0;
+	color_image_view.image = image;
+
+	// We leave the images as UNDEFINED, there's no need to pre-transition them as
+	// the backbuffer renderpass starts out with them being auto-transitioned from UNDEFINED anyway.
+	// Also, turns out it's illegal to transition un-acquired images, thanks Hans-Kristian. See #11417.
+
+	res = vkCreateImageView(vulkan->GetDevice(), &color_image_view, nullptr, &data->view);
+	vulkan->SetDebugName(data->view, VK_OBJECT_TYPE_IMAGE_VIEW, "swapchain_view");
+	_dbg_assert_(res == VK_SUCCESS);
+}
+
 bool VulkanRenderManager::CreateSwapchainViewsAndDepth(VkCommandBuffer cmdInit, VulkanBarrierBatch *barriers, FrameDataShared &frameDataShared) {
 	std::vector<VkImage> swapchainImages;
 	if (VulkanPresentation *presentation = vulkan_->GetPresentation()) {
@@ -379,39 +432,10 @@ bool VulkanRenderManager::CreateSwapchainViewsAndDepth(VkCommandBuffer cmdInit, 
 		}
 	}
 
-	static const VkSemaphoreCreateInfo semaphoreCreateInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
 	for (uint32_t i = 0; i < frameDataShared.swapchainImageCount_; i++) {
 		SwapchainImageData sc_buffer{};
-		sc_buffer.image = swapchainImages[i];
-		VkResult res = vkCreateSemaphore(vulkan_->GetDevice(), &semaphoreCreateInfo, nullptr, &sc_buffer.renderingCompleteSemaphore);
-		_dbg_assert_(res == VK_SUCCESS);
-
-		VkImageViewCreateInfo color_image_view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-		color_image_view.format = vulkan_->GetSwapchainFormat();
-
-		_dbg_assert_(color_image_view.format != VK_FORMAT_UNDEFINED);
-
-		color_image_view.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
-		color_image_view.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
-		color_image_view.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
-		color_image_view.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
-		color_image_view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		color_image_view.subresourceRange.baseMipLevel = 0;
-		color_image_view.subresourceRange.levelCount = 1;
-		color_image_view.subresourceRange.baseArrayLayer = 0;
-		color_image_view.subresourceRange.layerCount = 1;  // TODO: Investigate hw-assisted stereo.
-		color_image_view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-		color_image_view.flags = 0;
-		color_image_view.image = sc_buffer.image;
-
-		// We leave the images as UNDEFINED, there's no need to pre-transition them as
-		// the backbuffer renderpass starts out with them being auto-transitioned from UNDEFINED anyway.
-		// Also, turns out it's illegal to transition un-acquired images, thanks Hans-Kristian. See #11417.
-
-		res = vkCreateImageView(vulkan_->GetDevice(), &color_image_view, nullptr, &sc_buffer.view);
-		vulkan_->SetDebugName(sc_buffer.view, VK_OBJECT_TYPE_IMAGE_VIEW, "swapchain_view");
+		InitSwapchainImageData(vulkan_, swapchainImages[i], &sc_buffer);
 		frameDataShared.swapchainImages_.push_back(sc_buffer);
-		_dbg_assert_(res == VK_SUCCESS);
 	}
 
 	// Must be before InitBackbufferRenderPass.
@@ -494,6 +518,9 @@ void VulkanRenderManager::StopThreads() {
 	for (int i = 0; i < vulkan_->GetInflightFrames(); i++) {
 		auto &frameData = frameData_[i];
 		// Zero the queries so we don't try to pull them later.
+		if (insideFrame_ && i == vulkan_->GetCurFrame()) {
+			continue;
+		}
 		frameData.profile.timestampDescriptions.clear();
 	}
 
@@ -533,6 +560,212 @@ void VulkanRenderManager::DestroyBackbuffers() {
 	queueRunner_.DestroyBackBuffers();
 }
 
+VKRSwapchain *VulkanRenderManager::CreateExtraSwapchain(WindowSystem winsys, void *data1, void *data2, int width, int height, std::string *error) {
+	if (vulkan_->GetPresentation() || !vulkan_->HasRealSwapchain()) {
+		*error = "No main swapchain to go with";
+		return nullptr;
+	}
+	if (extraSwapchains_.size() >= MAX_EXTRA_SWAPCHAINS) {
+		*error = "Too many swapchains";
+		return nullptr;
+	}
+	VKRSwapchain *swapchain = new VKRSwapchain();
+	VkResult res = vulkan_->CreateSurface(winsys, data1, data2, &swapchain->surface);
+	if (res != VK_SUCCESS) {
+		*error = StringFromFormat("Failed to create a surface: %s", VulkanResultToString(res));
+		delete swapchain;
+		return nullptr;
+	}
+	// Present from the queue we render on.
+	VkBool32 supported = VK_FALSE;
+	vkGetPhysicalDeviceSurfaceSupportKHR(vulkan_->GetCurrentPhysicalDevice(), vulkan_->GetGraphicsQueueFamilyIndex(), swapchain->surface, &supported);
+	if (!supported) {
+		*error = "The graphics queue can't present to the surface";
+		vkDestroySurfaceKHR(vulkan_->GetInstance(), swapchain->surface, nullptr);
+		delete swapchain;
+		return nullptr;
+	}
+	static const VkSemaphoreCreateInfo semaphoreCreateInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+	for (VkSemaphore &semaphore : swapchain->acquireSemaphores) {
+		vkCreateSemaphore(vulkan_->GetDevice(), &semaphoreCreateInfo, nullptr, &semaphore);
+	}
+	swapchain->requestedWidth = width;
+	swapchain->requestedHeight = height;
+	// Nothing refers to it yet, so the render thread can keep going.
+	if (!InitExtraSwapchain(swapchain, error)) {
+		DestroyExtraSwapchainResources(swapchain);
+		for (VkSemaphore semaphore : swapchain->acquireSemaphores) {
+			vkDestroySemaphore(vulkan_->GetDevice(), semaphore, nullptr);
+		}
+		vkDestroySurfaceKHR(vulkan_->GetInstance(), swapchain->surface, nullptr);
+		delete swapchain;
+		return nullptr;
+	}
+	extraSwapchains_.push_back(swapchain);
+	return swapchain;
+}
+
+bool VulkanRenderManager::InitExtraSwapchain(VKRSwapchain *swapchain, std::string *error) {
+	VkPhysicalDevice physicalDevice = vulkan_->GetCurrentPhysicalDevice();
+	VkSurfaceCapabilitiesKHR caps{};
+	VkResult res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, swapchain->surface, &caps);
+	if (res != VK_SUCCESS) {
+		*error = StringFromFormat("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: %s", VulkanResultToString(res));
+		return false;
+	}
+
+	// The same format as the main swapchain, so the backbuffer render pass and its pipelines work for both.
+	const VkFormat format = vulkan_->GetSwapchainFormat();
+	uint32_t formatCount = 0;
+	vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, swapchain->surface, &formatCount, nullptr);
+	std::vector<VkSurfaceFormatKHR> formats(formatCount);
+	vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, swapchain->surface, &formatCount, formats.data());
+	const VkSurfaceFormatKHR *surfaceFormat = nullptr;
+	for (const VkSurfaceFormatKHR &f : formats) {
+		if (f.format == format) {
+			surfaceFormat = &f;
+			break;
+		}
+	}
+	if (!surfaceFormat) {
+		*error = StringFromFormat("The surface doesn't support the main swapchain's format (%d)", (int)format);
+		return false;
+	}
+
+	// 0xFFFFFFFF means the swapchain decides. MoltenVK can report 0 for a layer that's not been sized yet.
+	VkExtent2D extent = caps.currentExtent;
+	if (extent.width == 0xFFFFFFFF || extent.width == 0 || extent.height == 0) {
+		extent.width = std::clamp((uint32_t)swapchain->requestedWidth, caps.minImageExtent.width, caps.maxImageExtent.width);
+		extent.height = std::clamp((uint32_t)swapchain->requestedHeight, caps.minImageExtent.height, caps.maxImageExtent.height);
+	}
+	if (extent.width == 0 || extent.height == 0) {
+		*error = "The surface has no size";
+		return false;
+	}
+
+	uint32_t imageCount = caps.minImageCount + 1;
+	if (caps.maxImageCount > 0) {
+		imageCount = std::min(imageCount, caps.maxImageCount);
+	}
+
+	VkSwapchainCreateInfoKHR info{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
+	info.surface = swapchain->surface;
+	info.minImageCount = imageCount;
+	info.imageFormat = surfaceFormat->format;
+	info.imageColorSpace = surfaceFormat->colorSpace;
+	info.imageExtent = extent;
+	info.imageArrayLayers = 1;
+	info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+	info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+	if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)) {
+		// Take the lowest bit that's supported.
+		info.compositeAlpha = (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & (~caps.supportedCompositeAlpha + 1));
+	}
+	info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+	info.clipped = VK_TRUE;
+	res = vkCreateSwapchainKHR(vulkan_->GetDevice(), &info, nullptr, &swapchain->swapchain);
+	if (res != VK_SUCCESS) {
+		*error = StringFromFormat("vkCreateSwapchainKHR failed: %s", VulkanResultToString(res));
+		swapchain->swapchain = VK_NULL_HANDLE;
+		return false;
+	}
+	swapchain->extent = extent;
+
+	uint32_t count = 0;
+	vkGetSwapchainImagesKHR(vulkan_->GetDevice(), swapchain->swapchain, &count, nullptr);
+	std::vector<VkImage> images(count);
+	vkGetSwapchainImagesKHR(vulkan_->GetDevice(), swapchain->swapchain, &count, images.data());
+
+	if (!queueRunner_.CreateDepthStencilImage(extent.width, extent.height, 1, &swapchain->depthImage, &swapchain->depthAlloc, &swapchain->depthView, &postInitBarrier_, "ExtraSwapchainDepth")) {
+		*error = "Failed to create the depth buffer";
+		return false;
+	}
+	for (VkImage image : images) {
+		SwapchainImageData data{};
+		InitSwapchainImageData(vulkan_, image, &data);
+		swapchain->images.push_back(data);
+		VkFramebuffer framebuffer = queueRunner_.CreateBackbufferFramebuffer(data.view, swapchain->depthView, extent.width, extent.height);
+		if (framebuffer == VK_NULL_HANDLE) {
+			*error = "Failed to create a framebuffer";
+			return false;
+		}
+		swapchain->framebuffers.push_back(framebuffer);
+	}
+	swapchain->outOfDate = false;
+	swapchain->suboptimalFrames = 0;
+	INFO_LOG(Log::G3D, "Created an additional swapchain: %dx%d, %d images", extent.width, extent.height, (int)count);
+	return true;
+}
+
+// Only once the GPU and the render thread are done with it, or it was never used.
+void VulkanRenderManager::DestroyExtraSwapchainResources(VKRSwapchain *swapchain) {
+	VkDevice device = vulkan_->GetDevice();
+	for (VkFramebuffer framebuffer : swapchain->framebuffers) {
+		vulkan_->Delete().QueueDeleteFramebuffer(framebuffer);
+	}
+	swapchain->framebuffers.clear();
+	for (SwapchainImageData &image : swapchain->images) {
+		vulkan_->Delete().QueueDeleteImageView(image.view);
+		vkDestroySemaphore(device, image.renderingCompleteSemaphore, nullptr);
+	}
+	swapchain->images.clear();
+	if (swapchain->depthView) {
+		vulkan_->Delete().QueueDeleteImageView(swapchain->depthView);
+		swapchain->depthView = VK_NULL_HANDLE;
+	}
+	if (swapchain->depthImage) {
+		vulkan_->Delete().QueueDeleteImageAllocation(swapchain->depthImage, swapchain->depthAlloc);
+		swapchain->depthImage = VK_NULL_HANDLE;
+		swapchain->depthAlloc = VK_NULL_HANDLE;
+	}
+	if (swapchain->swapchain) {
+		vkDestroySwapchainKHR(device, swapchain->swapchain, nullptr);
+		swapchain->swapchain = VK_NULL_HANDLE;
+	}
+	swapchain->acquired = false;
+}
+
+void VulkanRenderManager::RecreateExtraSwapchain(VKRSwapchain *swapchain) {
+	const bool threadsRunning = compileThread_.joinable();
+	StopThreads();
+	vulkan_->WaitUntilQueueIdle();
+	DestroyExtraSwapchainResources(swapchain);
+	std::string error;
+	if (!InitExtraSwapchain(swapchain, &error)) {
+		// It stays without images, and its passes are skipped, until it's resized or destroyed.
+		ERROR_LOG(Log::G3D, "Failed to recreate an additional swapchain: %s", error.c_str());
+		DestroyExtraSwapchainResources(swapchain);
+		swapchain->outOfDate = false;
+	}
+	if (threadsRunning) {
+		StartThreads();
+	}
+}
+
+void VulkanRenderManager::ResizeExtraSwapchain(VKRSwapchain *swapchain, int width, int height) {
+	swapchain->requestedWidth = width;
+	swapchain->requestedHeight = height;
+	RecreateExtraSwapchain(swapchain);
+}
+
+void VulkanRenderManager::DestroyExtraSwapchain(VKRSwapchain *swapchain) {
+	const bool threadsRunning = compileThread_.joinable();
+	StopThreads();
+	vulkan_->WaitUntilQueueIdle();
+	DestroyExtraSwapchainResources(swapchain);
+	for (VkSemaphore semaphore : swapchain->acquireSemaphores) {
+		vkDestroySemaphore(vulkan_->GetDevice(), semaphore, nullptr);
+	}
+	vkDestroySurfaceKHR(vulkan_->GetInstance(), swapchain->surface, nullptr);
+	extraSwapchains_.erase(std::remove(extraSwapchains_.begin(), extraSwapchains_.end(), swapchain), extraSwapchains_.end());
+	delete swapchain;
+	if (threadsRunning) {
+		StartThreads();
+	}
+}
+
 // Hm, I'm finding the occasional report of these asserts.
 void VulkanRenderManager::CheckNothingPending() {
 	_assert_(pipelinesToCheck_.empty());
@@ -544,6 +777,8 @@ void VulkanRenderManager::CheckNothingPending() {
 
 VulkanRenderManager::~VulkanRenderManager() {
 	INFO_LOG(Log::G3D, "VulkanRenderManager destructor");
+	// Their owners (the outputs) destroy them first, on device loss. Left over, they'd outlive the device.
+	_dbg_assert_(extraSwapchains_.empty());
 
 	{
 		std::unique_lock<std::mutex> lock(compileQueueMutex_);
@@ -563,7 +798,7 @@ VulkanRenderManager::~VulkanRenderManager() {
 
 	VkDevice device = vulkan_->GetDevice();
 	frameDataShared_.Destroy(vulkan_);
-	for (int i = 0; i < inflightFramesAtStart_; i++) {
+	for (int i = 0; i < VulkanContext::MAX_INFLIGHT_FRAMES; i++) {
 		frameData_[i].Destroy(vulkan_);
 	}
 	queueRunner_.DestroyDeviceObjects();
@@ -598,11 +833,17 @@ void VulkanRenderManager::CompileThreadFunc() {
 		// Those with the same pairs of shaders should be on the same thread, at least on NVIDIA.
 		// I don't think PowerVR cares though, it doesn't seem to reuse information between the compiles,
 		// so we might want a different splitting algorithm there.
+		// If they can't compile in parallel anyway, use a single task, to not block a lot of worker threads.
+		const bool singleTask = vulkan_->SerializeShaderCompiles();
 		for (auto &entry : toCompile) {
 			switch (entry.type) {
 			case CompileQueueEntry::Type::GRAPHICS:
 			{
-				map[std::make_pair(entry.graphics->desc->vertexShader, entry.graphics->desc->fragmentShader)].push_back(
+				std::pair<Promise<VkShaderModule> *, Promise<VkShaderModule> *> key{};
+				if (!singleTask) {
+					key = std::make_pair(entry.graphics->desc->vertexShader, entry.graphics->desc->fragmentShader);
+				}
+				map[key].push_back(
 					SinglePipelineTask{
 						entry.graphics,
 						entry.compatibleRenderPass,
@@ -682,7 +923,6 @@ void VulkanRenderManager::RenderThreadFunc() {
 void VulkanRenderManager::PresentWaitThreadFunc() {
 	SetCurrentThreadName("PresentWait");
 
-#if !PPSSPP_PLATFORM(IOS_APP_STORE)
 	_dbg_assert_(vkWaitForPresentKHR != nullptr);
 
 	uint64_t waitedId = frameIdGen_;
@@ -699,7 +939,6 @@ void VulkanRenderManager::PresentWaitThreadFunc() {
 		}
 		_dbg_assert_(waitedId <= frameIdGen_);
 	}
-#endif
 
 	INFO_LOG(Log::G3D, "Leaving PresentWaitThreadFunc()");
 }
@@ -734,6 +973,12 @@ void VulkanRenderManager::PollPresentTiming() {
 void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfiler) {
 	double frameBeginTime = time_now_d();
 	VLOG("BeginFrame");
+
+	for (VKRSwapchain *swapchain : extraSwapchains_) {
+		if (swapchain->outOfDate) {
+			RecreateExtraSwapchain(swapchain);
+		}
+	}
 	VkDevice device = vulkan_->GetDevice();
 
 	int curFrame = vulkan_->GetCurFrame();
@@ -743,6 +988,7 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 	// Makes sure the submission from the previous time around has happened. Otherwise
 	// we are not allowed to wait from another thread here..
 	if (useRenderThread_) {
+		PROFILE_THIS_SCOPE("wait_submit");
 		std::unique_lock<std::mutex> lock(frameData.fenceMutex);
 		while (!frameData.readyForFence) {
 			frameData.fenceCondVar.wait(lock);
@@ -759,8 +1005,11 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 
 	// This must be the very first Vulkan call we do in a new frame.
 	// Makes sure the very last command buffer from the frame before the previous has been fully executed.
-	if (vkWaitForFences(device, 1, &frameData.fence, true, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
-		_assert_msg_(false, "Device lost in vkWaitForFences");
+	{
+		PROFILE_THIS_SCOPE("wait_gpu");
+		if (vkWaitForFences(device, 1, &frameData.fence, true, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
+			_assert_msg_(false, "Device lost in vkWaitForFences");
+		}
 	}
 
 	if (!RecreatePresentationIfNeeded()) {
@@ -894,39 +1143,20 @@ VkCommandBuffer VulkanRenderManager::GetInitCmd() {
 	return frameData_[curFrame].GetInitCmd(vulkan_);
 }
 
-void VulkanRenderManager::ReportBadStateForDraw() {
-	const char *cause1 = "";
-	char cause2[256];
-	cause2[0] = '\0';
-	if (!curRenderStep_) {
-		cause1 = "No current render step";
-	}
-	if (curRenderStep_ && curRenderStep_->stepType != VKRStepType::RENDER) {
-		cause1 = "Not a render step: ";
-		std::string str = VulkanQueueRunner::StepToString(vulkan_, *curRenderStep_);
-		truncate_cpy(cause2, str);
-	}
-	ERROR_LOG_REPORT_ONCE(baddraw, Log::G3D, "Can't draw: %s%s. Step count: %d", cause1, cause2, (int)steps_.size());
-}
-
-int VulkanRenderManager::WaitForPipelines() {
+bool VulkanRenderManager::PipelinesPending() {
 	// Pipelines still in the queue, or taken off it but not yet made into tasks, aren't in flight yet.
-	while (true) {
-		{
-			std::unique_lock<std::mutex> lock(compileQueueMutex_);
-			if (compileQueue_.empty() && !compileScheduling_) {
-				break;
-			}
-		}
-		sleep_ms(2, "pipeline-queue-wait");
-	}
-	return CreateMultiPipelinesTask::WaitForAll();
+	std::unique_lock<std::mutex> lock(compileQueueMutex_);
+	return !compileQueue_.empty() || compileScheduling_ || CreateMultiPipelinesTask::tasksInFlight_ > 0;
 }
 
 VKRGraphicsPipeline *VulkanRenderManager::CreateGraphicsPipeline(VKRGraphicsPipelineDesc *desc, PipelineFlags pipelineFlags, uint32_t variantBitmask, VkSampleCountFlagBits sampleCount, bool cacheLoad, const char *tag) {
 	if (!desc->vertexShader || !desc->fragmentShader) {
 		ERROR_LOG(Log::G3D, "Can't create graphics pipeline with missing vs/ps: %p %p", desc->vertexShader, desc->fragmentShader);
 		return nullptr;
+	}
+
+	if (sampleShadingBroken_) {
+		pipelineFlags &= ~PipelineFlags::WANTS_SAMPLE_SHADING;
 	}
 
 	VKRGraphicsPipeline *pipeline = new VKRGraphicsPipeline(pipelineFlags, tag);
@@ -1061,7 +1291,7 @@ void VulkanRenderManager::EndCurRenderStep() {
 	curPipelineFlags_ = (PipelineFlags)0;
 }
 
-void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRRenderPassLoadAction colorLoad, VKRRenderPassLoadAction depthLoad, VKRRenderPassLoadAction stencilLoad, uint32_t clearColor, float clearDepth, uint8_t clearStencil, const char *tag) {
+void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRRenderPassLoadAction colorLoad, VKRRenderPassLoadAction depthLoad, VKRRenderPassLoadAction stencilLoad, uint32_t clearColor, float clearDepth, uint8_t clearStencil, const char *tag, VKRSwapchain *swapchain) {
 	_dbg_assert_(insideFrame_);
 
 	if (!fb) {
@@ -1072,18 +1302,16 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 	}
 
 	// Eliminate dupes (bind of the framebuffer we already are rendering to), instantly convert to a clear if possible.
-	if (!steps_.empty() && steps_.back()->stepType == VKRStepType::RENDER && steps_.back()->render.framebuffer == fb) {
+	if (!steps_.empty() && steps_.back()->stepType == VKRStepType::RENDER && steps_.back()->render.framebuffer == fb && steps_.back()->render.swapchain == swapchain) {
 		u32 clearMask = 0;
 		if (colorLoad == VKRRenderPassLoadAction::CLEAR) {
 			clearMask |= VK_IMAGE_ASPECT_COLOR_BIT;
 		}
 		if (depthLoad == VKRRenderPassLoadAction::CLEAR) {
 			clearMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-			curPipelineFlags_ |= PipelineFlags::USES_DEPTH_STENCIL;
 		}
 		if (stencilLoad == VKRRenderPassLoadAction::CLEAR) {
 			clearMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-			curPipelineFlags_ |= PipelineFlags::USES_DEPTH_STENCIL;
 		}
 
 		// If we need a clear and the previous step has commands already, it's best to just add a clear and keep going.
@@ -1102,7 +1330,10 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 					curStepHasScissor_ = true;
 				}
 			}
-			if (clearMask != 0) {
+			if (clearMask != 0 && !MergeDepthStencilClear(clearMask, clearDepth, clearStencil)) {
+				if (depthLoad == VKRRenderPassLoadAction::CLEAR || stencilLoad == VKRRenderPassLoadAction::CLEAR) {
+					curPipelineFlags_ |= PipelineFlags::USES_DEPTH_STENCIL;
+				}
 				VkRenderData data{ VKRRenderCommand::CLEAR };
 				data.clear.clearColor = clearColor;
 				data.clear.clearZ = clearDepth;
@@ -1116,7 +1347,7 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 	}
 
 #ifdef _DEBUG
-	SanityCheckPassesOnAdd();
+	SanityCheckPassesOnAdd(fb, swapchain);
 #endif
 
 	// More redundant bind elimination.
@@ -1149,16 +1380,26 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 		} else if (depthLoad == VKRRenderPassLoadAction::DONT_CARE) {
 			depthLoad = stencilLoad;
 		} else if (stencilLoad == VKRRenderPassLoadAction::CLEAR) {
-			depthLoad = stencilLoad;
+			// Depth is KEEP: keep both, and clear the stencil in the pass. Clearing both wiped the depth that the
+			// stencil upload (StencilFromAlpha) keeps, and Silent Hill: Shattered Memories' flashlight, an EQUAL
+			// redraw over it, then failed everywhere on Mali.
+			stencilLoad = depthLoad;
 			lateClearMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
 		} else if (depthLoad == VKRRenderPassLoadAction::CLEAR) {
-			stencilLoad = depthLoad;
+			depthLoad = stencilLoad;
 			lateClearMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
 		}
 	}
 
+	// Adreno's kernel driver allocates a physically contiguous block per submit, sized by the render passes in it.
+	// With thousands of passes (Brave Story) that fails with ENOMEM and the fence never signals, so split the frame.
+	if (steps_.size() >= MAX_STEPS_PER_SUBMIT) {
+		FlushSync();
+	}
+
 	VKRStep *step = new VKRStep{ VKRStepType::RENDER };
 	step->render.framebuffer = fb;
+	step->render.swapchain = fb ? nullptr : swapchain;
 	step->render.colorLoad = colorLoad;
 	step->render.depthLoad = depthLoad;
 	step->render.stencilLoad = stencilLoad;
@@ -1191,6 +1432,11 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 		curHeightRaw_ = fb->height;
 		curWidth_ = fb->width;
 		curHeight_ = fb->height;
+	} else if (swapchain) {
+		curWidthRaw_ = swapchain->extent.width;
+		curHeightRaw_ = swapchain->extent.height;
+		curWidth_ = curWidthRaw_;
+		curHeight_ = curHeightRaw_;
 	} else {
 		curWidthRaw_ = vulkan_->GetBackbufferWidth();
 		curHeightRaw_ = vulkan_->GetBackbufferHeight();
@@ -1204,7 +1450,7 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 		}
 	}
 
-	if (colorLoad == VKRRenderPassLoadAction::CLEAR || depthLoad == VKRRenderPassLoadAction::CLEAR || stencilLoad == VKRRenderPassLoadAction::CLEAR) {
+	if (colorLoad == VKRRenderPassLoadAction::CLEAR || depthLoad == VKRRenderPassLoadAction::CLEAR || stencilLoad == VKRRenderPassLoadAction::CLEAR || lateClearMask != 0) {
 		curRenderArea_.SetRect(0, 0, curWidth_, curHeight_);
 	}
 
@@ -1226,29 +1472,13 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAspectFlags aspectBits, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, Draw::ReadbackMode mode, const char *tag) {
 	_dbg_assert_(insideFrame_);
 
-	for (int i = (int)steps_.size() - 1; i >= 0; i--) {
-		if (steps_[i]->stepType == VKRStepType::RENDER && steps_[i]->render.framebuffer == src) {
-			steps_[i]->render.numReads++;
-			break;
-		}
+	if (!src && mode == Draw::ReadbackMode::OLD_DATA_OK) {
+		// The backbuffer is a different image every frame, so there's no earlier copy of it to hand back.
+		_dbg_assert_msg_(false, "Delayed readback of the backbuffer (%s)", tag);
+		return false;
 	}
 
-	EndCurRenderStep();
-
-	VKRStep *step = new VKRStep{ VKRStepType::READBACK };
-	step->readback.aspectMask = aspectBits;
-	step->readback.src = src;
-	step->readback.srcRect.offset = { x, y };
-	step->readback.srcRect.extent = { (uint32_t)w, (uint32_t)h };
-	step->readback.delayed = mode == Draw::ReadbackMode::OLD_DATA_OK;
-	step->dependencies.insert(src);
-	step->tag = tag;
-	steps_.push_back(step);
-
-	if (mode == Draw::ReadbackMode::BLOCK) {
-		FlushSync();
-	}
-
+	// Work out the format first: a backbuffer we can't read must fail before the render pass is ended.
 	Draw::DataFormat srcFormat = Draw::DataFormat::UNDEFINED;
 	if (aspectBits & VK_IMAGE_ASPECT_COLOR_BIT) {
 		if (src) {
@@ -1285,9 +1515,32 @@ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAs
 		_assert_(false);
 	}
 
+	for (int i = (int)steps_.size() - 1; i >= 0; i--) {
+		if (steps_[i]->stepType == VKRStepType::RENDER && steps_[i]->render.framebuffer == src) {
+			steps_[i]->render.numReads++;
+			break;
+		}
+	}
+
+	EndCurRenderStep();
+
+	VKRStep *step = new VKRStep{ VKRStepType::READBACK };
+	step->readback.aspectMask = aspectBits;
+	step->readback.src = src;
+	step->readback.srcRect.offset = { x, y };
+	step->readback.srcRect.extent = { (uint32_t)w, (uint32_t)h };
+	step->readback.delayed = mode == Draw::ReadbackMode::OLD_DATA_OK;
+	step->dependencies.insert(src);
+	step->tag = tag;
+	steps_.push_back(step);
+
+	if (mode == Draw::ReadbackMode::BLOCK) {
+		FlushSync();
+	}
+
 	// Need to call this after FlushSync so the pixels are guaranteed to be ready in CPU-accessible VRAM.
 	return queueRunner_.CopyReadbackBuffer(frameData_[vulkan_->GetCurFrame()],
-		mode == Draw::ReadbackMode::OLD_DATA_OK ? src : nullptr, w, h, srcFormat, destFormat, pixelStride, pixels);
+		mode == Draw::ReadbackMode::OLD_DATA_OK ? src : nullptr, x, y, w, h, aspectBits, srcFormat, destFormat, pixelStride, pixels);
 }
 
 void VulkanRenderManager::CopyImageToMemorySync(VkImage image, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag) {
@@ -1306,7 +1559,7 @@ void VulkanRenderManager::CopyImageToMemorySync(VkImage image, int mipLevel, int
 	FlushSync();
 
 	// Need to call this after FlushSync so the pixels are guaranteed to be ready in CPU-accessible VRAM.
-	queueRunner_.CopyReadbackBuffer(frameData_[vulkan_->GetCurFrame()], nullptr, w, h, destFormat, destFormat, pixelStride, pixels);
+	queueRunner_.CopyReadbackBuffer(frameData_[vulkan_->GetCurFrame()], nullptr, x, y, w, h, VK_IMAGE_ASPECT_COLOR_BIT, destFormat, destFormat, pixelStride, pixels);
 
 	_dbg_assert_(steps_.empty());
 }
@@ -1397,7 +1650,12 @@ void VulkanRenderManager::Clear(uint32_t clearColor, float clearZ, int clearSten
 		// In case there were commands already.
 		curRenderStep_->render.numDraws = 0;
 		RemoveDrawCommands(&curRenderStep_->commands);
+	} else if (MergeDepthStencilClear(clearMask, clearZ, clearStencil)) {
+		// Done.
 	} else {
+		if ((clearMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) && curRenderStep_->render.framebuffer && curRenderStep_->render.framebuffer->HasDepth()) {
+			curPipelineFlags_ |= PipelineFlags::USES_DEPTH_STENCIL;
+		}
 		VkRenderData data{ VKRRenderCommand::CLEAR };
 		data.clear.clearColor = clearColor;
 		data.clear.clearZ = clearZ;
@@ -1409,9 +1667,39 @@ void VulkanRenderManager::Clear(uint32_t clearColor, float clearZ, int clearSten
 	curRenderArea_.SetRect(0, 0, curWidth_, curHeight_);
 }
 
+// A depth/stencil clear in the middle of a pass where nothing has touched depth or stencil yet can still go in the
+// load op. Besides being faster than vkCmdClearAttachments, this avoids a GPU fault on the Adreno 506 (driver 1.0.20),
+// which drops the rest of the submission after a draw followed by a stencil-only vkCmdClearAttachments. Ridge Racer 2
+// does that when setting up a framebuffer it later reads a CLUT from.
+bool VulkanRenderManager::MergeDepthStencilClear(int clearMask, float clearZ, int clearStencil) {
+	if (!curRenderStep_ || (clearMask & VK_IMAGE_ASPECT_COLOR_BIT) || (curPipelineFlags_ & PipelineFlags::USES_DEPTH_STENCIL)) {
+		return false;
+	}
+	if (!curRenderStep_->render.framebuffer || !curRenderStep_->render.framebuffer->HasDepth()) {
+		return false;
+	}
+	VKRRenderPassLoadAction depthLoad = (clearMask & VK_IMAGE_ASPECT_DEPTH_BIT) ? VKRRenderPassLoadAction::CLEAR : curRenderStep_->render.depthLoad;
+	VKRRenderPassLoadAction stencilLoad = (clearMask & VK_IMAGE_ASPECT_STENCIL_BIT) ? VKRRenderPassLoadAction::CLEAR : curRenderStep_->render.stencilLoad;
+	if (depthLoad != stencilLoad) {
+		// ARM wants these to match, see BindFramebufferAsRenderTarget. Not worth splitting hairs over.
+		return false;
+	}
+	if (clearMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+		curRenderStep_->render.clearDepth = clearZ;
+	}
+	if (clearMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+		curRenderStep_->render.clearStencil = clearStencil;
+	}
+	curRenderStep_->render.depthLoad = depthLoad;
+	curRenderStep_->render.stencilLoad = stencilLoad;
+	curPipelineFlags_ |= PipelineFlags::USES_DEPTH_STENCIL;
+	curRenderArea_.SetRect(0, 0, curWidth_, curHeight_);
+	return true;
+}
+
 void VulkanRenderManager::CopyFramebuffer(VKRFramebuffer *src, VkRect2D srcRect, VKRFramebuffer *dst, VkOffset2D dstPos, VkImageAspectFlags aspectMask, const char *tag) {
 #ifdef _DEBUG
-	SanityCheckPassesOnAdd();
+	SanityCheckPassesOnAdd(dst, nullptr);
 #endif
 	// _dbg_assert_msg_(src != dst, "Can't copy within the same buffer");
 	if (src == dst) {
@@ -1430,6 +1718,16 @@ void VulkanRenderManager::CopyFramebuffer(VKRFramebuffer *src, VkRect2D srcRect,
 	_dbg_assert_msg_(dstPos.y >= 0, "dstPos offset y (%d) < 0", dstPos.y);
 	_dbg_assert_msg_(dstPos.x + srcRect.extent.width <= (uint32_t)dst->width, "dstPos + extent x > width");
 	_dbg_assert_msg_(dstPos.y + srcRect.extent.height <= (uint32_t)dst->height, "dstPos + extent y > height");
+
+	if (aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+		_dbg_assert_msg_(src->depth.image != VK_NULL_HANDLE, "%s", src->Tag());
+		_dbg_assert_msg_(dst->depth.image != VK_NULL_HANDLE, "%s", dst->Tag());
+
+		if (!src->depth.image || !dst->depth.image) {
+			// Something has gone wrong, but let's try to stumble along.
+			return;
+		}
+	}
 
 	VkImageLayout finalSrcLayoutBeforeCopy = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	if (src == dst) {
@@ -1492,7 +1790,7 @@ void VulkanRenderManager::CopyFramebuffer(VKRFramebuffer *src, VkRect2D srcRect,
 
 void VulkanRenderManager::BlitFramebuffer(VKRFramebuffer *src, VkRect2D srcRect, VKRFramebuffer *dst, VkRect2D dstRect, VkImageAspectFlags aspectMask, VkFilter filter, const char *tag) {
 #ifdef _DEBUG
-	SanityCheckPassesOnAdd();
+	SanityCheckPassesOnAdd(dst, nullptr);
 #endif
 
 	_dbg_assert_msg_(srcRect.offset.x >= 0, "srcrect offset x (%d) < 0", srcRect.offset.x);
@@ -1550,7 +1848,7 @@ void VulkanRenderManager::BlitFramebuffer(VKRFramebuffer *src, VkRect2D srcRect,
 	steps_.push_back(step);
 }
 
-VkImageView VulkanRenderManager::BindFramebufferAsTexture(VKRFramebuffer *fb, int binding, VkImageAspectFlags aspectBit, int layer) {
+VkImageView VulkanRenderManager::BindFramebufferAsTexture(VKRFramebuffer *fb, int binding, VkImageAspectFlags aspectBit, int layer, bool samples) {
 	_dbg_assert_(curRenderStep_ != nullptr);
 	_dbg_assert_(fb != nullptr);
 
@@ -1558,6 +1856,13 @@ VkImageView VulkanRenderManager::BindFramebufferAsTexture(VKRFramebuffer *fb, in
 	_dbg_assert_(aspectBit == VK_IMAGE_ASPECT_COLOR_BIT || aspectBit == VK_IMAGE_ASPECT_DEPTH_BIT);
 
 	// Mark the dependency, check for required transitions, and return the image.
+	if (samples && fb->msaaColor.image != VK_NULL_HANDLE) {
+		_dbg_assert_(aspectBit == VK_IMAGE_ASPECT_COLOR_BIT);
+		curRenderStep_->dependencies.insert(fb);
+		TransitionRequest rq{ fb, aspectBit, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true };
+		curRenderStep_->preTransitions.insert(rq);
+		return layer == -1 ? fb->msaaColor.texAllLayersView : fb->msaaColor.texLayerViews[layer];
+	}
 
 	// Optimization: If possible, use final*Layout to put the texture into the correct layout "early".
 	for (int i = (int)steps_.size() - 1; i >= 0; i--) {
@@ -1663,6 +1968,7 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
 	FrameData &frameData = frameData_[task.frame];
 
 	if (task.runType == VKRRunType::PRESENT) {
+		PROFILE_THIS_SCOPE("vk_present");
 		if (!frameData.skipSwap) {
 			VkResult res = frameData.QueuePresent(vulkan_, frameDataShared_);
 			frameTimeHistory_[frameData.frameId].queuePresent = time_now_d();
@@ -1671,7 +1977,9 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
 				// Do the increment.
 				outOfDateFrames_++;
 			} else if (res == VK_SUBOPTIMAL_KHR) {
-				outOfDateFrames_++;
+				if (!vulkan_->SwapchainTransformMismatch()) {
+					outOfDateFrames_++;
+				}
 			} else if (res == VK_ERROR_SURFACE_LOST_KHR) {
 				// _dbg_assert_msg_(false, "vkQueuePresentKHR failed with VK_ERROR_SURFACE_LOST_KHR! result=%s", VulkanResultToString(res));
 				// Can't really do anything about this here, but let's try to continue anyway, maybe the app is in the process of being switched
@@ -1684,12 +1992,15 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
 				outOfDateFrames_ = 0;
 			}
 		} else {
-			// We only get here if vkAcquireNextImage returned VK_ERROR_OUT_OF_DATE.
-			if (vulkan_->HasRealSwapchain()) {
+			// We only get here if vkAcquireNextImage returned VK_ERROR_OUT_OF_DATE, or timed out.
+			if (vulkan_->HasRealSwapchain() && !frameData.acquireTimedOut) {
 				outOfDateFrames_++;
 			}
 			frameData.skipSwap = false;
+			frameData.acquireTimedOut = false;
 		}
+		// Even when the main swapchain skipped this frame.
+		frameData.PresentExtraSwapchains(vulkan_);
 		if (VulkanPresentation *presentation = vulkan_->GetPresentation()) {
 			presentation->EndPresent();
 		}
@@ -1698,6 +2009,7 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
 
 	_dbg_assert_(!frameData.hasPresentCommands);
 
+	PROFILE_THIS_SCOPE("vk_render");
 	if (!frameTimeHistory_[frameData.frameId].firstSubmit) {
 		frameTimeHistory_[frameData.frameId].firstSubmit = time_now_d();
 	}
@@ -1721,10 +2033,14 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
 	FlushDescriptors(task.frame);
 	frameData.profile.descWriteTime = time_now_d() - descStart;
 
-	queueRunner_.PreprocessSteps(task.steps);
-	//queueRunner_.LogSteps(stepsOnThread, false);
-	queueRunner_.RunSteps(task.steps, task.frame, frameData, frameDataShared_);
+	{
+		PROFILE_THIS_SCOPE("vk_steps");
+		queueRunner_.PreprocessSteps(task.steps);
+		//queueRunner_.LogSteps(stepsOnThread, false);
+		queueRunner_.RunSteps(task.steps, task.frame, frameData, frameDataShared_);
+	}
 
+	PROFILE_THIS_SCOPE("vk_submit");
 	switch (task.runType) {
 	case VKRRunType::SUBMIT:
 		// A frame that never drew to the backbuffer never acquired an image, so there's nothing to
@@ -1787,6 +2103,8 @@ void VulkanRenderManager::FlushSync() {
 		}
 
 		{
+			// Waits for the render thread to run everything queued so far, and the GPU to finish it.
+			PROFILE_THIS_SCOPE("wait_sync");
 			std::unique_lock<std::mutex> lock(syncMutex_);
 			// Wait for the flush to be hit, since we're syncing.
 			while (!frameData.syncDone) {
@@ -1836,10 +2154,6 @@ VKRPipelineLayout *VulkanRenderManager::CreatePipelineLayout(BindingType *bindin
 		case BindingType::UNIFORM_BUFFER_DYNAMIC_ALL:
 			bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 			bindings[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-			break;
-		case BindingType::STORAGE_BUFFER_VERTEX:
-			bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-			bindings[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 			break;
 		case BindingType::STORAGE_BUFFER_COMPUTE:
 			bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -2032,7 +2346,6 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
 				writes[numWrites].pBufferInfo = nullptr;
 				numImages++;
 				break;
-			case BindingType::STORAGE_BUFFER_VERTEX:
 			case BindingType::STORAGE_BUFFER_COMPUTE:
 				_dbg_assert_(data[i].buffer.buffer != VK_NULL_HANDLE);
 				bufferInfo[numBuffers].buffer = data[i].buffer.buffer;
@@ -2080,12 +2393,13 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
 	profile->descriptorsDeduped += dedupCount;
 }
 
-void VulkanRenderManager::SanityCheckPassesOnAdd() {
+void VulkanRenderManager::SanityCheckPassesOnAdd(VKRFramebuffer *fb, VKRSwapchain *swapchain) {
 #if _DEBUG
-	// Check that we don't have any previous passes that write to the backbuffer, that must ALWAYS be the last one.
+	// Passes to swapchains must ALWAYS come last, one per swapchain.
 	for (int i = 0; i < (int)steps_.size(); i++) {
-		if (steps_[i]->stepType == VKRStepType::RENDER) {
-			_dbg_assert_msg_(steps_[i]->render.framebuffer != nullptr, "Adding second backbuffer pass? Not good!");
+		if (steps_[i]->stepType == VKRStepType::RENDER && !steps_[i]->render.framebuffer) {
+			_dbg_assert_msg_(!fb, "Adding a framebuffer pass after a swapchain pass? Not good!");
+			_dbg_assert_msg_(steps_[i]->render.swapchain != swapchain, "Adding second pass to a swapchain? Not good!");
 		}
 	}
 #endif

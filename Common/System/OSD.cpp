@@ -7,7 +7,16 @@
 #include "Common/Log.h"
 #include "Common/Math/math_util.h"
 
+// Constant-initialized, so still readable during static destruction. Downloads that are still
+// around when the process exits (g_DownloadManager's destructor) end their progress bars after
+// g_OSD, and its mutex, may already be gone.
+static bool g_osdDestroyed = false;
+
 OnScreenDisplay g_OSD;
+
+OnScreenDisplay::~OnScreenDisplay() {
+	g_osdDestroyed = true;
+}
 
 // Effectively forever.
 constexpr double forever_s = 10000000000.0;
@@ -35,6 +44,9 @@ void OnScreenDisplay::NudgeIngameNotifications() {
 }
 
 float OnScreenDisplay::IngameAlpha() const {
+	if (pretendIngame_) {
+		return 1.0f;
+	}
 	double timeSinceNudge = time_now_d() - sideBarShowTime_;
 
 	// Fade out in 1/4 second, 0.1s after the last nudge.
@@ -50,6 +62,20 @@ void OnScreenDisplay::ClickEntry(size_t index, double now) {
 			entries_[index].endTime = std::min(now + FadeoutTime(), entries_[index].endTime);
 		}
 	}
+}
+
+void OnScreenDisplay::CancelEntry(size_t index, double now) {
+	std::function<void()> callback;
+	{
+		std::lock_guard<std::mutex> guard(mutex_);
+		if (index >= entries_.size() || !entries_[index].cancelCallback) {
+			return;
+		}
+		callback = std::move(entries_[index].cancelCallback);
+		entries_[index].cancelCallback = nullptr;
+		entries_[index].endTime = std::min(now + FadeoutTime(), entries_[index].endTime);
+	}
+	callback();
 }
 
 void OnScreenDisplay::Show(OSDType type, std::string_view text, std::string_view text2, std::string_view icon, float duration_s, const char *id) {
@@ -257,6 +283,10 @@ void OnScreenDisplay::SetProgressBar(std::string_view id, std::string_view messa
 	_dbg_assert_(!my_isnanorinf(minValue));
 	_dbg_assert_(!my_isnanorinf(maxValue));
 
+	if (g_osdDestroyed) {
+		return;
+	}
+
 	double now = time_now_d();
 	bool found = false;
 
@@ -285,6 +315,9 @@ void OnScreenDisplay::SetProgressBar(std::string_view id, std::string_view messa
 }
 
 void OnScreenDisplay::RemoveProgressBar(std::string_view id, bool success, float delay_s) {
+	if (g_osdDestroyed) {
+		return;
+	}
 	std::lock_guard<std::mutex> guard(mutex_);
 	for (auto &ent : entries_) {
 		if (ent.type == OSDType::PROGRESS_BAR && ent.id == id) {
@@ -300,6 +333,7 @@ void OnScreenDisplay::RemoveProgressBar(std::string_view id, bool success, float
 				}
 			}
 			ent.endTime = time_now_d() + delay_s + FadeoutTime();
+			ent.cancelCallback = nullptr;
 			break;
 		}
 	}
@@ -325,6 +359,15 @@ void OnScreenDisplay::ClearAchievementStuff() {
 	}
 }
 
+void OnScreenDisplay::SetProgressBarCancelCallback(std::string_view id, std::function<void()> callback) {
+	std::lock_guard<std::mutex> guard(mutex_);
+	for (auto &ent : entries_) {
+		if (ent.type == OSDType::PROGRESS_BAR && ent.id == id) {
+			ent.cancelCallback = callback;
+		}
+	}
+}
+
 void OnScreenDisplay::SetClickCallback(std::string_view id, std::function<void()> callback) {
 	_dbg_assert_(callback != nullptr);
 	std::lock_guard<std::mutex> guard(mutex_);
@@ -342,6 +385,19 @@ void OnScreenDisplay::SetFlags(std::string_view id, OSDMessageFlags flags) {
 		// protect against dupes.
 		if (ent.id == id) {
 			ent.flags = flags;
+		}
+	}
+}
+
+void OnScreenDisplay::ClearNonAchievementEntries() {
+	std::lock_guard<std::mutex> guard(mutex_);
+	for (auto iter = entries_.begin(); iter != entries_.end();) {
+		if (iter->type != OSDType::ACHIEVEMENT_UNLOCKED &&
+			iter->type != OSDType::ACHIEVEMENT_PROGRESS &&
+			iter->type != OSDType::ACHIEVEMENT_CHALLENGE_INDICATOR) {
+			iter = entries_.erase(iter);
+		} else {
+			iter++;
 		}
 	}
 }

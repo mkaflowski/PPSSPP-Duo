@@ -1,9 +1,13 @@
+#include <atomic>
+#include <mutex>
+
 #include "Common/VR/PPSSPPVR.h"
+#ifdef __LIBRETRO__
+#include "libretro/LibretroVR.h"
+#endif
+#include "Common/GPU/Vulkan/VulkanRenderManager.h"
 
 #include "Common/VR/VRBase.h"
-#if XR_USE_GRAPHICS_API_OPENGL || XR_USE_GRAPHICS_API_OPENGL_ES
-#include "Common/GPU/OpenGL/GLRenderManager.h"
-#endif
 
 #include "Common/VR/VRInput.h"
 #include "Common/VR/VRMath.h"
@@ -20,6 +24,7 @@
 #include "Core/HLE/sceCtrl.h"
 
 #include "Core/Config.h"
+#include "Core/ControlMapper.h"
 #include "Core/KeyMap.h"
 #include "Core/System.h"
 
@@ -41,11 +46,15 @@ enum VRMirroring {
 };
 
 static VRAppMode appMode = VR_MENU_MODE;
+// Written from the input thread (and the render thread, for the VR controllers), read on the render thread.
+// Don't call the cbNative* callbacks with it held, they come back in here.
+static std::mutex vrInputMutex;
 static std::map<int, std::map<int, float> > pspAxis;
 static std::map<int, bool> pspKeys;  // key can be virtual, so not using the enum.
 
 static int vr3DGeometryCount = 0;
-static long vrCompat[VR_COMPAT_MAX];
+// Fog colour is recorded on the emulation thread and consumed during replay, on the render thread.
+static std::atomic<long> vrCompat[VR_COMPAT_MAX]{};
 static bool vrFlatForced = false;
 static bool vrFlatGame = false;
 static float vrMatrix[VR_MATRIX_COUNT][16];
@@ -127,9 +136,10 @@ VR app flow integration
 */
 
 bool IsVREnabled() {
-	// For now, let the OPENXR build flag control enablement.
-	// This will change.
-#ifdef OPENXR
+	// The VR builds (Android, OPENXR). Libretro uses the frontend's views.
+#ifdef __LIBRETRO__
+	return Libretro::VRActive();
+#elif defined(OPENXR)
 	return true;
 #else
 	return false;
@@ -175,13 +185,15 @@ void InitVROnAndroid(void* vm, void* activity, const char* system, int version, 
 }
 #endif
 
-void EnterVR(bool firstStart) {
-	if (firstStart) {
-		engine_t* engine = VR_GetEngine();
-		VR_EnterVR(engine);
-		IN_VRInit(engine);
+void ShutdownVR() {
+	engine_t* engine = VR_GetEngine();
+	if (engine->appState.Instance == XR_NULL_HANDLE) {
+		return;
 	}
-	VR_SetConfig(VR_CONFIG_VIEWPORT_VALID, false);
+	// In case the presentation (which owns the swapchain) didn't.
+	VR_DestroyRenderer(engine);
+	VR_LeaveVR(engine);
+	VR_Destroy(engine);
 }
 
 void GetVRResolutionPerEye(int* width, int* height) {
@@ -209,8 +221,18 @@ void SetVRAppMode(VRAppMode mode) {
 }
 
 void UpdateVRInput(bool haptics, float dp_xscale, float dp_yscale) {
+	bool cameraAdjust;
+	std::map<int, std::map<int, float>> cameraAxes;
+	{
+		std::lock_guard<std::mutex> guard(vrInputMutex);
+		cameraAdjust = pspKeys[VIRTKEY_VR_CAMERA_ADJUST];
+		if (cameraAdjust) {
+			cameraAxes = pspAxis;
+		}
+	}
+
 	//axis
-	if (pspKeys[(int)VIRTKEY_VR_CAMERA_ADJUST]) {
+	if (cameraAdjust) {
 		AxisInput axis[2] = {};
 		axis[0].deviceId = DEVICE_ID_DEFAULT;
 		axis[1].deviceId = DEVICE_ID_DEFAULT;
@@ -260,8 +282,8 @@ void UpdateVRInput(bool haptics, float dp_xscale, float dp_yscale) {
 	}
 
 	// Camera adjust
-	if (pspKeys[VIRTKEY_VR_CAMERA_ADJUST]) {
-		for (auto& device : pspAxis) {
+	if (cameraAdjust) {
+		for (auto& device : cameraAxes) {
 			for (auto& axis : device.second) {
 				switch(axis.first) {
 					case JOYSTICK_AXIS_X:
@@ -332,18 +354,18 @@ void UpdateVRInput(bool haptics, float dp_xscale, float dp_yscale) {
 		bool pressed = IN_VRGetButtonState(mouseController) & ovrButton_Trigger;
 		if (mousePressed != pressed) {
 			if (pressed) {
-				touch.flags = TouchInputFlags::DOWN | TouchInputFlags::MOUSE;
+				touch.flags = TouchInputFlags::DOWN | TouchInputFlags::MOUSE | TouchInputFlags::VR_POINTER;
 				touch.buttons = 1;
 				cbNativeTouch(touch);
 			} else {
-				touch.flags = TouchInputFlags::UP | TouchInputFlags::MOUSE;
+				touch.flags = TouchInputFlags::UP | TouchInputFlags::MOUSE | TouchInputFlags::VR_POINTER;
 				touch.buttons = 1;
 				cbNativeTouch(touch);
 			}
 			mousePressed = pressed;
 		} else {
 			// Simulate mouse move. This allows for dragging stuff in the UI and scrolling without using the mousewheel emulation.
-			touch.flags = TouchInputFlags::MOVE | TouchInputFlags::MOUSE;
+			touch.flags = TouchInputFlags::MOVE | TouchInputFlags::MOUSE | TouchInputFlags::VR_POINTER;
 			touch.buttons = mousePressed ? 1 : 0;
 			cbNativeTouch(touch);
 		}
@@ -372,11 +394,9 @@ void UpdateVRInput(bool haptics, float dp_xscale, float dp_yscale) {
 }
 
 bool UpdateVRAxis(const AxisInput *axes, size_t count) {
+	std::lock_guard<std::mutex> guard(vrInputMutex);
 	for (size_t i = 0; i < count; i++) {
 		const AxisInput &axis = axes[i];
-		if (pspAxis.find(axis.deviceId) == pspAxis.end()) {
-			pspAxis[axis.deviceId] = std::map<int, float>();
-		}
 		pspAxis[axis.deviceId][axis.axisId] = axis.value;
 	}
 	return !pspKeys[VIRTKEY_VR_CAMERA_ADJUST];
@@ -385,9 +405,12 @@ bool UpdateVRAxis(const AxisInput *axes, size_t count) {
 bool UpdateVRKeys(const KeyInput &key) {
 	//store key value
 	std::vector<int> nativeKeys;
+	const bool mapped = KeyMap::InputMappingToPspButton(InputMapping(key.deviceId, key.keyCode), &nativeKeys);
+
+	std::unique_lock<std::mutex> lock(vrInputMutex);
 	bool wasScreenKeyOn = pspKeys[CTRL_SCREEN];
 	bool wasCameraAdjustOn = pspKeys[VIRTKEY_VR_CAMERA_ADJUST];
-	if (KeyMap::InputMappingToPspButton(InputMapping(key.deviceId, key.keyCode), &nativeKeys)) {
+	if (mapped) {
 		for (int& nativeKey : nativeKeys) {
 			pspKeys[nativeKey] = key.flags & KeyInputFlags::DOWN;
 		}
@@ -416,32 +439,24 @@ bool UpdateVRKeys(const KeyInput &key) {
 		vrFlatForced = pspKeys[CTRL_SCREEN];
 	}
 
-	// Release keys on enabling camera adjust
-	if (!wasCameraAdjustOn && pspKeys[VIRTKEY_VR_CAMERA_ADJUST]) {
-		KeyInput keyUp;
-		keyUp.deviceId = key.deviceId;
-		keyUp.flags = KeyInputFlags::UP;
-
-		pspKeys[VIRTKEY_VR_CAMERA_ADJUST] = false;
-		for (auto& pspKey : pspKeys) {
-			if (pspKey.second) {
-				keyUp.keyCode = (InputKeyCode)pspKey.first;
-				cbNativeKey(keyUp);
-			}
-		}
-		pspKeys[VIRTKEY_VR_CAMERA_ADJUST] = true;
-	}
+	const bool cameraAdjust = pspKeys[VIRTKEY_VR_CAMERA_ADJUST];
 
 	// Reset camera adjust
-	if (pspKeys[VIRTKEY_VR_CAMERA_ADJUST] && pspKeys[VIRTKEY_VR_CAMERA_RESET]) {
+	if (cameraAdjust && pspKeys[VIRTKEY_VR_CAMERA_RESET]) {
 		g_Config.fCameraHeight = 0;
 		g_Config.fCameraSide = 0;
 		g_Config.fCameraDistance = 0;
 		g_Config.fCameraPitch = 0;
 	}
+	lock.unlock();
+
+	// Release keys on enabling camera adjust, since input is blocked until it's off again.
+	if (!wasCameraAdjustOn && cameraAdjust) {
+		g_controlMapper.ReleaseAll();
+	}
 
 	//block keys by camera adjust
-	return !pspKeys[VIRTKEY_VR_CAMERA_ADJUST];
+	return !cameraAdjust;
 }
 
 /*
@@ -452,57 +467,44 @@ bool UpdateVRKeys(const KeyInput &key) {
 ================================================================================
 */
 
-#if XR_USE_GRAPHICS_API_OPENGL || XR_USE_GRAPHICS_API_OPENGL_ES
-
-void PreprocessSkyplane(GLRStep* step) {
-
-	// Do not do anything if the scene is not in VR.
-	if (IsFlatVRScene()) {
+// Removes the sky plane and clears to the fog color instead. Depth test lives in the pipelines, and a
+// framebuffer bound as a texture shows up as a dependency on a framebuffer other than the target.
+static void PreprocessSkyplaneVulkan(VKRStep *step) {
+	if (step->stepType != VKRStepType::RENDER || IsFlatVRScene()) {
 		return;
 	}
-
-	// Check if it is the step we need to modify.
-	for (auto& cmd : step->commands) {
-		if (cmd.cmd == GLRRenderCommand::BIND_FB_TEXTURE) {
+	for (size_t i = 0; i < step->dependencies.size(); i++) {
+		if (step->dependencies[i] != step->render.framebuffer) {
 			return;
 		}
 	}
 
-	// Clear sky with the fog color.
+	// Clear sky with the fog color, unless the pass clears anyway.
 	if (!vrCompat[VR_COMPAT_FBO_CLEAR]) {
-		GLRRenderData &skyClear = step->commands.insert(step->commands.begin());
-		skyClear.cmd = GLRRenderCommand::CLEAR;
-		skyClear.clear.colorMask = 0xF;
-		skyClear.clear.clearMask = GL_COLOR_BUFFER_BIT;  // don't need to initialize clearZ, clearStencil
-		skyClear.clear.clearColor = vrCompat[VR_COMPAT_FOG_COLOR];
-		skyClear.clear.scissorX = 0;
-		skyClear.clear.scissorY = 0;
-		skyClear.clear.scissorW = 0;  // signal no scissor
-		skyClear.clear.scissorH = 0;
+		if (step->render.colorLoad != VKRRenderPassLoadAction::CLEAR) {
+			step->render.colorLoad = VKRRenderPassLoadAction::CLEAR;
+			step->render.clearColor = (uint32_t)vrCompat[VR_COMPAT_FOG_COLOR];
+		}
 		vrCompat[VR_COMPAT_FBO_CLEAR] = true;
 	}
 
 	// Remove original sky plane.
 	bool depthEnabled = false;
-	for (auto& command : step->commands) {
-		if (command.cmd == GLRRenderCommand::DEPTH) {
-			depthEnabled = command.depth.enabled;
-		} else if ((command.cmd == GLRRenderCommand::DRAW && command.draw.indexBuffer != nullptr) && !depthEnabled) {
-			command.draw.count = 0;
+	for (VkRenderData &command : step->commands) {
+		if (command.cmd == VKRRenderCommand::BIND_GRAPHICS_PIPELINE) {
+			const VKRGraphicsPipelineDesc *desc = command.graphics_pipeline.pipeline->desc;
+			depthEnabled = desc && desc->dss.depthTestEnable;
+		} else if (command.cmd == VKRRenderCommand::DRAW_INDEXED && !depthEnabled) {
+			command.cmd = VKRRenderCommand::REMOVED;
 		}
 	}
 }
 
-void PreprocessStepVR(void* step) {
-	auto* glrStep = (GLRStep*)step;
-	if (vrCompat[VR_COMPAT_SKYPLANE]) PreprocessSkyplane(glrStep);
+void PreprocessVulkanStepVR(VKRStep *step) {
+	if (vrCompat[VR_COMPAT_SKYPLANE]) {
+		PreprocessSkyplaneVulkan(step);
+	}
 }
-
-#else
-
-void PreprocessStepVR(void* step) {}
-
-#endif
 
 void SetVRCompat(VRCompatFlag flag, long value) {
 	vrCompat[flag] = value;
@@ -516,21 +518,25 @@ VR rendering integration
 ================================================================================
 */
 
-void* BindVRFramebuffer() {
-	return VR_BindFramebuffer(VR_GetEngine());
-}
-
 bool StartVRRender() {
+#ifndef __LIBRETRO__
 	if (!VR_GetConfig(VR_CONFIG_VIEWPORT_VALID)) {
-		VR_InitRenderer(VR_GetEngine());
-		VR_SetConfig(VR_CONFIG_VIEWPORT_VALID, true);
+		// The presentation creates the swapchain with the surface. There isn't one now.
+		return false;
 	}
 
 	if (VR_InitFrame(VR_GetEngine())) {
+#else
+	if (Libretro::VRActive()) {
+#endif
 
 		// Get VR status
 		for (int eye = 0; eye < ovrMaxNumEyes; eye++) {
+#ifdef __LIBRETRO__
+			Libretro::GetVRView(eye, &vrView[eye]);
+#else
 			vrView[eye] = VR_GetView(eye);
+#endif
 		}
 		UpdateVRViewMatrices();
 
@@ -576,9 +582,15 @@ bool StartVRRender() {
 			VR_SetConfig(VR_CONFIG_MODE, VR_MODE_MONO_SCREEN);
 		}
 		vr3DGeometryCount /= 2;
+#ifdef __LIBRETRO__
+		// Use this frame's mode when preparing uniforms for the emulation thread.
+		UpdateVRViewMatrices();
+#endif
 
 		// Set compatibility
 		vrCompat[VR_COMPAT_SKYPLANE] = PSP_CoreParameter().compat.vrCompat().Skyplane;
+		// The last frame is done on the render thread, so its steps are too.
+		vrCompat[VR_COMPAT_FBO_CLEAR] = false;
 
 		// Set customizations
 		VR_SetConfigFloat(VR_CONFIG_CANVAS_DISTANCE, !IsBigScreenVRMode() && (appMode == VR_GAME_MODE) ? g_Config.fCanvas3DDistance : g_Config.fCanvasDistance);
@@ -588,26 +600,32 @@ bool StartVRRender() {
 	return false;
 }
 
-void FinishVRRender() {
-	VR_FinishFrame(VR_GetEngine());
-}
-
-void PreVRFrameRender(int fboIndex) {
-	VR_BeginFrame(VR_GetEngine(), fboIndex);
-	vrCompat[VR_COMPAT_FBO_CLEAR] = false;
-}
-
-void PostVRFrameRender() {
-	VR_EndFrame(VR_GetEngine());
-}
-
-int GetVRFBOIndex() {
-	return VR_GetConfig(VR_CONFIG_CURRENT_FBO);
+bool GetVRMouseCursorRect(int *x, int *y, int *w, int *h) {
+#ifdef __LIBRETRO__
+	return false;
+#else
+	// The mouse config's y counts from the bottom.
+	const int vrMode = VR_GetConfig(VR_CONFIG_MODE);
+	const bool screenMode = (vrMode == VR_MODE_MONO_SCREEN) || (vrMode == VR_MODE_STEREO_SCREEN);
+	const int size = VR_GetConfig(VR_CONFIG_MOUSE_SIZE);
+	if (!screenMode || size <= 0) {
+		return false;
+	}
+	*w = size;
+	*h = (int)((float)size * VR_GetConfigFloat(VR_CONFIG_CANVAS_ASPECT));
+	*x = VR_GetConfig(VR_CONFIG_MOUSE_X);
+	*y = VR_GetConfig(VR_CONFIG_VIEWPORT_HEIGHT) - VR_GetConfig(VR_CONFIG_MOUSE_Y) - *h;
+	return true;
+#endif
 }
 
 int GetVRPassesCount() {
+#ifdef __LIBRETRO__
+	return Libretro::VRActive() ? 2 : 1;
+#else
 	bool vrStereo = !PSP_CoreParameter().compat.vrCompat().ForceMono && g_Config.bEnableStereo;
 	return vrStereo ? 2 : 1;
+#endif
 }
 
 bool IsPassthroughSupported() {
@@ -626,9 +644,6 @@ bool IsFlatVRGame() {
 }
 
 bool IsFlatVRScene() {
-	if (g_Config.bForceVR && (!vrFlatForced || !g_Config.bManualForceVR)) {
-		return false;
-	}
 	int vrMode = VR_GetConfig(VR_CONFIG_MODE);
 	return (vrMode == VR_MODE_MONO_SCREEN) || (vrMode == VR_MODE_STEREO_SCREEN);
 }
@@ -726,7 +741,10 @@ void UpdateVRProjection(float* projMatrix, float* output) {
 			output[i] = 0;
 		}
 	}
-	output[11] *= g_Config.fFieldOfViewPercentage / 100.0f;
+	// Like the 3D projection hacks, off while the Screen button forces the game's own view.
+	if (!vrFlatForced) {
+		output[11] *= g_Config.fFieldOfViewPercentage / 100.0f;
+	}
 }
 
 void UpdateVRView(float* leftEye, float* rightEye) {
@@ -849,23 +867,28 @@ void UpdateVRViewMatrices() {
 	}
 
 	for (int matrix = VR_VIEW_MATRIX_LEFT_EYE; matrix <= VR_VIEW_MATRIX_RIGHT_EYE; matrix++) {
+		float eyeM[16];
+		memcpy(eyeM, M, sizeof(eyeM));
 
-		// Stereoscopy
+		// Stereoscopy: each eye half the IPD from the center, on opposite sides.
 		bool vrStereo = !PSP_CoreParameter().compat.vrCompat().ForceMono && g_Config.bEnableStereo;
 		if (vrStereo && IsVREnabled()) {
-			bool mirrored = vrMirroring[VR_MIRRORING_AXIS_Z] ^ (matrix == VR_VIEW_MATRIX_RIGHT_EYE);
+			// The eyes are apart along X, so the side follows the X mirroring, not Z's (which some games
+			// flip alone, with a camera looking down +Z).
+			// The setting is for games where that still comes out wrong.
+			bool mirrored = vrMirroring[VR_MIRRORING_AXIS_X] ^ (matrix == VR_VIEW_MATRIX_RIGHT_EYE) ^ g_Config.bSwapStereoEyes;
 			float dx = fabs(vrView[1].pose.position.x - vrView[0].pose.position.x);
 			float dy = fabs(vrView[1].pose.position.y - vrView[0].pose.position.y);
 			float dz = fabs(vrView[1].pose.position.z - vrView[0].pose.position.z);
 			float ipd = sqrt(dx * dx + dy * dy + dz * dz);
 			XrVector3f separation = {ipd * scale * 0.5f, 0.0f, 0.0f};
 			separation = XrQuaternionf_Rotate(invView.orientation, separation);
-			separation = XrVector3f_ScalarMultiply(separation, mirrored ? -1.0f : 2.0f);
-			M[3] += separation.x;
-			M[7] += separation.y;
-			M[11] += separation.z;
+			separation = XrVector3f_ScalarMultiply(separation, mirrored ? -1.0f : 1.0f);
+			eyeM[3] += separation.x;
+			eyeM[7] += separation.y;
+			eyeM[11] += separation.z;
 		}
 
-		memcpy(vrMatrix[matrix], M, sizeof(float) * 16);
+		memcpy(vrMatrix[matrix], eyeM, sizeof(float) * 16);
 	}
 }

@@ -34,11 +34,26 @@ This doc is a local reference, the user-facing documentation is on the website.
   to `/debugger` without a websocket Upgrade just redirects to the bundled
   web UI at `/debugger/index.html`).
 - Messages are JSON, both directions, always shaped as `{"event": "NAME", ...}`.
-- One WebSocket connection = one client; PPSSPP does not limit the number of
-  simultaneous debugger connections.
+- One WebSocket connection = one client. The web server as a whole handles at
+  most 64 connections at a time (`NewThreadExecutor::MAX_WORKERS`), debugger
+  connections included.
+- Browser pages are checked by their `Origin` header, since any page can open a
+  WebSocket to localhost and the debugger can write memory and files. Allowed:
+  no `Origin` at all (native clients, wsdbg, scripts), pages served from
+  `localhost`, `127.0.0.1` or `[::1]` on any port, pages served by this server
+  itself by IP address (the `Origin` matches `Host`, as for the bundled UI; a
+  hostname doesn't count, since DNS rebinding can point one at us), and
+  `ppsspp-debugger.unknownbrackets.org`. Anything else gets a 403.
+- A client that stops reading gets dropped once 128 MB of responses are queued
+  for it.
 - The debugger only actually does anything while `WebServerFlags::DEBUGGER`
   is enabled (see "Enabling it" below) - the HTTP server itself may also be
   running for other reasons (Remote ISO, upload).
+- In RetroAchievements hardcore mode, every request fails except `version`,
+  `cpu.resume`, `broadcast.*`, `client.*`, `log.*`, `game.*` and `gpu.stats.*`
+  (`AllowedInHardcoreMode()` in `WebSocket.cpp`), as the native debuggers are
+  disabled there too. `game.speed.set` and the `game.state.*` loads still refuse
+  on their own.
 
 ## Message protocol
 
@@ -81,12 +96,23 @@ If you would rather not track which those are, ask to be told explicitly:
 <- { "event": "cpu.resume" }
 ```
 
-With that on, every request draws exactly one immediate reply - a response, an
-`error`, or a `deferred` - so a client can correlate without a hardcoded list,
+With that on, every request draws exactly one reply - a response, an `error`,
+or a `deferred` - so a client can correlate without a hardcoded list,
 including for events added in future versions. It is off by default and must
 stay that way: an extra message would break a client that correlates purely by
 ticket, and it can't reuse the request's event name because for
 `input.buttons.press` that is exactly what the real, later answer looks like.
+
+Requests whose later answer carries their ticket get no `deferred`: that
+answer (the response, or an `error`) is their one reply, however long it takes.
+That holds for `input.buttons.press`, `gpu.stats.get`, `gpu.record.dump` and
+the `game.state.*` operations sent with `wait`. Sent without a ticket, they
+get a `deferred` like the others.
+
+```json
+-> { "event": "game.state.save", "path": "a.ppst", "wait": true, "ticket": 8 }
+<- { "event": "game.state.save", "message": "Saved State", "metadata": "", "ticket": 8 }
+```
 
 Errors look like this:
 ```json
@@ -116,8 +142,8 @@ Sent without you asking, whenever the underlying state changes:
 | Event | Sent when | Source |
 |---|---|---|
 | `log` | A new log line is emitted | `LogBroadcaster.cpp` |
-| `game.start` | A game finishes booting | `GameBroadcaster.cpp` |
-| `game.quit` | The game is closed/reset | `GameBroadcaster.cpp` |
+| `game.start` | A game finishes booting, also after a reset | `GameBroadcaster.cpp` |
+| `game.quit` | The game is closed/reset (for a reset, sent together with the `game.start`, once it has booted again) | `GameBroadcaster.cpp` |
 | `game.pause` / `game.resume` | User opens/leaves the pause menu | `GameBroadcaster.cpp` |
 | `cpu.stepping` | CPU enters a stepping/break state | `SteppingBroadcaster.cpp` |
 | `cpu.resume` | CPU resumes from stepping | `SteppingBroadcaster.cpp` |
@@ -257,8 +283,9 @@ reporting the range start; `hit.address` is the accurate one.
 
 `sequence` counts hits *produced*, not delivered. A connection whose queue backs
 up (easy to do with a log-only breakpoint in a hot loop - one can produce tens
-of thousands of hits per second) drops events rather than growing without bound,
-so a gap in `sequence` tells a client exactly how many it missed. Turning the
+of thousands of hits per second) drops hits rather than growing without bound,
+so a gap in `sequence` tells a client exactly how many it missed. Game and
+stepping events are never dropped. Turning the
 `breakpoint` category off via `broadcast.config.set` avoids the traffic
 entirely.
 
@@ -270,30 +297,49 @@ file - this is just an index.
 
 | Category | Events | File |
 |---|---|---|
-| Game/version | `game.reset`, `game.status`, `game.speed.get/set` (emulation speed - unlimited fast-forward, or a percentage of 60 FPS; see below), `version` | `GameSubscriber.cpp` |
-| CPU core | `cpu.stepping`, `cpu.resume`, `cpu.status` (reports `ticks` plus `us`, emulated microseconds, and `clockHz` - use `us` to line up with wall-clock timings, since games change the clock frequency and the ticks-per-second ratio isn't fixed), `cpu.getAllRegs`, `cpu.getReg`, `cpu.setReg`, `cpu.evaluate` | `CPUCoreSubscriber.cpp` |
-| Stepping | `cpu.stepInto`, `cpu.stepOver`, `cpu.stepOut`, `cpu.runUntil`, `cpu.runUntilTime` (run until a point in emulated time - `us` absolute or `relativeUs` from now - and break there; this is how to get a scripted repro reproducibly "N seconds into the game" instead of polling `cpu.status` in a loop), `cpu.nextHLE` | `SteppingSubscriber.cpp` |
+| Game/version | `game.reset`, `game.status`, `game.state.load` (queue loading a `.ppst` file given as `path`, or a `slot` of the running game (any slot in headless, otherwise one the app's slot count shows), applied at the end of the next frame the CPU runs; with `wait: true` the response comes once it's done, or as an error if it failed), `game.state.save` (the same for saving one), `game.state.rewind` (the same for the newest rewind snapshot, which it keeps, so only a rewind within 0.8 seconds of the last steps further back; needs `RewindSnapshotInterval` set, and the `wait` response's `metadata` says how far back that is in emulated time), `game.state.verify` (the same for checking that saving the current state and reading it back agree; all but this one are refused in a session booted into the XMB, whose discs come and go), `game.speed.get/set` (emulation speed - unlimited fast-forward, or a percentage of 60 FPS; see below), `game.umd.insert` / `game.umd.eject` (put a disc image, given as `path`, in an empty drive, or take it out: for the XMB booted with `--vsh` and no game, which then lists the disc and can launch it), `version` | `GameSubscriber.cpp` |
+| CPU core | `cpu.stepping`, `cpu.resume`, `cpu.status` (reports `ticks` plus `us`, emulated microseconds, and `clockHz` - use `us` to line up with wall-clock timings, since games change the clock frequency and the ticks-per-second ratio isn't fixed), `cpu.getAllRegs`, `cpu.getReg`, `cpu.setReg`, `cpu.evaluate`, `cpu.jitStats` (block cache counters: blocks, invalidations, the large icache invalidations that hash every block for overwritten code (`changedCodeChecks`/`changedCodeBlocks`), compile time; cumulative, so compare two readings) | `CPUCoreSubscriber.cpp` |
+| Stepping | `cpu.stepInto`, `cpu.stepOver`, `cpu.stepOut`, `cpu.runUntil`, `cpu.runUntilTime` (run until a point in emulated time - `us` absolute or `relativeUs` from now - and break there; this is how to get a scripted repro reproducibly "N seconds into the game" instead of polling `cpu.status` in a loop; a time already passed, such as `relativeUs` 0, stops right away without running, and a savestate loaded during the run keeps the time that was left), `cpu.nextHLE` | `SteppingSubscriber.cpp` |
 | Breakpoints | `cpu.breakpoint.add/update/remove/list`, `memory.breakpoint.add/update/remove/list`, `cpu.regBreakpoint.add/update/remove/list` (break when a register is written to, by any instruction anywhere - currently GPRs only; interpreter-only, no effect under a JIT backend) | `BreakpointSubscriber.cpp` |
 | Memory read/write | `memory.read_u8/u16/u32`, `memory.read`, `memory.readString`, `memory.write_u8/u16/u32`, `memory.write`. The numeric ones report the result as both `value` and `uintValue` - the latter is what `cpu.getReg`/`cpu.getAllRegs` call it, so a client can read either without caring which event answered | `MemorySubscriber.cpp` |
 | Memory search | `memory.search` - scan a range for a `u8`/`u16`/`u32`/`float` value or a `bytes` pattern (with an optional wildcard mask), for narrowing down where an unknown value lives (Cheat Engine style) | `MemorySubscriber.cpp` |
 | Memory info/annotations | `memory.mapping`, `memory.info.config/set/list/search` | `MemoryInfoSubscriber.cpp` |
 | Disassembly | `memory.base`, `memory.disasm` (add `compact=true` for plain-text lines instead of full per-field objects), `memory.searchDisasm` (add `findAll=true` for every match instead of just the first - e.g. "every caller of this address"), `memory.assemble` | `DisasmSubscriber.cpp` |
 | GE display list disassembly | `gpu.displaylist.disasm` - like `memory.disasm` but for GE command words (`CLEARMODE`, `PRIM`, etc.) instead of CPU instructions; also supports `compact=true` | `GPUDisasmSubscriber.cpp` |
-| HLE | `hle.thread.list/wake/stop`, `hle.func.list/add/remove/removeRange/rename/scan`, `hle.module.list`, `hle.module.saveSymbols/loadSymbols` (save/load one module's symbols to/from its standard `PSP/SYSTEM/SYMBOLS/<moduleName>_<crc>.ppsym` file, shared across any game that loads the same module - see `SymbolMap::GetModuleSymbolsPath`), `hle.game.saveSymbols/loadSymbols` (the same for symbols that aren't inside any module - heap, stack, scratchpad, hardware registers - which describe one game's memory layout and so go to a per-game `PSP/SYSTEM/SYMBOLS/<gameID>_syms.ppsym` instead; see `SymbolMap::GetGameSymbolsPath`), `hle.backtrace` | `HLESubscriber.cpp` |
+| HLE | `hle.thread.list/wake/stop`, `hle.func.list/add/remove/removeRange/rename/scan`, `hle.func.hash` (the code hash and size of the analyzed function at an address, as `hardcodedHashes` in `MIPSAnalyst.cpp` needs them, and the name of the entry already matching it if any), `hle.module.list`, `hle.module.saveSymbols/loadSymbols` (save/load one module's symbols to/from its standard `PSP/SYSTEM/SYMBOLS/<moduleName>_<crc>.ppsym` file, shared across any game that loads the same module - see `SymbolMap::GetModuleSymbolsPath`), `hle.game.saveSymbols/loadSymbols` (the same for symbols that aren't inside any module - heap, stack, scratchpad, hardware registers - which describe one game's memory layout and so go to a per-game `PSP/SYSTEM/SYMBOLS/<gameID>_syms.ppsym` instead; see `SymbolMap::GetGameSymbolsPath`), `hle.backtrace` | `HLESubscriber.cpp` |
 | Data symbols | `hle.data.list/add/remove/rename` - label discovered data (structs, tables, buffers) with a name/type, same idea as `hle.func.*` but for `ST_DATA` symbols | `HLESubscriber.cpp` |
 | Kernel objects | `hle.object.list` (every live kernel object of every type at once, with an optional `type` filter - uid/type/name/one-line summary only); `hle.eventflag.list/info`, `hle.mutex.list/info`, `hle.semaphore.list/info`, `hle.msgpipe.list/info`, `hle.callback.list/info` (per-type full detail, including waiting-thread lists) - all read-only, never mutate kernel state | `HLEKernelObjectSubscriber.cpp` |
+| Media Engine | `me.status` (pc, halted/in reset, its interrupt controller and COP0 state). Its registers and memory go through the events above with `cpu: "me"`, see below | `CPUCoreSubscriber.cpp` |
 | GPU stats | `gpu.stats.get`, `gpu.stats.feed` | `GPUStatsSubscriber.cpp` |
 | GPU recording | `gpu.record.dump` | `GPURecordSubscriber.cpp` |
 | GPU buffers | `gpu.buffer.screenshot`, `gpu.buffer.renderColor/renderDepth/renderStencil`, `gpu.buffer.texture`, `gpu.buffer.clut` | `GPUBufferSubscriber.cpp` |
 | Input injection | `input.buttons.send`, `input.buttons.press`, `input.analog.send` | `InputSubscriber.cpp` |
 | Replay | `replay.begin/abort/flush/execute/status`, `replay.time.get/set` | `ReplaySubscriber.cpp` |
 | Client config | `broadcast.config.get/set`, `client.config.get/set` | `ClientConfigSubscriber.cpp` |
-| Log channels | `log.channels.list`, `log.channel.set` - query/change a log channel's level (string: `notice`/`error`/`warning`/`info`/`debug`/`verbose`) and/or enabled state; the `log` event itself (the passive message stream, unaffected by this) keeps its existing numeric `level`, see `LogBroadcaster.cpp` | `LogConfigSubscriber.cpp` |
+| Log channels | `log.channels.list`, `log.channel.set` - query/change a log channel's level (string: `notice`/`error`/`warning`/`info`/`debug`/`verbose`) and/or enabled state, enabling one also turns logging as a whole on, which headless has off without `--log`; the `log` event itself (the passive message stream, unaffected by this) keeps its existing numeric `level`, see `LogBroadcaster.cpp` | `LogConfigSubscriber.cpp` |
+
+### The Media Engine
+
+When the Media Engine is emulated (`--me-core`, for homebrew that runs code on it), these events take an
+optional `cpu` parameter, `"main"` (the default) or `"me"`: `cpu.getAllRegs`, `cpu.getReg`, `cpu.setReg`,
+`cpu.evaluate`, `memory.read_u8/u16/u32`, `memory.read`, `memory.readString`, `memory.write_u8/u16/u32`,
+`memory.write`, `memory.search` and `memory.disasm`. With `"me"` they use the ME's registers and what it
+sees of memory: its eDRAM at 0 (and its mirrors), its own memory at 0x04000000, the boot page at
+0xBFC00000, and RAM. Expressions and disassembly read the same memory. A request for `"me"` fails when the
+ME isn't emulated, and `cpu` can't be combined with `thread`. `memory.searchDisasm` doesn't support it yet.
+
+`memory.read_u8/u16/u32` also read hardware registers whose reads have no side effects, as the chosen
+CPU sees them: the boot page from the main CPU, the ME's interrupt controller (0xBC300000) only from the ME.
+Writes to hardware registers are refused. `memory.disasm` for the ME has one instruction a line, no
+macros or data lines, and no branch guides.
+
+Breakpoints and stepping are main CPU only so far. Both CPUs stop together, since the ME runs as the
+main CPU catches it up.
 
 ## Enabling it
 
 - **UI**: Settings > Tools > Developer Tools > "Allow remote debugger"
-  checkbox (`UI/DeveloperToolsScreen.cpp`). The "Local Server Port" slider on
+  checkbox (`UI/DeveloperSettingsPages.cpp`). The "Local Server Port" slider on
   the Networking screen sets the port (shared with Remote ISO sharing; `0` =
   auto-pick).
 - **Config**: `RemoteDebuggerOnStartup=true` in `ppsspp.ini`
@@ -317,6 +363,12 @@ file - this is just an index.
   - On the **headless** build (`headless/Headless.cpp`) it additionally
     forces `coreParameter.startBreak = true`, so the CPU halts before
     running anything - useful for setting breakpoints before launch.
+  - Headless also listens on **127.0.0.1 only** (IPv4), so only clients on the
+    same machine can connect, and Windows doesn't ask for firewall permission
+    for each new build directory. `--debugger-public` listens on every interface
+    instead, for driving headless from another machine. The application build
+    always listens on every interface (an Android device driven from a PC, for
+    one).
 
 ## Discovery
 

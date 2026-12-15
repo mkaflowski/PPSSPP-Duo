@@ -6,6 +6,7 @@
 #include "Common/Data/Convert/SmallDataConvert.h"
 #include "Common/Log.h"
 #include "Core/Config.h"
+#include "Core/MemMap.h"
 #include "Core/MIPS/MIPSVFPUUtils.h"
 #include "Core/MIPS/IR/IRAnalysis.h"
 #include "Core/MIPS/IR/IRInterpreter.h"
@@ -87,36 +88,58 @@ IROp ShiftToShiftImm(IROp op) {
 	}
 }
 
+// Whether the pass would only copy the block: most act on just a few kinds of instruction (IROpKind),
+// which most blocks don't have, and some don't run at all with some settings.
+static bool PassOnlyCopies(IRPassFunc pass, const IRWriter &in, const IROptions &opts) {
+	auto lacks = [&](u8 kinds) {
+		return (in.Kinds() & kinds) == 0;
+	};
+	if (pass == &ApplyMemoryValidation)
+		return g_Config.bFastMemory;
+	if (pass == &RemoveLoadStoreLeftRight)
+		return lacks(IRKIND_LEFT_RIGHT);
+	if (pass == &ResolveKernelMemory)
+		return lacks(IRKIND_KERNEL_MEMORY);
+	if (pass == &ReduceVec4Flush)
+		return lacks(IRKIND_VEC4) || !opts.preferVec4 || opts.optimizeForInterpreter;
+	if (pass == &OptimizeFPMoves)
+		return lacks(IRKIND_FMOV_TO_GPR);
+	if (pass == &OptimizeLoadsAfterStores)
+		return lacks(IRKIND_PLAIN_LOAD);
+	return false;
+}
+
 bool IRApplyPasses(const IRPassFunc *passes, size_t c, const IRWriter &in, IRWriter &out, const IROptions &opts) {
-	out.Reserve(in.GetInstructions().size());
-
-	if (c == 1) {
-		return passes[0](in, out, opts);
-	}
-
 	bool logBlocks = false;
 
-	IRWriter temp[2];
+	// The passes take turns writing to the two, which keep their capacity, also from block to block.
+	// Static: compiling only happens on the emulation thread (the debugger's views run on it too).
+	static IRWriter temp[2];
 	const IRWriter *nextIn = &in;
-	IRWriter *nextOut = &temp[1];
-	temp[1].Reserve(nextIn->GetInstructions().size());
-	for (size_t i = 0; i < c - 1; ++i) {
-		if (passes[i](*nextIn, *nextOut, opts)) {
+	int last = -1;
+	for (size_t i = 0; i < c; ++i) {
+		// Most blocks have nothing for most of these passes to do, so skip them (and their copy).
+		if (PassOnlyCopies(passes[i], *nextIn, opts))
+			continue;
+		last = (last + 1) & 1;
+		IRWriter &nextOut = temp[last];
+		nextOut.Clear();
+		nextOut.Reserve(nextIn->GetInstructions().size());
+		if (passes[i](*nextIn, nextOut, opts)) {
 			logBlocks = true;
 		}
-
-		temp[0] = std::move(temp[1]);
-		nextIn = &temp[0];
-
-		temp[1].Clear();
-		temp[1].Reserve(nextIn->GetInstructions().size());
+		nextIn = &nextOut;
 	}
 
-	out.Reserve(nextIn->GetInstructions().size());
-	if (passes[c - 1](*nextIn, out, opts)) {
-		logBlocks = true;
+	if (last >= 0) {
+		// Hand over the buffer: out's goes to the temp, which keeps the capacity too.
+		std::swap(out, temp[last]);
+	} else {
+		out.Clear();
+		out.Reserve(in.GetInstructions().size());
+		for (const IRInst &inst : in.GetInstructions())
+			out.Write(inst);
 	}
-
 	return logBlocks;
 }
 
@@ -690,6 +713,27 @@ bool PropagateConstants(const IRWriter &in, IRWriter &out, const IROptions &opts
 			}
 			break;
 
+		case IROp::LoadKernel8:
+		case IROp::LoadKernel8Ext:
+		case IROp::LoadKernel16:
+		case IROp::LoadKernel16Ext:
+		case IROp::LoadKernel32:
+		case IROp::StoreKernel8:
+		case IROp::StoreKernel16:
+		case IROp::StoreKernel32:
+			// Barriers, so everything is written out, but they can't change the GPRs, so the values
+			// stay known. A constant address goes in the op, for ResolveKernelMemory.
+			if (gpr.IsImm(inst.src1)) {
+				const u32 addr = gpr.GetImm(inst.src1) + inst.constant;
+				gpr.FlushAll(true);
+				if ((GetIRMeta(inst.op)->flags & IRFLAG_SRC3) == 0)
+					gpr.MapDirty(inst.dest);
+				out.Write(inst.op, inst.dest, 0, 0, addr);
+				break;
+			}
+			gpr.FlushAll(true);
+			goto doDefault;
+
 		case IROp::Load8:
 		case IROp::Load8Ext:
 		case IROp::Load16:
@@ -787,6 +831,7 @@ bool PropagateConstants(const IRWriter &in, IRWriter &out, const IROptions &opts
 		case IROp::FLog2:
 		case IROp::FHalfToFloat:
 		case IROp::FSinCos:
+		case IROp::FFloatToHalf2:
 		case IROp::FMin:
 		case IROp::FMax:
 		case IROp::FSign:
@@ -845,12 +890,19 @@ bool PropagateConstants(const IRWriter &in, IRWriter &out, const IROptions &opts
 		case IROp::Vec4Sub:
 		case IROp::Vec4Mul:
 		case IROp::Vec4Div:
-		case IROp::Vec4Dot:
+		case IROp::Vec4VfpuDot:
+		case IROp::Vec4VfpuMultiDot:
+		case IROp::Vec4VfpuCross:
 		case IROp::Vec4Scale:
 		case IROp::Vec4Shuffle:
 		case IROp::Vec4Blend:
 		case IROp::Vec4Neg:
 		case IROp::Vec4Abs:
+		case IROp::Vec4Min:
+		case IROp::Vec4Max:
+		case IROp::Vec4Slt:
+		case IROp::Vec4Sge:
+		case IROp::Vec4CvtScaledSW:
 		case IROp::Vec4Pack31To8:
 		case IROp::Vec4Pack32To8:
 		case IROp::Vec2Pack32To16:
@@ -876,6 +928,7 @@ bool PropagateConstants(const IRWriter &in, IRWriter &out, const IROptions &opts
 			goto doDefault;
 
 		case IROp::FCmpVfpuBit:
+		case IROp::Vec4CmpVfpu:
 			gpr.MapDirty(IRREG_VFPU_CC);
 			goto doDefault;
 
@@ -1005,7 +1058,9 @@ bool IRMutatesDestGPR(const IRInstMeta &inst, int reg) {
 
 bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 	CONDITIONAL_DISABLE;
-	std::vector<IRInstMeta> insts;
+	// Reused, to not allocate for every block (see IRApplyPasses).
+	static std::vector<IRInst> insts;
+	insts.clear();
 	insts.reserve(in.GetInstructions().size());
 
 	// We track writes both to rename regs and to purge dead stores.
@@ -1023,14 +1078,16 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 		bool readByExit;
 		int8_t fplen = 0;
 	};
-	std::vector<Check> checks;
-	checks.reserve(insts.size() / 2);
+	static std::vector<Check> checks;
+	checks.clear();
 
 	// This tracks the last index at which each reg was modified.
 	int lastWrittenTo[256];
 	int lastReadFrom[256];
 	memset(lastWrittenTo, -1, sizeof(lastWrittenTo));
 	memset(lastReadFrom, -1, sizeof(lastReadFrom));
+	// Exits and barriers read every reg. Kept apart, rather than filling lastReadFrom at each one.
+	int lastReadAll = -1;
 
 	auto writesToFPRCheck = [](const IRInstMeta &inst, const Check &check) {
 		for (int i = 0; i < check.fplen; ++i) {
@@ -1067,21 +1124,11 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 	};
 
 	bool logBlocks = false;
-	size_t firstCheck = 0;
 	for (int i = 0, n = (int)in.GetInstructions().size(); i < n; i++) {
 		IRInstMeta inst = GetIRMeta(in.GetInstructions()[i]);
 
-		// It helps to skip through rechecking ones we already discarded.
-		for (size_t ch = firstCheck; ch < checks.size(); ++ch) {
-			Check &check = checks[ch];
-			if (check.reg != 0) {
-				firstCheck = ch;
-				break;
-			}
-		}
-
 		// Check if we can optimize by running through all the writes we've previously found.
-		for (size_t ch = firstCheck; ch < checks.size(); ++ch) {
+		for (size_t ch = 0; ch < checks.size(); ++ch) {
 			Check &check = checks[ch];
 			if (check.reg == 0) {
 				// This means we already optimized this or a later inst depends on it.
@@ -1111,12 +1158,12 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 						insts[check.index].dest = 0;
 						insts[check.index].src1 = 0;
 					}
-				} else if (!IRMutatesDestGPR(insts[check.index], check.reg) && inst.op == IROp::Mov && i == check.index + 1) {
+				} else if (!IRMutatesDestGPR(GetIRMeta(insts[check.index]), check.reg) && inst.op == IROp::Mov && i == check.index + 1) {
 					// As long as the previous inst wasn't modifying its dest reg, and this is a Mov, we can swap.
 					// We're changing "Add A, B, C; Mov B, A" to "Add B, B, C; Mov A, B" here.
 
 					// This happens with lwl/lwr temps.  Replace the original dest.
-					insts[check.index] = IRReplaceDestGPR(insts[check.index], check.reg, inst.dest);
+					insts[check.index] = IRReplaceDestGPR(GetIRMeta(insts[check.index]), check.reg, inst.dest).i;
 					lastWrittenTo[inst.dest] = check.index;
 					// If it's being read from (by inst now), we can't optimize out.
 					check.reg = 0;
@@ -1140,6 +1187,8 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 						srclen = 4;
 					else if (type == '2')
 						srclen = 2;
+					else if (type == 'M')
+						srclen = 16;
 					else if (type != 'F')
 						return;
 
@@ -1155,6 +1204,15 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 					checkMismatch(inst.src3, inst.m.types[0]);
 
 				bool cannotReplace = !readsDirectly || lenMismatch;
+				// Nor where a multi-lane result would cover the source it reads instead, which the
+				// backends don't expect (the copy was what kept them apart).
+				IRReg destRegs[4];
+				const int numDest = IRDestFPRs(inst, destRegs);
+				if (numDest > 1 && check.srcReg >= destRegs[0] + 32 && check.srcReg < destRegs[0] + 32 + numDest)
+					cannotReplace = true;
+				// Nor where it's read as src3 that's also the destination, which renaming would move.
+				if ((inst.m.flags & IRFLAG_SRC3DST) != 0 && inst.m.types[0] == 'F' && inst.src3 + 32 == check.reg)
+					cannotReplace = true;
 				if (!cannotReplace && check.srcReg >= 32 && lastWrittenTo[check.srcReg] < check.index) {
 					// This is probably not worth doing unless we can get rid of a temp.
 					if (!check.readByExit) {
@@ -1165,7 +1223,7 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 							inst.src1 = srcReg;
 						if (inst.m.types[2] == 'F' && inst.src2 == reg)
 							inst.src2 = srcReg;
-						if ((inst.m.flags & (IRFLAG_SRC3 | IRFLAG_SRC3DST)) != 0 && inst.m.types[0] == 'F' && inst.src3 == reg)
+						if ((inst.m.flags & IRFLAG_SRC3) != 0 && inst.m.types[0] == 'F' && inst.src3 == reg)
 							inst.src3 = srcReg;
 
 						// If this also writes the reg, the check ends here. A full overwrite leaves the
@@ -1190,7 +1248,7 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 
 					bool destNotRead = true;
 					for (int j = 0; j < check.fplen; ++j)
-						destNotRead = destNotRead && lastReadFrom[inst.dest + 32 + j] <= check.index;
+						destNotRead = destNotRead && std::max(lastReadFrom[inst.dest + 32 + j], lastReadAll) <= check.index;
 
 					if (!check.readByExit && destNotChanged && destNotRead) {
 						_dbg_assert_(insts[check.index].dest == inst.src1);
@@ -1234,6 +1292,10 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 				}
 			}
 		}
+		// Most checks end soon after they start. Dropping them keeps this from going quadratic.
+		checks.erase(std::remove_if(checks.begin(), checks.end(), [](const Check &check) {
+			return check.reg == 0;
+		}), checks.end());
 
 		int dest = IRDestGPR(inst);
 		switch (dest) {
@@ -1284,26 +1346,28 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 			break;
 		}
 
-		IRReg regs[16];
+		// Most instructions have no FPR operands, so skip listing them.
+		auto isFPRType = [](char type) {
+			return type == 'F' || type == 'V' || type == '2' || type == 'M';
+		};
+		const bool anyFPR = isFPRType(inst.m.types[0]) || isFPRType(inst.m.types[1]) || isFPRType(inst.m.types[2]);
+
+		IRReg regs[IR_MAX_FPR_READS];
 		int readGPRs = IRReadsFromGPRs(inst, regs);
 		if (readGPRs == -1) {
-			for (int j = 0; j < 256; ++j)
-				lastReadFrom[j] = i;
+			// An exit or barrier. IRReadsFromFPRs() would say -1 too.
+			lastReadAll = i;
 		} else {
 			for (int j = 0; j < readGPRs; ++j)
 				lastReadFrom[regs[j]] = i;
+			if (anyFPR) {
+				int readFPRs = IRReadsFromFPRs(inst, regs);
+				for (int j = 0; j < readFPRs; ++j)
+					lastReadFrom[regs[j] + 32] = i;
+			}
 		}
 
-		int readFPRs = IRReadsFromFPRs(inst, regs);
-		if (readFPRs == -1) {
-			for (int j = 0; j < 256; ++j)
-				lastReadFrom[j] = i;
-		} else {
-			for (int j = 0; j < readFPRs; ++j)
-				lastReadFrom[regs[j] + 32] = i;
-		}
-
-		int destFPRs = IRDestFPRs(inst, regs);
+		int destFPRs = anyFPR ? IRDestFPRs(inst, regs) : 0;
 		for (int j = 0; j < destFPRs; ++j)
 			lastWrittenTo[regs[j] + 32] = i;
 
@@ -1325,7 +1389,7 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 			_assert_msg_(false, "Unexpected FPR output %d", dest);
 		}
 
-		insts.push_back(inst);
+		insts.push_back(inst.i);
 	}
 
 	// Since we're done with the instructions, all remaining can be nuked.
@@ -1337,10 +1401,10 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 		}
 	}
 
-	for (const IRInstMeta &inst : insts) {
+	for (const IRInst &inst : insts) {
 		// Simply skip any Mov 0, 0 instructions, since that's how we nuke one.
 		if (inst.op != IROp::Mov || inst.dest != 0 || inst.src1 != 0) {
-			out.Write(inst.i);
+			out.Write(inst);
 		}
 	}
 
@@ -1357,7 +1421,10 @@ bool ReduceLoads(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 	for (int i = 0, n = (int)in.GetInstructions().size(); i < n; i++) {
 		IRInst inst = in.GetInstructions()[i];
 
-		if (inst.op == IROp::Load32 || inst.op == IROp::Load16 || inst.op == IROp::Load16Ext) {
+		// With the depth mirrors, a load's width decides whether it goes through the depth layout
+		// (Memory::DepthMirrored16), so 16-bit loads keep theirs, and no load becomes one.
+		const bool depthMirrors = Memory::DepthMirrorsActive();
+		if (inst.op == IROp::Load32 || ((inst.op == IROp::Load16 || inst.op == IROp::Load16Ext) && !depthMirrors)) {
 			int dest = IRDestGPR(GetIRMeta(inst));
 			for (int j = i + 1; j < n; j++) {
 				const IRInstMeta laterInst = GetIRMeta(in.GetInstructions()[j]);
@@ -1375,7 +1442,7 @@ bool ReduceLoads(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 							if (mask == 0xff) {
 								nextSkip = j;
 							}
-						} else if ((mask & 0xffff0000) == 0 && inst.op == IROp::Load32) {
+						} else if ((mask & 0xffff0000) == 0 && inst.op == IROp::Load32 && !depthMirrors) {
 							inst.op = IROp::Load16;
 							if (mask == 0xffff) {
 								nextSkip = j;
@@ -1960,6 +2027,10 @@ bool ReduceVec4Flush(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 	if (!opts.preferVec4 || opts.optimizeForInterpreter) {
 		DISABLE;
 	}
+	// Everything below starts from a Vec4 (or matrix) operand, which most blocks don't have.
+	if ((in.Kinds() & IRKIND_VEC4) == 0) {
+		DISABLE;
+	}
 
 	bool isVec4[256]{};
 	bool isUsed[256]{};
@@ -1985,6 +2056,14 @@ bool ReduceVec4Flush(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 			isVec4[r & ~3] = false;
 			for (int i = 0; i < 2; ++i)
 				isUsed[r + i] = true;
+			break;
+
+		case 'M':
+			_dbg_assert_((r & 3) == 0);
+			for (int i = 0; i < 16; ++i) {
+				isVec4[(r + i) & ~3] = true;
+				isUsed[r + i] = true;
+			}
 			break;
 
 		default:
@@ -2066,6 +2145,8 @@ bool ReduceVec4Flush(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 				if (m->types[0] == 'V' && inst.dest == r)
 					return true;
 				if (m->types[1] == 'V' && inst.src1 == r)
+					return true;
+				if (m->types[1] == 'M' && r >= inst.src1 && r < inst.src1 + 16)
 					return true;
 				if (m->types[2] == 'V' && inst.src2 == r)
 					return true;
@@ -2180,7 +2261,7 @@ bool ReduceVec4Flush(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 			}
 			break;
 
-		case IROp::Vec4Dot:
+		case IROp::Vec4VfpuDot:
 			if (overlapped(inst.dest, 1, inst.src1, 4, inst.src2, 4) && findAvailTempVec4()) {
 				out.Write(inst.op, temp, inst.src1, inst.src2, inst.constant);
 				if (usedLaterAsVec4(inst.dest & ~3)) {
@@ -2248,7 +2329,9 @@ bool OptimizeLoadsAfterStores(const IRWriter &in, IRWriter &out, const IROptions
 		char kind;
 		IRReg value;
 	};
-	std::vector<Known> known;
+	// Reused, to not allocate for every block (see IRApplyPasses).
+	static std::vector<Known> known;
+	known.clear();
 
 	auto kindOf = [](IROp op) {
 		switch (op) {
@@ -2316,18 +2399,23 @@ bool OptimizeLoadsAfterStores(const IRWriter &in, IRWriter &out, const IROptions
 			known.erase(std::remove_if(known.begin(), known.end(), [&](const Known &k) {
 				if (k.base != inst.src1 || !plainStore)
 					return true;
-				return !(k.offset + k.size <= inst.constant || inst.constant + info.size <= k.offset);
+				// Signed, as the offsets are: -16 + 16 mustn't wrap to below -12.
+				const s64 known = (s32)k.offset, store = (s32)inst.constant;
+				return !(known + k.size <= store || store + info.size <= known);
 			}), known.end());
 		}
 
 		// Anything this writes can't be the address or value of a known access anymore.
-		int destGPR = IRDestGPR(GetIRMeta(inst));
-		if (destGPR >= 0)
-			forgetReg(destGPR, false);
-		IRReg destFPRs[4];
-		int numFPRs = IRDestFPRs(GetIRMeta(inst), destFPRs);
-		for (int i = 0; i < numFPRs; ++i)
-			forgetReg(destFPRs[i], true);
+		if (!known.empty()) {
+			const IRInstMeta meta = GetIRMeta(inst);
+			int destGPR = IRDestGPR(meta);
+			if (destGPR >= 0)
+				forgetReg(destGPR, false);
+			IRReg destFPRs[4];
+			int numFPRs = IRDestFPRs(meta, destFPRs);
+			for (int i = 0; i < numFPRs; ++i)
+				forgetReg(destFPRs[i], true);
+		}
 
 		if (!isRAM(inst.src1, inst.constant))
 			continue;
@@ -2336,6 +2424,42 @@ bool OptimizeLoadsAfterStores(const IRWriter &in, IRWriter &out, const IROptions
 		} else if (plainLoad && info.size >= 4 && !(kindOf(inst.op) == 'G' && inst.dest == inst.src1)) {
 			known.push_back({ inst.src1, inst.constant, info.size, kindOf(inst.op), inst.dest });
 		}
+	}
+	return false;
+}
+
+// The plain op for a kernel load or store, and its size, or Nop.
+static IROp PlainMemoryOp(IROp op, int *size) {
+	switch (op) {
+	case IROp::LoadKernel8: *size = 1; return IROp::Load8;
+	case IROp::LoadKernel8Ext: *size = 1; return IROp::Load8Ext;
+	case IROp::LoadKernel16: *size = 2; return IROp::Load16;
+	case IROp::LoadKernel16Ext: *size = 2; return IROp::Load16Ext;
+	case IROp::LoadKernel32: *size = 4; return IROp::Load32;
+	case IROp::StoreKernel8: *size = 1; return IROp::Store8;
+	case IROp::StoreKernel16: *size = 2; return IROp::Store16;
+	case IROp::StoreKernel32: *size = 4; return IROp::Store32;
+	default: return IROp::Nop;
+	}
+}
+
+bool ResolveKernelMemory(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+	CONDITIONAL_DISABLE;
+	for (IRInst inst : in.GetInstructions()) {
+		int size = 0;
+		const IROp plain = PlainMemoryOp(inst.op, &size);
+		if (plain != IROp::Nop && inst.src1 == MIPS_REG_ZERO) {
+			const u32 addr = inst.constant;
+			bool valid;
+			switch (size) {
+			case 1: valid = Memory::IsValidAddress(addr); break;
+			case 2: valid = Memory::IsValid2AlignedAddress(addr); break;
+			default: valid = Memory::IsValid4AlignedAddress(addr); break;
+			}
+			if (valid)
+				inst.op = plain;
+		}
+		out.Write(inst);
 	}
 	return false;
 }

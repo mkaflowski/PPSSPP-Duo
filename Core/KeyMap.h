@@ -82,6 +82,7 @@ enum VirtKey : u32 {
 	VIRTKEY_PAUSE_NO_MENU = 0x40000034,
 	VIRTKEY_TOGGLE_TILT = 0x40000035,
 	VIRTKEY_AXIS_SWAP_HOLD = 0x40000036,
+	VIRTKEY_CREATE_FRAME_DUMP = 0x40000037,
 	VIRTKEY_LAST,
 	VIRTKEY_COUNT = VIRTKEY_LAST - VIRTKEY_FIRST
 };
@@ -201,6 +202,14 @@ namespace KeyMap {
 	bool ReplaceSingleKeyMapping(int btn, int index, const MultiInputMapping &key);
 
 	MappedAnalogAxes MappedAxesForDevice(InputDeviceID deviceId);
+
+	struct AxisRemap {
+		InputAxis from;
+		InputAxis to;
+	};
+	// Axis IDs a platform used to send by mistake for deviceId, translated to the right ones as
+	// mappings load (and so saved that way next time). Must be set before the config loads.
+	void SetLegacyAxisRemap(InputDeviceID deviceId, const AxisRemap *remaps, size_t count);
 
 	void LoadFromIni(IniFile &iniFile);
 	void SaveToIni(IniFile &iniFile);

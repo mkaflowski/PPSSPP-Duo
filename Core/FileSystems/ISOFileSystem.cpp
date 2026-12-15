@@ -191,7 +191,7 @@ ISOFileSystem::ISOFileSystem(IHandleAllocator *_hAlloc, std::shared_ptr<BlockDev
 	VolDescriptor desc;
 	if (!blockDevice->ReadBlock(16, (u8*)&desc)) {
 		// TODO: This is kinda wacky.
-		blockDevice->NotifyReadError();
+		blockDevice->NotifyReadError("Volume descriptor read failed");
 		errorString_ = "ISO: error reading volume descriptor";
 		return;
 	}
@@ -233,10 +233,20 @@ std::string ISOFileSystem::TreeEntry::BuildPath() {
 }
 
 void ISOFileSystem::ReadDirectory(TreeEntry *root) const {
-	for (u32 secnum = root->startsector, endsector = root->startsector + (root->dirsize + 2047) / 2048; secnum < endsector; ++secnum) {
+	// Real directories are a few KB. The size comes from the image, so cap it to keep a corrupt
+	// one from making us parse (and allocate entries for) gigabytes of sectors.
+	const u32 MAX_DIRECTORY_SIZE = 4 * 1024 * 1024;
+	u32 dirsize = root->dirsize;
+	if (dirsize > MAX_DIRECTORY_SIZE) {
+		blockDevice->NotifyReadError("Directory too large");
+		ERROR_LOG(Log::FileSystem, "Directory '%s' claims an implausible size (%u), truncating", root->name.c_str(), dirsize);
+		dirsize = MAX_DIRECTORY_SIZE;
+	}
+	const u32 endsector = (u32)std::min<u64>((u64)root->startsector + (dirsize + 2047) / 2048, blockDevice->GetNumBlocks());
+	for (u32 secnum = root->startsector; secnum < endsector; ++secnum) {
 		u8 theSector[2048];
 		if (!blockDevice->ReadBlock(secnum, theSector)) {
-			blockDevice->NotifyReadError();
+			blockDevice->NotifyReadError("Directory read failed");
 			ERROR_LOG(Log::FileSystem, "Error reading block for directory '%s' in sector %d - skipping", root->name.c_str(), secnum);
 			root->valid = true;  // Prevents re-reading
 			return;
@@ -252,9 +262,10 @@ void ISOFileSystem::ReadDirectory(TreeEntry *root) const {
 				break;
 
 			const int IDENTIFIER_OFFSET = 33;
-			if (offset + IDENTIFIER_OFFSET + dir.identifierLength > 2048) {
-				blockDevice->NotifyReadError();
+			if (offset + IDENTIFIER_OFFSET > 2048 || offset + IDENTIFIER_OFFSET + dir.identifierLength > 2048) {
+				blockDevice->NotifyReadError("Directory entry out of bounds");
 				ERROR_LOG(Log::FileSystem, "Directory entry crosses sectors, corrupt iso?");
+				root->valid = true;  // Prevents re-reading (and duplicating the children so far)
 				return;
 			}
 			// dir.size (the record length actually consumed) must cover at least its
@@ -263,8 +274,9 @@ void ISOFileSystem::ReadDirectory(TreeEntry *root) const {
 			// entries, allocating far more TreeEntry objects than the sector's real
 			// size warrants.
 			if (dir.size < IDENTIFIER_OFFSET + dir.identifierLength) {
-				blockDevice->NotifyReadError();
+				blockDevice->NotifyReadError("Bad directory entry size");
 				ERROR_LOG(Log::FileSystem, "Directory entry size too small, corrupt iso?");
+				root->valid = true;
 				return;
 			}
 
@@ -298,7 +310,7 @@ void ISOFileSystem::ReadDirectory(TreeEntry *root) const {
 
 			// Round down to avoid any false reports.
 			if (isFile && dir.firstDataSector + (dir.dataLength / 2048) > blockDevice->GetNumBlocks()) {
-				blockDevice->NotifyReadError();
+				blockDevice->NotifyReadError("File out of bounds");
 				ERROR_LOG(Log::FileSystem, "File '%s' starts or ends outside ISO. firstDataSector: %d len: %d", entry->BuildPath().c_str(), (int)dir.firstDataSector, (int)dir.dataLength);
 			}
 
@@ -323,7 +335,7 @@ void ISOFileSystem::ReadDirectory(TreeEntry *root) const {
 
 			if (entry->isDirectory && !relative) {
 				if (entry->startsector == root->startsector) {
-					blockDevice->NotifyReadError();
+					blockDevice->NotifyReadError("Recursive directory");
 					ERROR_LOG(Log::FileSystem, "WARNING: Appear to have a recursive file system, breaking recursion. Probably corrupt ISO.");
 				}
 			}
@@ -493,7 +505,7 @@ int ISOFileSystem::Ioctl(u32 handle, u32 cmd, u32 indataPtr, u32 inlen, u32 outd
 		}
 
 		if (!Memory::IsValidRange(outdataPtr, 0x800) || outlen < 0x800) {
-			WARN_LOG_REPORT(Log::FileSystem, "sceIoIoctl: Invalid out pointer %08x while reading ISO9660 volume descriptor", outdataPtr);
+			WARN_LOG(Log::FileSystem, "sceIoIoctl: Invalid out pointer %08x while reading ISO9660 volume descriptor", outdataPtr);
 			return SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
 		}
 
@@ -510,7 +522,7 @@ int ISOFileSystem::Ioctl(u32 handle, u32 cmd, u32 indataPtr, u32 inlen, u32 outd
 
 		VolDescriptor desc;
 		if (!blockDevice->ReadBlock(16, (u8 *)&desc)) {
-			blockDevice->NotifyReadError();
+			blockDevice->NotifyReadError("Volume descriptor read failed");
 			ERROR_LOG(Log::FileSystem, "Failed to read volume descriptor for the path table");
 			return SCE_KERNEL_ERROR_ERRNO_IO_ERROR;
 		}
@@ -522,7 +534,9 @@ int ISOFileSystem::Ioctl(u32 handle, u32 cmd, u32 indataPtr, u32 inlen, u32 outd
 			u8 *out = Memory::GetPointerWriteRangeOrException(outdataPtr, size);
 
 			int blocks = size / blockDevice->GetBlockSize();
-			blockDevice->ReadBlocks(block, blocks, out);
+			if (blocks > 0) {
+				blockDevice->ReadBlocks(block, blocks, out);
+			}
 			size -= blocks * blockDevice->GetBlockSize();
 			out += blocks * blockDevice->GetBlockSize();
 
@@ -679,7 +693,7 @@ size_t ISOFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size, int &us
 	return 0;
 }
 
-size_t ISOFileSystem::SeekFile(u32 handle, s32 position, FileMove type) {
+size_t ISOFileSystem::SeekFile(u32 handle, s64 position, FileMove type) {
 	EntryMap::iterator iter = entries.find(handle);
 	if (iter != entries.end()) {
 		OpenFileEntry &e = iter->second;

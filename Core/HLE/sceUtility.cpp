@@ -86,6 +86,11 @@ static const int atrac3PlusModuleDeps[] = {0x0300, 0};
 static const int mpegBaseModuleDeps[] = {0x0300, 0};
 static const int mp4ModuleDeps[] = {0x0300, 0};
 
+static u32 vshHtmlViewerWorkspaceAddr;
+static u32 vshHtmlViewerWorkspaceSize;
+
+static constexpr const char *VSH_HTMLVIEWER_WORKSPACE_TAG = "VSH htmlviewer workspace";
+
 // Loading the firmware's module for a library we've been told not to HLE.
 //
 // This is the path for a game that brings no copy of its own. One that does loads it directly and
@@ -106,7 +111,21 @@ struct FirmwareModule {
 	const char *moduleName;  // what the module calls itself once loaded
 };
 
-static void LoadFirmwareModules(int utilityModule, const char *library, const FirmwareModule *modules, size_t count) {
+// Where the free memory at the end of a utility module's range starts, or 0 if its end is taken.
+static u32 FindFreeTail(u32 rangeStart, u32 rangeSize) {
+	if (rangeStart == 0 || rangeSize == 0) {
+		return 0;
+	}
+	const u32 last = rangeStart + rangeSize - 1;
+	if (!userMemory.IsBlockFree(last)) {
+		return 0;
+	}
+	return std::max(rangeStart, userMemory.GetBlockStartFromAddress(last));
+}
+
+// The modules go in the range at loadAddr if there is one. See LoadModuleInternal.
+// Returns false if the library ended up on our HLE after all, for want of the firmware's module.
+static bool LoadFirmwareModules(int utilityModule, const char *library, DisableHLEFlags flag, const FirmwareModule *modules, size_t count, u32 loadAddr, u32 totalSize) {
 	for (size_t i = 0; i < count; i++) {
 		if (KernelModuleIsLoaded(modules[i].moduleName)) {
 			DEBUG_LOG(Log::sceUtility, "%s is already loaded - not loading %s on top of it",
@@ -114,10 +133,18 @@ static void LoadFirmwareModules(int utilityModule, const char *library, const Fi
 			continue;
 		}
 		if (!pspFileSystem.GetFileInfo(modules[i].path).exists) {
-			// Nothing to fall back to: the game's imports were resolved against the real module
-			// when it loaded, so putting our HLE back now is not an option.
-			ERROR_LOG(Log::sceUtility, "%s HLE is disabled, but %s isn't in the firmware and the "
-				"game didn't bring its own - it will get unresolved imports", library, modules[i].path);
+			// The game's imports were left waiting for the real module when it loaded, so they can
+			// still go to our HLE instead. Without that, every call into the library is a missing
+			// stub: MX vs. ATV Untamed, which carries an mpeg.prx it never loads (so boot picked the
+			// real sceMpeg), asks for this one and crashed when the calls returned nothing.
+			HLEFallBackToHLE(flag);
+			INFO_LOG(Log::sceUtility, "%s isn't in the firmware and the game didn't bring its own - using the HLE %s",
+				modules[i].path, library);
+			if (AlwaysDisableHLEFlags() & flag) {
+				// On by default, so not something the user chose: like the boot-time check, nothing on
+				// screen for landing on the HLE.
+				return false;
+			}
 			auto sy = GetI18NCategory(I18NCat::SYSTEM);
 			// Keyed per library, so a game that asks for the module again replaces the message
 			// rather than stacking another copy of it, and two missing libraries still both show.
@@ -126,22 +153,31 @@ static void LoadFirmwareModules(int utilityModule, const char *library, const Fi
 			g_OSD.Show(OSDType::MESSAGE_WARNING, ApplySafeSubstitutions(
 				sy->T("%1 needs a firmware installed to run without HLE. Install one, or re-enable HLE for it."),
 				library), 6.0f, osdId);
-			return;
+			return false;
 		}
 		std::string error;
-		SceUID id = KernelLoadModule(modules[i].path, &error, false);
+		SceUID id = -1;
+		const u32 address = FindFreeTail(loadAddr, totalSize);
+		if (address != 0) {
+			id = KernelLoadModule(modules[i].path, &error, false, address);
+		}
+		if (id < 0) {
+			// Wherever there's room, then.
+			id = KernelLoadModule(modules[i].path, &error, false);
+		}
 		if (id < 0) {
 			ERROR_LOG(Log::sceUtility, "Couldn't load %s: %s", modules[i].path, error.c_str());
-			return;
+			return true;
 		}
 		const int result = __KernelStartModule(id, 0, 0, 0, nullptr, nullptr);
 		if (result < 0) {
 			ERROR_LOG(Log::sceUtility, "Failed to start %s (%08x)", modules[i].path, result);
-			return;
+			return true;
 		}
 		swappedFirmwareModules[utilityModule].push_back(id);
 		INFO_LOG(Log::sceUtility, "Loaded the real %s", modules[i].path);
 	}
+	return true;
 }
 
 // The other half: give the memory back when the game says it is done with the library. Reverse
@@ -175,7 +211,7 @@ static void NotifyLoadStatusMpegBase(int state, u32 loadAddr, u32 totalSize) {
 	static const FirmwareModule modules[] = {
 		{ "flash0:/kd/mpeg.prx", "sceMpeg_library" },
 	};
-	LoadFirmwareModules(0x303, "sceMpeg", modules, ARRAY_SIZE(modules));
+	LoadFirmwareModules(0x303, "sceMpeg", DisableHLEFlags::sceMpeg, modules, ARRAY_SIZE(modules), loadAddr, totalSize);
 }
 
 // libmp3.prx imports nothing but the kernel and sceAudiocodec, which we have.
@@ -190,7 +226,22 @@ static void NotifyLoadStatusMp3(int state, u32 loadAddr, u32 totalSize) {
 	static const FirmwareModule modules[] = {
 		{ "flash0:/kd/libmp3.prx", "sceMp3_Library" },
 	};
-	LoadFirmwareModules(0x304, "sceMp3", modules, ARRAY_SIZE(modules));
+	LoadFirmwareModules(0x304, "sceMp3", DisableHLEFlags::sceMp3, modules, ARRAY_SIZE(modules), loadAddr, totalSize);
+}
+
+// libaac.prx imports the same as libmp3.prx: the kernel and sceAudiocodec.
+static void NotifyLoadStatusAac(int state, u32 loadAddr, u32 totalSize) {
+	if (state == -1) {
+		UnloadFirmwareModules(0x306);
+		return;
+	}
+	if (state != 1 || !(GetEffectiveDisableHLEFlags() & DisableHLEFlags::sceAac)) {
+		return;
+	}
+	static const FirmwareModule modules[] = {
+		{ "flash0:/kd/libaac.prx", "sceAac_Library" },
+	};
+	LoadFirmwareModules(0x306, "sceAac", DisableHLEFlags::sceAac, modules, ARRAY_SIZE(modules), loadAddr, totalSize);
 }
 
 static void NotifyLoadStatusAvcodec(int state, u32 loadAddr, u32 totalSize) {
@@ -228,7 +279,7 @@ static void NotifyLoadStatusMp4(int state, u32 loadAddr, u32 totalSize) {
 		{ "flash0:/kd/mp4msv.prx", "mp4msv_module" },
 		{ "flash0:/kd/libmp4.prx", "sceMp4_library" },
 	};
-	LoadFirmwareModules(0x308, "sceMp4", modules, ARRAY_SIZE(modules));
+	LoadFirmwareModules(0x308, "sceMp4", DisableHLEFlags::sceMp4, modules, ARRAY_SIZE(modules), loadAddr, totalSize);
 }
 
 static void NotifyLoadStatusAtrac(int state, u32 loadAddr, u32 totalSize) {
@@ -248,8 +299,10 @@ static void NotifyLoadStatusAtrac(int state, u32 loadAddr, u32 totalSize) {
 			static const FirmwareModule modules[] = {
 				{ "flash0:/kd/libatrac3plus.prx", "sceATRAC3plus_Library" },
 			};
-			LoadFirmwareModules(0x302, "sceAtrac", modules, ARRAY_SIZE(modules));
-			return;
+			if (LoadFirmwareModules(0x302, "sceAtrac", DisableHLEFlags::sceAtrac, modules, ARRAY_SIZE(modules), loadAddr, totalSize)) {
+				return;
+			}
+			// Back on our HLE, which needs its memory like any other load.
 		}
 
 		// We try to imitate a recent version of the prx.
@@ -269,6 +322,7 @@ static DisableHLEFlags UtilityModuleLibraryFlag(u32 module) {
 	case 0x302: return DisableHLEFlags::sceAtrac;    // av_atrac3plus
 	case 0x303: return DisableHLEFlags::sceMpeg;     // av_mpegbase
 	case 0x304: return DisableHLEFlags::sceMp3;      // av_mp3
+	case 0x306: return DisableHLEFlags::sceAac;      // av_aac
 	case 0x308: return DisableHLEFlags::sceMp4;      // av_mp4
 	default: return (DisableHLEFlags)0;
 	}
@@ -303,7 +357,7 @@ static const ModuleLoadInfo moduleLoadInfo[] = {
 	ModuleLoadInfo(0x303, 0x0000c000, "av_mpegbase", mpegBaseModuleDeps, &NotifyLoadStatusMpegBase),
 	ModuleLoadInfo(0x304, 0x00004000, "av_mp3", &NotifyLoadStatusMp3),
 	ModuleLoadInfo(0x305, 0x0000a300, "av_vaudio"),
-	ModuleLoadInfo(0x306, 0x00004000, "av_aac"),
+	ModuleLoadInfo(0x306, 0x00004000, "av_aac", &NotifyLoadStatusAac),
 	ModuleLoadInfo(0x307, 0x00000000, "av_g729"),
 	ModuleLoadInfo(0x308, 0x0003c000, "av_mp4", mp4ModuleDeps, &NotifyLoadStatusMp4),
 	ModuleLoadInfo(0x3fe, 0x00000000, "me_stuff"),
@@ -348,7 +402,8 @@ static void CleanupDialogThreads(bool force = false) {
 			accessThread = nullptr;
 			accessThreadState = "cleaned up";
 		} else if (force) {
-			ERROR_LOG_REPORT(Log::sceUtility, "Utility access thread still running, state: %s, dialog=%d/%d", accessThreadState, (int)currentDialogType, currentDialogActive);
+			// Expected with MsgDialogAutoStatus (Ghost Recon: Predator), where the next dialog can start during a shutdown.
+			WARN_LOG(Log::sceUtility, "Utility access thread still running, state: %s, dialog=%d/%d", accessThreadState, (int)currentDialogType, currentDialogActive);
 
 			// Try to force shutdown anyway.
 			accessThread->Terminate();
@@ -974,9 +1029,7 @@ static int LoadModuleInternal(u32 module, bool av) {
 
 	u32 allocSize = info->size;
 	const DisableHLEFlags libraryFlag = UtilityModuleLibraryFlag(module);
-	if (libraryFlag != (DisableHLEFlags)0 && (GetEffectiveDisableHLEFlags() & libraryFlag)) {
-		allocSize = 0;
-	}
+	const bool useRealModule = libraryFlag != (DisableHLEFlags)0 && (GetEffectiveDisableHLEFlags() & libraryFlag);
 
 	u32 address = 0;
 	if (allocSize != 0) {
@@ -989,6 +1042,21 @@ static int LoadModuleInternal(u32 module, bool av) {
 			address = 0;
 			allocSize = 0;
 		}
+	}
+	if (useRealModule && address != 0) {
+		// The real module goes at the start of the block our HLE would have had, and we keep the rest of
+		// it. The real mpeg.prx is 0x3D00 bytes smaller than our block, and without this everything the
+		// game allocated afterwards moved by that much, which broke cheats and RetroAchievements.
+		userMemory.Free(address);
+		info->notify(1, address, allocSize);
+		const u32 tail = FindFreeTail(address, allocSize);
+		if (tail != 0) {
+			address = userMemory.AllocAt(tail, address + allocSize - tail, "UtilityModule/unused");
+		} else {
+			address = 0;
+		}
+		currentlyLoadedModules[module] = address == (u32)-1 ? 0 : address;
+		return 0;
 	}
 	currentlyLoadedModules[module] = address;
 	if (info->notify) {
@@ -1176,8 +1244,8 @@ static int sceUtilityGetNetParam(int id, int param, u32 dataAddr) {
 	}
 
 	if (!g_netApctlInited) {
-		// Is this allowed?
-		WARN_LOG_REPORT_ONCE(getnetparam_early, Log::sceNet, "sceUtilityGetNetParam called before initializing netApctl!");
+		// Is this allowed? It does seem so, it's done by the XMB, and X-Men and Marvel games.
+		WARN_LOG(Log::sceNet, "sceUtilityGetNetParam called before initializing netApctl!");
 	}
 
 	// TODO: Replace the temporary netApctlInfo with netConfInfo, since some of netApctlInfo contents supposed to be taken from netConfInfo during ApctlInit, while sceUtilityGetNetParam can be used before Apctl Initialized
@@ -1396,7 +1464,7 @@ static int sceUtilityGetNetParamLatestID(u32 idAddr) {
 //TODO: Implement all sceUtilityScreenshot* for real, it doesn't seem to be complex
 //but it requires more investigation
 static int sceUtilityScreenshotInitStart(u32 paramAddr) {
-	return hleReportWarning(Log::sceUtility, UtilityInitStart(UtilityDialogType::SCREENSHOT, screenshotDialog, paramAddr));
+	return hleLogInfo(Log::sceUtility, UtilityInitStart(UtilityDialogType::SCREENSHOT, screenshotDialog, paramAddr));
 }
 
 static int sceUtilityScreenshotShutdownStart() {
@@ -1577,7 +1645,7 @@ static u32 sceUtilityGetSystemParamInt(u32 id, u32 destaddr) {
 			param = PSP_SYSTEMPARAM_TIME_FORMAT_24HR;
 		break;
 	case PSP_SYSTEMPARAM_ID_INT_TIMEZONE:
-		param = g_Config.iTimeZone;
+		param = g_Config.iTimeZoneOffset;
 		break;
 	case PSP_SYSTEMPARAM_ID_INT_DAYLIGHTSAVINGS:
 		param = g_Config.bDayLightSavings?PSP_SYSTEMPARAM_DAYLIGHTSAVINGS_SAVING:PSP_SYSTEMPARAM_DAYLIGHTSAVINGS_STD;
@@ -1601,10 +1669,10 @@ static u32 sceUtilityGetSystemParamInt(u32 id, u32 destaddr) {
 	}
 
 	Memory::WriteOrException_U32(param, destaddr);
-	return hleLogInfo(Log::sceUtility, 0, "(%s): %08x", SystemParamToString(id), param);
+	return hleLogDebug(Log::sceUtility, 0, "(%s): %08x", SystemParamToString(id), param);
 }
 
-static u32 sceUtilityLoadNetModule(u32 module) {
+static u32 sceUtilityLoadNetModule(MIPSState *mips, u32 module) {
 	// Driver 76 actually checks using sceKernelGetModuleIdList, so we load the HLE module here for checking
 	std::vector<const char *> mod_list;
 
@@ -1618,11 +1686,18 @@ static u32 sceUtilityLoadNetModule(u32 module) {
 		mod_list.push_back("flash0:/kd/pspnet_adhocctl.prx");
 		mod_list.push_back("flash0:/kd/pspnet_adhoc_matching.prx");
 		mod_list.push_back("flash0:/kd/pspnet_adhoc_download.prx");
-		mod_list.push_back("flash0:/kd/pspnet_adhoc_discover.prx");
+		if (GetEffectiveDisableHLEFlags() & DisableHLEFlags::sceNetAdhocDiscover) {
+			static const FirmwareModule modules[] = {
+				{ "flash0:/kd/pspnet_adhoc_discover.prx", "sceNetAdhocDiscover_Library" },
+			};
+			LoadFirmwareModules(0x10002, "sceNetAdhocDiscover", DisableHLEFlags::sceNetAdhocDiscover, modules, ARRAY_SIZE(modules), 0, 0);
+		} else {
+			mod_list.push_back("flash0:/kd/pspnet_adhoc_discover.prx");
+		}
 	}
 
 	for (const char *mod_path : mod_list) {
-		int modid = (int)hleCall(ModuleMgrForUser, u32, sceKernelLoadModule, mod_path, 0, 0);
+		int modid = (int)hleCall(ModuleMgrForUser, u32, sceKernelLoadModule, mips, mod_path, 0, 0);
 		if (modid >= 0) {
 			hleCall(ModuleMgrForUser, u32, sceKernelStartModule, modid, 0, 0, 0, 0);
 		}
@@ -1770,6 +1845,34 @@ static u32 sceUtilityUnloadUsbModule(u32 module) {
 	return hleLogWarning(Log::sceUtility, 0, "UNIMPL");
 }
 
+static u32 VshHtmlViewerAcquireWorkspace(u32 stateAddr, u32 ownerAddr) {
+	if (!Memory::IsValidRange(stateAddr, 12))
+		return 0;
+
+	u32 workspaceAddr = Memory::ReadUnchecked_U32(stateAddr);
+	u32 workspaceSize = Memory::ReadUnchecked_U32(stateAddr + 4);
+
+	if (workspaceAddr == 0) {
+		workspaceSize =
+			Memory::g_MemorySize > 0x023FFFFF ? 0x00C00000 : 0x00800000;
+
+		workspaceAddr = userMemory.Alloc(
+			workspaceSize, false, VSH_HTMLVIEWER_WORKSPACE_TAG);
+
+		if (workspaceAddr == (u32)-1)
+			return 0;
+
+		vshHtmlViewerWorkspaceAddr = workspaceAddr;
+		vshHtmlViewerWorkspaceSize = workspaceSize;
+
+		Memory::WriteUnchecked_U32(workspaceAddr, stateAddr);
+		Memory::WriteUnchecked_U32(workspaceSize, stateAddr + 4);
+	}
+
+	Memory::WriteUnchecked_U32(ownerAddr, stateAddr + 8);
+	return workspaceAddr;
+}
+
 const HLEFunction sceUtility[] = {
 	{0X1579A159, &WrapU_U<sceUtilityLoadNetModule>,                "sceUtilityLoadNetModule",                'x', "x"  },
 	{0X64D50C56, &WrapU_U<sceUtilityUnloadNetModule>,              "sceUtilityUnloadNetModule",              'x', "x"  },
@@ -1915,6 +2018,8 @@ const HLEFunction sceUtility[] = {
 	{0xC0DE0001, &WrapI_I<UtilityFinishDialog>,                    "__UtilityFinishDialog",                  'i', "i"  },
 	{0xC0DE0002, &WrapI_I<UtilityWorkUs>,                          "__UtilityWorkUs",                        'i', "i"  },
 	{0xC0DE0003, &WrapI_I<UtilityInitDialog>,                      "__UtilityInitDialog",                    'i', "i"  },
+
+	{0xC0DE0004, &WrapU_UU<VshHtmlViewerAcquireWorkspace>,         "__VshHtmlViewerAcquireWorkspace", 'x', "xx"},
 };
 
 void Register_sceUtility()

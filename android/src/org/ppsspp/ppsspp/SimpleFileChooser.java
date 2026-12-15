@@ -39,6 +39,8 @@ public class SimpleFileChooser {
 		builder.setTitle(mCurrentPath.getPath());
 		// populate dialog with list of files and directories.
 		builder.setItems(mFileList, onDialogItemClickedListener);
+		// Backing out shouldn't leave the (empty) activity behind.
+		builder.setOnCancelListener(dialog -> mActivity.finish());
 		builder.show();
 	}
 
@@ -93,8 +95,7 @@ public class SimpleFileChooser {
 			String selectedFileName = mFileList[which];
 			File selectedFile = getSelectedFile(selectedFileName);
 
-			// always remove previous dlg first
-			dialog.cancel();
+			// Always remove the previous dialog first. Not with cancel(), which would finish the activity.
 			dialog.dismiss();
 
 			if (selectedFile.isDirectory()) {

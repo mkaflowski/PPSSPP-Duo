@@ -7,11 +7,11 @@
 //   wsdbg 12345 game.status            # one-shot: send an event, print responses, exit
 //   wsdbg 12345 cpu.setReg thread=0 name=0 value=42
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -99,7 +99,7 @@ struct Args {
     /// for this session and kill it on the way out. Takes the executable and all of its
     /// arguments, so it has to come last: everything after it belongs to PPSSPP, not to wsdbg.
     ///
-    ///   wsdbg --sync --compact --launch ./PPSSPPHeadless.exe --vsh -i --graphics=vulkan
+    ///   wsdbg --sync --compact --launch ./PPSSPPHeadless.exe --vsh --cpu=interpreter --graphics=vulkan
     ///
     /// --debugger=0 is appended unless the given arguments already ask for a debugger port, and
     /// the port is read straight off the child's stdout rather than scraped from a log file.
@@ -122,6 +122,37 @@ static COMPACT: AtomicBool = AtomicBool::new(false);
 
 fn compact() -> bool {
     COMPACT.load(Ordering::Relaxed)
+}
+
+// Tickets of requests sent without waiting, whose reply hasn't arrived yet, so :quit can wait for
+// them. Global for the same reason as COMPACT: a reply can turn up inside any of the loops that
+// read the socket (a --sync wait, :sleep, ...), and they all go through print_incoming.
+// `failed` records an error reply to one of them, or one that never came.
+struct Pending {
+    tickets: BTreeSet<u64>,
+    failed: bool,
+}
+
+static PENDING: Mutex<Pending> = Mutex::new(Pending { tickets: BTreeSet::new(), failed: false });
+
+fn add_pending(ticket: u64) {
+    PENDING.lock().unwrap().tickets.insert(ticket);
+}
+
+fn is_pending(ticket: u64) -> bool {
+    PENDING.lock().unwrap().tickets.contains(&ticket)
+}
+
+fn pending_count() -> usize {
+    PENDING.lock().unwrap().tickets.len()
+}
+
+fn pending_failed() -> bool {
+    PENDING.lock().unwrap().failed
+}
+
+fn is_error(v: &serde_json::Value) -> bool {
+    v.get("event").and_then(|e| e.as_str()) == Some("error")
 }
 
 // The "> " prompt is noise in a piped script, and interleaves with incoming messages.
@@ -149,6 +180,12 @@ static TICKET: AtomicU64 = AtomicU64::new(1);
 
 fn next_ticket() -> u64 {
     TICKET.fetch_add(1, Ordering::Relaxed)
+}
+
+// Keeps auto-assigned tickets clear of one a raw line picked itself, so a late reply to it
+// can't be mistaken for the answer to a later command.
+fn reserve_ticket(ticket: u64) {
+    TICKET.fetch_max(ticket.saturating_add(1), Ordering::Relaxed);
 }
 
 // A minimal shell-like tokenizer: splits on unquoted whitespace, and lets 'single' or "double"
@@ -281,10 +318,10 @@ fn launch_ppsspp(cmd: &[String]) -> Result<(std::process::Child, u16)> {
             child.kill().ok();
             child.wait().ok();
             Err(anyhow!(
-                "PPSSPP never reported a debugger port. It logs that line at NOTICE, so it should \
-                 survive any --loglevel - but a build predating that change logs it at INFO, where \
-                 --loglevel=3 hides it. Check the forwarded output above for 'Listening on port'; \
-                 if it isn't there, either raise --loglevel or pass an explicit --debugger=PORT."
+                "PPSSPP never reported a debugger port. Headless prints 'Debugger listening on port N' \
+                 to stderr whenever --debugger=0, with or without --log; other builds (and older \
+                 headless builds) only log it, so they need --log. Check the forwarded output above, \
+                 or pass an explicit --debugger=PORT."
             ))
         }
     }
@@ -383,6 +420,14 @@ fn request_deferred_acks(socket: &mut WebSocket<TcpStream>) -> Result<()> {
 
 fn print_incoming(text: &str) {
     let parsed = serde_json::from_str::<serde_json::Value>(text);
+    if let Ok(v) = &parsed
+        && let Some(t) = v.get("ticket").and_then(|t| t.as_u64())
+    {
+        let mut pending = PENDING.lock().unwrap();
+        if pending.tickets.remove(&t) && is_error(v) {
+            pending.failed = true;
+        }
+    }
     if compact() {
         // One line per message, event name first so a script can grep for it without having to
         // reassemble pretty-printed JSON spread over twenty lines.
@@ -488,8 +533,8 @@ fn is_would_block(e: &tungstenite::Error) -> bool {
     )
 }
 
-// Returns false if the request went unanswered within the timeout, so one-shot mode can exit
-// non-zero rather than looking successful after having printed nothing useful.
+// Returns false if the request failed or went unanswered within the timeout, so one-shot mode
+// can report that through its exit status.
 //
 // With deferred acks turned on (see request_deferred_acks) every request is answered, including
 // the ones whose result arrives later, so waiting for this request's ticket beats sleeping for a
@@ -508,20 +553,22 @@ fn run_one_shot(
     socket.get_ref().set_read_timeout(Some(Duration::from_millis(50)))?;
     let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
 
-    // Without a ticket (--raw with none supplied) there's nothing to match, so fall back to
-    // draining until the deadline, same as --wait-all.
-    let Some(ticket) = ticket.filter(|_| !wait_all) else {
-        pump_until(&mut socket, deadline, |_| false);
-        return Ok(true);
-    };
-
-    let answered = pump_until(&mut socket, deadline, |v| {
-        v.get("ticket").and_then(|t| t.as_u64()) == Some(ticket)
+    // Without a ticket (--raw with none supplied) there's nothing to match. --wait-all still
+    // watches for this request's errors, but keeps draining until the deadline either way.
+    let wait_for_ticket = ticket.is_some() && !wait_all;
+    let mut answered = false;
+    let mut failed = false;
+    pump_until(&mut socket, deadline, |v| {
+        if ticket.is_some() && v.get("ticket").and_then(|t| t.as_u64()) == ticket {
+            answered = true;
+            failed |= is_error(v);
+        }
+        answered && wait_for_ticket
     });
-    if !answered {
-        eprintln!("! timed out after {wait_secs}s waiting for a reply (ticket {ticket})");
+    if wait_for_ticket && !answered {
+        eprintln!("! timed out after {wait_secs}s waiting for a reply (ticket {})", ticket.unwrap());
     }
-    Ok(answered)
+    Ok(!failed && (!wait_for_ticket || answered))
 }
 
 fn print_help() {
@@ -540,6 +587,7 @@ fn print_help() {
     println!(":screenshot <file.png>             save gpu.buffer.screenshot to a PNG file");
     println!(":sleep <seconds>                   pause, still printing anything that arrives");
     println!(":wait <event> [timeout]            block until that event arrives (e.g. cpu.stepping)");
+    println!(":nowait <command>                  send a command without waiting for it, even with --sync");
     println!(":echo <text>                       print text, for marking up a script's output");
     println!("# ...                              comment line, ignored");
     println!("See docs/WebSocketDebugger.md in the ppsspp repo for the full event catalog.");
@@ -601,6 +649,12 @@ fn handle_repl_line(socket: &mut WebSocket<TcpStream>, line: &str) -> Result<Opt
             ),
             None => None,
         };
+        if let Some(t) = ticket {
+            if is_pending(t) {
+                return Err(anyhow!("ticket {t} is still waiting for its reply - pick another"));
+            }
+            reserve_ticket(t);
+        }
         warn_if_stepping_muted(&event, obj);
         match ticket {
             Some(t) => println!("-> (ticket {t}) {line}"),
@@ -626,16 +680,16 @@ fn handle_repl_line(socket: &mut WebSocket<TcpStream>, line: &str) -> Result<Opt
 // without having waited further.
 //
 // Every request is answered - either a response or an error, both carrying the request's ticket
-// (PPSSPP acknowledges even the ones whose real result arrives later). So the ticket is always
-// the thing to wait on, and matching on it is exact: no guessing from message order, and no list
-// of events that don't answer.
+// (PPSSPP acknowledges even the ones whose real result arrives later, unless that result carries
+// the ticket itself). So the ticket is always the thing to wait on, and matching on it is exact:
+// no guessing from message order, and no list of events that don't answer.
 //
 // RESUME_FAMILY events additionally mean "let the CPU run", so after the acknowledgement we also
 // wait for the following cpu.stepping broadcast - the actual "it stopped again" signal a script
 // issuing one of these is really waiting for. That broadcast has no ticket of its own, so it's
 // matched by event name.
 //
-// Returns false on timeout, which the caller turns into a non-zero exit.
+// Returns false on timeout or a matching error reply, which the caller turns into a non-zero exit.
 fn wait_for_sync_response(
     socket: &mut WebSocket<TcpStream>,
     ticket: u64,
@@ -645,13 +699,15 @@ fn wait_for_sync_response(
     let wants_stepping = RESUME_FAMILY.contains(&event);
     let mut got_ticket = false;
     let mut got_stepping = !wants_stepping;
+    let mut failed = false;
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(0.0));
 
     let done = pump_until(socket, deadline, |v| {
         if v.get("ticket").and_then(|t| t.as_u64()) == Some(ticket) {
             got_ticket = true;
             // An error reply is a final answer - there'll be no cpu.stepping to follow.
-            if v.get("event").and_then(|e| e.as_str()) == Some("error") {
+            if is_error(v) {
+                failed = true;
                 got_stepping = true;
             }
         }
@@ -669,7 +725,7 @@ fn wait_for_sync_response(
             if got_ticket { ", acknowledged but never stopped" } else { "" }
         );
     }
-    done
+    done && !failed
 }
 
 // Send a ticketed request and block until its response arrives (or timeout), returning the
@@ -880,32 +936,28 @@ fn cmd_diff(snapshots: &Snapshots, args: &[&str]) {
 // away. Without this, a script whose last line is a request followed by :quit exits before the
 // answer arrives and looks exactly like the request silently doing nothing - which is a trap
 // worth removing rather than documenting.
-fn drain_pending(socket: &mut WebSocket<TcpStream>, pending: &mut HashSet<u64>, secs: f64) {
-    if pending.is_empty() {
+fn drain_pending(socket: &mut WebSocket<TcpStream>, secs: f64) {
+    if pending_count() == 0 {
         return;
     }
     let deadline = Instant::now() + Duration::from_secs_f64(secs);
-    while !pending.is_empty() && Instant::now() < deadline {
+    while pending_count() > 0 && Instant::now() < deadline {
         match socket.read() {
-            Ok(Message::Text(text)) => {
-                print_incoming(&text);
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(t) = v.get("ticket").and_then(|t| t.as_u64()) {
-                        pending.remove(&t);
-                    }
-                }
-            }
+            // print_incoming takes the ticket off PENDING.
+            Ok(Message::Text(text)) => print_incoming(&text),
+            Ok(Message::Close(_)) => break,
             Ok(_) => {}
             Err(ref e) if is_would_block(e) => {}
-            Err(_) => return,
+            Err(_) => break,
         }
     }
-    if !pending.is_empty() {
+    if pending_count() > 0 {
         eprintln!(
-            "! exiting with {} request(s) still unanswered after {}s - their replies were lost",
-            pending.len(),
+            "! exiting with {} request(s) still unanswered (drain budget {}s) - their replies were lost",
+            pending_count(),
             secs
         );
+        PENDING.lock().unwrap().failed = true;
     }
 }
 
@@ -946,9 +998,6 @@ fn run_repl(mut socket: WebSocket<TcpStream>, sync: bool, sync_timeout: f64) -> 
 
     let mut snapshots: Snapshots = Snapshots::new();
     let mut failed = false;
-    // Requests sent whose reply hasn't been seen yet, so :quit can wait for them.
-    let mut pending: HashSet<u64> = HashSet::new();
-
     loop {
         match rx.try_recv() {
             Ok(line) => {
@@ -956,8 +1005,8 @@ fn run_repl(mut socket: WebSocket<TcpStream>, sync: bool, sync_timeout: f64) -> 
                 let mut words = line.split_whitespace();
                 match words.next() {
                     Some(":quit") | Some(":q") | Some(":exit") => {
-                        drain_pending(&mut socket, &mut pending, 10.0);
-                        return Ok(!failed);
+                        drain_pending(&mut socket, 10.0);
+                        return Ok(!failed && !pending_failed());
                     }
                     Some(":help") | Some(":h") => print_help(),
                     Some(":snapshot") => {
@@ -985,6 +1034,20 @@ fn run_repl(mut socket: WebSocket<TcpStream>, sync: bool, sync_timeout: f64) -> 
                             failed = true;
                         }
                     }
+                    Some(":nowait") => {
+                        // Send without waiting, even under --sync. For a request that only answers
+                        // once the CPU has run, like input.buttons.press, so the next line can be
+                        // the one that runs it.
+                        let rest = line[":nowait".len()..].trim();
+                        match handle_repl_line(&mut socket, rest) {
+                            Err(e) => {
+                                eprintln!("! {e}");
+                                failed = true;
+                            }
+                            Ok(Some((ticket, _))) => add_pending(ticket),
+                            Ok(_) => {}
+                        }
+                    }
                     Some(":echo") => println!("{}", words.collect::<Vec<&str>>().join(" ")),
                     Some("#") => {}
                     Some(w) if w.starts_with('#') => {}
@@ -1001,9 +1064,7 @@ fn run_repl(mut socket: WebSocket<TcpStream>, sync: bool, sync_timeout: f64) -> 
                                 failed = true;
                             }
                         }
-                        Ok(Some((ticket, _))) => {
-                            pending.insert(ticket);
-                        }
+                        Ok(Some((ticket, _))) => add_pending(ticket),
                         Ok(_) => {}
                     },
                 }
@@ -1011,31 +1072,26 @@ fn run_repl(mut socket: WebSocket<TcpStream>, sync: bool, sync_timeout: f64) -> 
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 // Piped script hit EOF - same race as :quit.
-                drain_pending(&mut socket, &mut pending, 10.0);
-                return Ok(!failed);
+                drain_pending(&mut socket, 10.0);
+                return Ok(!failed && !pending_failed());
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
 
         match socket.read() {
             Ok(Message::Text(text)) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(t) = v.get("ticket").and_then(|t| t.as_u64()) {
-                        pending.remove(&t);
-                    }
-                }
                 print_incoming(&text);
                 print_prompt();
             }
             Ok(Message::Close(frame)) => {
                 println!("\n[connection closed by PPSSPP: {frame:?}]");
-                return Ok(!failed);
+                return Ok(!failed && !pending_failed() && pending_count() == 0);
             }
             Ok(_) => {}
             Err(ref e) if is_would_block(e) => {}
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                 println!("\n[connection closed]");
-                return Ok(!failed);
+                return Ok(!failed && !pending_failed() && pending_count() == 0);
             }
             Err(e) => {
                 eprintln!("\n[connection error: {e}]");

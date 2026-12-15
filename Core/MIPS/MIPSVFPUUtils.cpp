@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include "Common/BitScan.h"
@@ -97,6 +98,21 @@ void GetMatrixRegs(u8 regs[16], MatrixSize N, int matrixReg) {
 			regs[j*4 + i] = index;
 		}
 	}
+}
+
+bool MatrixWrapsAround(int matrixReg, MatrixSize N) {
+	// The same row and column as GetMatrixRegs.
+	int col = matrixReg & 3;
+	int row = 0;
+	int side = 0;
+	switch (N) {
+	case M_1x1: return false;
+	case M_2x2: row = (matrixReg >> 5) & 2; side = 2; break;
+	case M_3x3: row = (matrixReg >> 6) & 1; side = 3; break;
+	case M_4x4: row = (matrixReg >> 5) & 2; side = 4; break;
+	default: return false;
+	}
+	return row + side > 4 || col + side > 4;
 }
 
 int GetMatrixName(int matrix, MatrixSize msize, int column, int row, bool transposed) {
@@ -308,7 +324,7 @@ void WriteMatrix(MIPSState *mips, const float *rd, MatrixSize size, int reg) {
 	default: side = 0;
 	}
 
-	if (currentMIPS->VfpuWriteMask() != 0) {
+	if (mips->VfpuWriteMask() != 0) {
 		ERROR_LOG_REPORT(Log::CPU, "Write mask used with vfpu matrix instruction.");
 	}
 
@@ -665,6 +681,38 @@ u32 vfpu_h2f(u16 h) {
 	return sign | ((exp + 112) << 23) | (mant << 13);
 }
 
+float vfpu_h2f_float(u16 h) {
+	return vfpu_float_from_bits(vfpu_h2f(h));
+}
+
+const char *const g_vfpuDisplayModeNames[(int)VFPUDisplayMode::COUNT] = {
+	"Float", "HalfFloat", "Hex", "Bytes", "Shorts", "Ints",
+};
+
+void FormatVFPUValue(char *out, size_t outSize, u32 value, VFPUDisplayMode mode) {
+	switch (mode) {
+	case VFPUDisplayMode::Float:
+		snprintf(out, outSize, "%f", vfpu_float_from_bits(value));
+		break;
+	case VFPUDisplayMode::HalfFloat:
+		snprintf(out, outSize, "%g %g", vfpu_h2f_float((u16)(value & 0xFFFF)), vfpu_h2f_float((u16)(value >> 16)));
+		break;
+	case VFPUDisplayMode::Hex:
+		snprintf(out, outSize, "%08x", value);
+		break;
+	case VFPUDisplayMode::Bytes:
+		snprintf(out, outSize, "%02x %02x %02x %02x", value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF, value >> 24);
+		break;
+	case VFPUDisplayMode::Shorts:
+		snprintf(out, outSize, "%d %d", (s16)(value & 0xFFFF), (s16)(value >> 16));
+		break;
+	case VFPUDisplayMode::Ints:
+	default:
+		snprintf(out, outSize, "%d", (s32)value);
+		break;
+	}
+}
+
 float vfpu_h2f_lower(float word) {
 	return vfpu_float_from_bits(vfpu_h2f((u16)(vfpu_bits_from_float(word) & 0xFFFF)));
 }
@@ -848,14 +896,12 @@ float vfpu_dot_reference(const float a[4], const float b[4]) {
 	return ret;
 }
 
-#if PPSSPP_ARCH(ARM64_NEON) || PPSSPP_ARCH(SSE2)
-
 // Inf and NaN inputs are rare, and the reference handles them.
 static NO_INLINE float vfpu_dot_special(const float a[4], const float b[4]) {
 	return vfpu_dot_reference(a, b);
 }
 
-// The end of the SIMD versions: drops the extra bits off the exact sum by truncation, then rounds to
+// The end of the fast versions: drops the extra bits off the exact sum by truncation, then rounds to
 // 24 bits, nearest even. With the top bit moved to bit 62, adding 2^38 - 1 plus the lowest kept bit
 // and shifting out 39 bits does that for every magnitude, and adding the significand, implicit bit
 // and all, onto the exponent field lets a carry from the rounding bump the exponent by itself. It's
@@ -875,9 +921,57 @@ static inline float vfpu_dot_finish(int32_t val, uint32_t ehi) {
 	return ret;
 }
 
-#endif
+// The reference without its branches, for hosts with no SIMD version. Bit-exact with it.
+float vfpu_dot_scalar(const float a[4], const float b[4]) {
+	uint32_t x[4], y[4], e[4];
+	memcpy(x, a, sizeof(x));
+	memcpy(y, b, sizeof(y));
+
+	// Exponent sums, zero for zero and subnormal inputs, and whether any input is inf or NaN.
+	uint32_t ehi = 0, special = 0;
+	for (int i = 0; i < 4; i++) {
+		const uint32_t ex = (x[i] >> 23) & 0xFF, ey = (y[i] >> 23) & 0xFF;
+		special |= (ex + 1) | (ey + 1);
+		e[i] = ex != 0 && ey != 0 ? ex + ey : 0;
+		ehi = e[i] > ehi ? e[i] : ehi;
+	}
+	if (special & 0x100)
+		return vfpu_dot_special(a, b);
+
+	// 24x24-bit products kept to 2 extra bits with round-to-odd, aligned to the largest exponent
+	// by truncation (p is below 2^27, so 31 does for any larger shift), and summed exactly.
+	int32_t val = 0;
+	for (int i = 0; i < 4; i++) {
+		const uint64_t v = (uint64_t)((x[i] & 0x007FFFFF) | 0x00800000) * ((y[i] & 0x007FFFFF) | 0x00800000);
+		uint32_t p = (uint32_t)(v >> 21) | ((v & ((1 << 21) - 1)) != 0);
+		const uint32_t d = ehi - e[i];
+		p = e[i] != 0 ? p >> (d < 31 ? d : 31) : 0;
+		val += (int32_t)((x[i] ^ y[i]) >> 31 ? 0u - p : p);
+	}
+	return vfpu_dot_finish(val, ehi);
+}
 
 #if PPSSPP_ARCH(ARM64_NEON)
+
+// The significands with the implicit bit, shifted up by 8 for one operand and 3 for the other. The
+// 64-bit products are then shifted by 11, so the bits kept (v >> 21) are exactly their top halves
+// and those dropped the bottom halves.
+static inline uint32x4_t vfpu_dot_significand8(uint32x4_t x) {
+	return vorrq_u32(vshlq_n_u32(x, 8), vdupq_n_u32(0x80000000));
+}
+
+static inline uint32x4_t vfpu_dot_significand3(uint32x4_t y) {
+	return vshrq_n_u32(vfpu_dot_significand8(y), 5);
+}
+
+// The 24x24-bit products of those significands, kept to 2 extra bits with round-to-odd.
+static inline uint32x4_t vfpu_dot_products(uint32x4_t mx, uint32x4_t my) {
+	const uint32x4_t plo = vreinterpretq_u32_u64(vmull_u32(vget_low_u32(mx), vget_low_u32(my)));
+	const uint32x4_t phi = vreinterpretq_u32_u64(vmull_high_u32(mx, my));
+	const uint32x4_t kept = vuzp2q_u32(plo, phi);
+	const uint32x4_t dropped = vuzp1q_u32(plo, phi);
+	return vorrq_u32(kept, vminq_u32(dropped, vdupq_n_u32(1)));
+}
 
 // The reference, four lanes at a time. Bit-exact with it.
 static float vfpu_dot_neon(const float a[4], const float b[4]) {
@@ -898,14 +992,9 @@ static float vfpu_dot_neon(const float a[4], const float b[4]) {
 		return vfpu_dot_special(a, b);
 
 	// 24x24-bit products, kept to 2 extra bits with round-to-odd.
-	const uint32x4_t mantMask = vdupq_n_u32(0x007FFFFF), implicitBit = vdupq_n_u32(0x00800000);
-	const uint32x4_t mx = vbslq_u32(mantMask, x, implicitBit);
-	const uint32x4_t my = vbslq_u32(mantMask, y, implicitBit);
-	const uint64x2_t plo = vmull_u32(vget_low_u32(mx), vget_low_u32(my));
-	const uint64x2_t phi = vmull_high_u32(mx, my);
-	const uint32x4_t kept = vcombine_u32(vshrn_n_u64(plo, 21), vshrn_n_u64(phi, 21));
-	const uint32x4_t dropped = vandq_u32(vuzp1q_u32(vreinterpretq_u32_u64(plo), vreinterpretq_u32_u64(phi)), vdupq_n_u32((1 << 21) - 1));
-	const uint32x4_t p = vandq_u32(vorrq_u32(kept, vminq_u32(dropped, vdupq_n_u32(1))), normal);
+	const uint32x4_t mx = vfpu_dot_significand8(x);
+	const uint32x4_t my = vfpu_dot_significand3(y);
+	const uint32x4_t p = vandq_u32(vfpu_dot_products(mx, my), normal);
 
 	// Align to the largest exponent by truncation, apply the signs, and sum exactly.
 	const int32x4_t shift = vmaxq_s32(vreinterpretq_s32_u32(vsubq_u32(e, emax)), vdupq_n_s32(-28));
@@ -964,6 +1053,46 @@ static float vfpu_dot_sse2(const float a[4], const float b[4]) {
 	return vfpu_dot_finish(_mm_cvtsi128_si32(v), ehi);
 }
 
+#elif PPSSPP_ARCH(LOONGARCH64_LSX)
+
+// The reference, four lanes at a time, the same way as vfpu_dot_sse2(). Bit-exact with it.
+static float vfpu_dot_lsx(const float a[4], const float b[4]) {
+	const __m128i x = __lsx_vld(a, 0);
+	const __m128i y = __lsx_vld(b, 0);
+	const __m128i expBits = __lsx_vreplgr2vr_w(0x7F800000);
+	const __m128i xe = __lsx_vand_v(x, expBits), ye = __lsx_vand_v(y, expBits);
+
+	// Zero and subnormal inputs make the product zero, with the lowest exponent. Inf and NaN get
+	// 0x7FF, above any real exponent sum, so one maximum finds the alignment and the specials.
+	const __m128i flush = __lsx_vor_v(__lsx_vseqi_w(xe, 0), __lsx_vseqi_w(ye, 0));
+	const __m128i special = __lsx_vor_v(__lsx_vseq_w(xe, expBits), __lsx_vseq_w(ye, expBits));
+	const __m128i e = __lsx_vor_v(__lsx_vandn_v(flush, __lsx_vsrli_w(__lsx_vadd_w(xe, ye), 23)), __lsx_vsrli_w(special, 21));
+	__m128i emax = __lsx_vmax_wu(e, __lsx_vshuf4i_w(e, 0x4E));
+	emax = __lsx_vmax_wu(emax, __lsx_vshuf4i_w(emax, 0xB1));
+	const uint32_t ehi = (uint32_t)__lsx_vpickve2gr_w(emax, 0);
+	if (ehi >= 0x7FF)
+		return vfpu_dot_special(a, b);
+
+	// 24x24-bit products, even and odd lanes separately, kept to 2 extra bits with round-to-odd.
+	const __m128i mantMask = __lsx_vreplgr2vr_w(0x007FFFFF), implicitBit = __lsx_vreplgr2vr_w(0x00800000);
+	const __m128i mx = __lsx_vor_v(__lsx_vand_v(x, mantMask), implicitBit);
+	const __m128i my = __lsx_vor_v(__lsx_vand_v(y, mantMask), implicitBit);
+	const __m128i pEven = __lsx_vmulwev_d_wu(mx, my);
+	const __m128i pOdd = __lsx_vmulwod_d_wu(mx, my);
+	const __m128i kept = __lsx_vpackev_w(__lsx_vsrli_d(pOdd, 21), __lsx_vsrli_d(pEven, 21));
+	const __m128i dropped = __lsx_vand_v(__lsx_vpackev_w(pOdd, pEven), __lsx_vreplgr2vr_w((1 << 21) - 1));
+	const __m128i p = __lsx_vandn_v(flush, __lsx_vor_v(kept, __lsx_vmini_wu(dropped, 1)));
+
+	// Align to the largest exponent by truncation (p is below 2^27, so 31 does for any larger
+	// shift), apply the signs, and sum exactly.
+	const __m128i d = __lsx_vmini_wu(__lsx_vsub_w(emax, e), 31);
+	const __m128i sign = __lsx_vsrai_w(__lsx_vxor_v(x, y), 31);
+	__m128i v = __lsx_vsub_w(__lsx_vxor_v(__lsx_vsrl_w(p, d), sign), sign);
+	v = __lsx_vadd_w(v, __lsx_vshuf4i_w(v, 0x4E));
+	v = __lsx_vadd_w(v, __lsx_vshuf4i_w(v, 0xB1));
+	return vfpu_dot_finish(__lsx_vpickve2gr_w(v, 0), ehi);
+}
+
 #endif
 
 float vfpu_dot(const float a[4], const float b[4]) {
@@ -971,9 +1100,135 @@ float vfpu_dot(const float a[4], const float b[4]) {
 	return vfpu_dot_neon(a, b);
 #elif PPSSPP_ARCH(SSE2)
 	return vfpu_dot_sse2(a, b);
+#elif PPSSPP_ARCH(LOONGARCH64_LSX)
+	return vfpu_dot_lsx(a, b);
 #else
-	return vfpu_dot_reference(a, b);
+	return vfpu_dot_scalar(a, b);
 #endif
+}
+
+#if PPSSPP_ARCH(ARM64_NEON)
+
+// Lane i of v in every lane. The term loops below unroll, which makes i a constant.
+static inline uint32x4_t vfpu_dup_lane(uint32x4_t v, int i) {
+	switch (i) {
+	case 0: return vdupq_laneq_u32(v, 0);
+	case 1: return vdupq_laneq_u32(v, 1);
+	case 2: return vdupq_laneq_u32(v, 2);
+	default: return vdupq_laneq_u32(v, 3);
+	}
+}
+
+// vfpu_dot_finish() in each lane, in 32 bits: the significand, normalized to bit 31, keeps all of m
+// (below 2^27), and rounding its low 8 bits away is the 64-bit version's rounding of 39. The
+// exponent is clamped to [-2, 253] so the sum fits, with larger ones made inf separately. In
+// integers, as the IR interpreter runs in the game's rounding mode.
+static inline uint32x4_t vfpu_dot_finish_neon(int32x4_t sum, uint32x4_t ehi) {
+	const uint32x4_t signBit = vandq_u32(vreinterpretq_u32_s32(sum), vdupq_n_u32(0x80000000));
+	const uint32x4_t m = vshrq_n_u32(vreinterpretq_u32_s32(vabsq_s32(sum)), 2);
+	const int32x4_t lz = vreinterpretq_s32_u32(vclzq_u32(vorrq_u32(m, vdupq_n_u32(1))));
+	const uint32x4_t top = vshlq_u32(m, lz);
+	uint32x4_t q = vshrq_n_u32(top, 8);
+	const uint32x4_t round = vaddq_u32(vaddq_u32(vandq_u32(top, vdupq_n_u32(0xFF)), vandq_u32(q, vdupq_n_u32(1))), vdupq_n_u32(0x7F));
+	q = vsraq_n_u32(q, round, 8);
+	const int32x4_t exp = vsubq_s32(vsubq_s32(vreinterpretq_s32_u32(ehi), lz), vdupq_n_s32(120));
+	const int32x4_t bits = vaddq_s32(vshlq_n_s32(vmaxq_s32(vminq_s32(exp, vdupq_n_s32(253)), vdupq_n_s32(-2)), 23), vreinterpretq_s32_u32(q));
+	// Inf if the exponent was clamped from above or the rounding carried into it, zero below the
+	// smallest normal or if the sum (still scaled by 4) is.
+	const uint32x4_t inf = vorrq_u32(vcgtq_s32(exp, vdupq_n_s32(253)), vcgeq_s32(bits, vdupq_n_s32(0x7F800000)));
+	const uint32x4_t zero = vorrq_u32(vcltq_s32(bits, vdupq_n_s32(0x00800000)), vceqzq_u32(m));
+	const uint32x4_t result = vbslq_u32(inf, vdupq_n_u32(0x7F800000), vreinterpretq_u32_s32(bits));
+	return vorrq_u32(vbicq_u32(result, zero), signBit);
+}
+
+// vfpu_dot_neon turned on its side: lane k works out output k, one term at a time, so nothing is
+// summed across lanes. Bit-exact with it. Returns false for inf and NaN, which it leaves alone.
+// The number of terms is a template argument so the loops unroll, letting the terms interleave.
+template <int TERMS>
+static bool vfpu_multi_dot_neon(float out[4], const float block[16], const float v[4], bool transposed) {
+	uint32x4_t rows[4];
+	if (transposed) {
+		const uint32x4x4_t t = vld4q_u32((const uint32_t *)block);
+		rows[0] = t.val[0];
+		rows[1] = t.val[1];
+		rows[2] = t.val[2];
+		rows[3] = t.val[3];
+	} else {
+		for (int i = 0; i < TERMS; i++)
+			rows[i] = vld1q_u32((const uint32_t *)block + 4 * i);
+	}
+
+	// The vector's exponents and significands, once.
+	const uint32x4_t expBits = vdupq_n_u32(0x7F800000);
+	const uint32x4_t y = vld1q_u32((const uint32_t *)v);
+	const uint32x4_t ye = vandq_u32(y, expBits);
+	const uint32x4_t my = vfpu_dot_significand3(y);
+
+	uint32x4_t e[4], p[4], sign[4];
+	uint32x4_t emax = vdupq_n_u32(0);
+	for (int i = 0; i < TERMS; i++) {
+		const uint32x4_t x = rows[i];
+		const uint32x4_t yei = vfpu_dup_lane(ye, i);
+		const uint32x4_t xe = vandq_u32(x, expBits);
+		const uint32x4_t normal = vtstq_u32(vminq_u32(xe, yei), vminq_u32(xe, yei));
+		const uint32x4_t special = vceqq_u32(vmaxq_u32(xe, yei), expBits);
+		e[i] = vsraq_n_u32(vandq_u32(vshrq_n_u32(vaddq_u32(xe, yei), 23), normal), special, 21);
+		emax = vmaxq_u32(emax, e[i]);
+		p[i] = vandq_u32(vfpu_dot_products(vfpu_dot_significand8(x), vfpu_dup_lane(my, i)), normal);
+		sign[i] = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(veorq_u32(x, vfpu_dup_lane(y, i))), 31));
+	}
+	if (vmaxvq_u32(emax) >= 0x7FF)
+		return false;
+
+	int32x4_t sum = vdupq_n_s32(0);
+	for (int i = 0; i < TERMS; i++) {
+		const int32x4_t shift = vmaxq_s32(vreinterpretq_s32_u32(vsubq_u32(e[i], emax)), vdupq_n_s32(-28));
+		const int32x4_t t = vreinterpretq_s32_u32(vshlq_u32(p[i], shift));
+		const int32x4_t s = vreinterpretq_s32_u32(sign[i]);
+		sum = vaddq_s32(sum, vsubq_s32(veorq_s32(t, s), s));
+	}
+
+	// out may overlap the inputs, which are all read by now.
+	vst1q_u32((uint32_t *)out, vfpu_dot_finish_neon(sum, emax));
+	return true;
+}
+
+#endif
+
+void vfpu_cross(float out[4], const float s[4], const float t[4]) {
+	// Against permuted and negated copies of t, as in the interpreter (Int_CrossQuat). The last has t[2] in the
+	// lane where s has none, which still makes it NaN when t[2] is inf or NaN.
+	const float sv[4] = { s[0], s[1], s[2], 0.0f };
+	const float t0[4] = { 0.0f, t[2], -t[1], 0.0f };
+	const float t1[4] = { -t[2], 0.0f, t[0], 0.0f };
+	const float t2[4] = { t[1], -t[0], 0.0f, t[2] };
+	const float result[4] = { vfpu_dot(sv, t0), vfpu_dot(sv, t1), vfpu_dot(sv, t2), 0.0f };
+	memcpy(out, result, sizeof(result));
+}
+
+void vfpu_multi_dot(float out[4], const float block[16], const float v[4], int terms, bool transposed) {
+#if PPSSPP_ARCH(ARM64_NEON)
+	bool done = false;
+	switch (terms) {
+	case 1: done = vfpu_multi_dot_neon<1>(out, block, v, transposed); break;
+	case 2: done = vfpu_multi_dot_neon<2>(out, block, v, transposed); break;
+	case 3: done = vfpu_multi_dot_neon<3>(out, block, v, transposed); break;
+	case 4: done = vfpu_multi_dot_neon<4>(out, block, v, transposed); break;
+	}
+	if (done)
+		return;
+#endif
+	float result[4];
+	for (int k = 0; k < 4; k++) {
+		float a[4]{}, b[4]{};
+		for (int i = 0; i < terms; i++) {
+			a[i] = transposed ? block[4 * k + i] : block[4 * i + k];
+			b[i] = v[i];
+		}
+		result[k] = vfpu_dot(a, b);
+	}
+	// out may overlap the inputs.
+	memcpy(out, result, sizeof(result));
 }
 
 //==============================================================================
@@ -1625,7 +1880,7 @@ static uint32_t vfpu_sin_bits(uint32_t bits) {
 	bool odd;
 	if (!vfpu_sin_reduce(bits, &angle, &odd))
 		return (bits & 0x80000000u) ^ 0x7F800001u;
-	return vfpu_sin_from_reduced(angle, (bits >> 31) != odd);
+	return vfpu_sin_from_reduced(angle, (bits >> 31) != (u32)odd);
 }
 
 static uint32_t vfpu_cos_bits(uint32_t bits) {
@@ -1654,7 +1909,7 @@ void vfpu_sincos(float a, float &s, float &c) {
 		sinBits = (bits & 0x80000000u) ^ 0x7F800001u;
 		cosBits = 0x7F800001u;
 	} else {
-		sinBits = vfpu_sin_from_reduced(angle, (bits >> 31) != odd);
+		sinBits = vfpu_sin_from_reduced(angle, (bits >> 31) != (u32)odd);
 		cosBits = vfpu_cos_from_reduced(angle, odd);
 	}
 	s = vfpu_float_from_bits(sinBits);

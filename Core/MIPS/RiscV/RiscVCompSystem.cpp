@@ -185,31 +185,28 @@ void RiscVJitBackend::CompIR_System(IRInst inst) {
 		SaveStaticRegisters();
 
 		WriteDebugProfilerStatus(IRProfilerStatus::SYSCALL);
-#ifdef USE_PROFILER
-		// When profiling, we can't skip CallSyscall, since it times syscalls.
-		LI(X10, (int32_t)inst.constant);
-		QuickCallFunction(&CallSyscall, SCRATCH2);
-#else
-		// Skip the CallSyscall where possible.
+		// Skip the CallSyscall where possible (GetQuickSyscallFunc says when not).
 		{
 			MIPSOpcode op(inst.constant);
 			const HLEFunction *func = GetSyscallFunctionData(op, 0);
 			if (func) {
 				void *quickFunc = GetQuickSyscallFunc(func, op);
 				if (quickFunc) {
-					LI(X10, (uintptr_t)func);
-					QuickCallFunction((const u8 *)quickFunc, SCRATCH2);
+					LI(X10, (uintptr_t)mips_);
+					LI(X11, (uintptr_t)func);
+					QuickCallFunction((const u8 *)quickFunc);
 				} else {
-					LI(X10, (int32_t)inst.constant);
-					QuickCallFunction(&CallSyscall, SCRATCH2);
+					LI(X10, (uintptr_t)mips_);
+					LI(X11, (int32_t)inst.constant);
+					QuickCallFunction(&CallSyscall);
 				}
 			} else {
 				// Shouldn't get here.
-				LI(X10, 0);
-				QuickCallFunction(&CallSyscallUnresolvedAtPC, SCRATCH2);
+				LI(X10, (uintptr_t)mips_);
+				LI(X11, 0);
+				QuickCallFunction(&CallSyscallUnresolvedAtPC);
 			}
 		}
-#endif
 
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
@@ -220,8 +217,9 @@ void RiscVJitBackend::CompIR_System(IRInst inst) {
 		FlushAll();
 		SaveStaticRegisters();
 		WriteDebugProfilerStatus(IRProfilerStatus::SYSCALL);
-		LI(X10, (int32_t)inst.constant);
-		QuickCallFunction(&CallSyscallUnresolvedAtPC, SCRATCH2);
+		LI(X10, (uintptr_t)mips_);
+		LI(X11, (int32_t)inst.constant);
+		QuickCallFunction(&CallSyscallUnresolvedAtPC);
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
 		break;
@@ -230,6 +228,7 @@ void RiscVJitBackend::CompIR_System(IRInst inst) {
 		FlushAll();
 		SaveStaticRegisters();
 		WriteDebugProfilerStatus(IRProfilerStatus::REPLACEMENT);
+		LI(X10, (uintptr_t)mips_);
 		QuickCallFunction(GetReplacementFunc(inst.constant)->replaceFunc, SCRATCH2);
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
@@ -254,7 +253,9 @@ void RiscVJitBackend::CompIR_System(IRInst inst) {
 		ApplyRoundingMode(true);
 		MovFromPC(SCRATCH1);
 		ADDI(SCRATCH1, SCRATCH1, 4);
-		QuickJ(R_RA, dispatcherPCInSCRATCH1_);
+		MovToPC(SCRATCH1);
+		// The break may have stopped the core.
+		QuickJ(R_RA, dispatcherCheckCoreState_);
 		break;
 
 	default:

@@ -21,6 +21,7 @@
 
 #include "UI/Theme.h"
 
+#include "Common/StringUtils.h"
 #include "Common/Data/Format/IniFile.h"
 #include "Common/File/DirListing.h"
 #include "Common/Log/LogManager.h"
@@ -61,6 +62,7 @@ struct ThemeInfo {
 	uint32_t uScrollbarColor = 0x80FFFFFF;
 	uint32_t uPopupSliderColor = 0xFFFFFFFF;
 	uint32_t uPopupSliderFocusedColor = 0xFFEDC24C;
+	float choiceRoundRadius = 12.0f;
 
 	bool operator == (const std::string &other) {
 		return name == other;
@@ -75,25 +77,26 @@ static std::vector<ThemeInfo> themeInfos;
 
 static void LoadThemeInfo(const std::vector<Path> &directories) {
 	themeInfos.clear();
-	ThemeInfo def{};
-	def.name = "Default";
-	themeInfos.push_back(def);
 
-	// This will update the theme if already present, as such default in assets/theme will get priority if exist
-	auto appendTheme = [&](const ThemeInfo &info) {
-		auto beginErase = std::remove(themeInfos.begin(), themeInfos.end(), info.name);
-		if (beginErase != themeInfos.end()) {
-			themeInfos.erase(beginErase, themeInfos.end());
+	// The first theme with a name wins. The bundled themes are loaded first, so a custom theme can't replace one.
+	auto appendTheme = [&](const ThemeInfo &info, const Path &file) {
+		if (std::find(themeInfos.begin(), themeInfos.end(), info.name) != themeInfos.end()) {
+			WARN_LOG(Log::System, "Theme '%s' in %s ignored: a theme with that name already exists", info.name.c_str(), file.c_str());
+			return;
 		}
 		themeInfos.push_back(info);
 	};
 
 	for (const auto &d : directories) {
 		std::vector<File::FileInfo> fileInfo;
-		g_VFS.GetFileListing(d.c_str(), &fileInfo, "ini:");
-
-		if (fileInfo.empty()) {
+		if (d.IsAbsolute()) {
+			// The memory stick's folder. The VFS would list it the same way, so an empty one got listed twice.
 			File::GetFilesInDir(d, &fileInfo, "ini:");
+		} else {
+			g_VFS.GetFileListing(d.c_str(), &fileInfo, "ini:");
+			if (fileInfo.empty()) {
+				File::GetFilesInDir(d, &fileInfo, "ini:");
+			}
 		}
 
 		for (const auto &f : fileInfo) {
@@ -161,10 +164,25 @@ static void LoadThemeInfo(const std::vector<Path> &directories) {
 				section.Get("PopupSliderColor", &info.uPopupSliderColor);
 				section.Get("PopupSliderFocusedColor", &info.uPopupSliderFocusedColor);
 
-				appendTheme(info);
+				section.Get("ChoiceRoundRadius", &info.choiceRoundRadius);
+
+				appendTheme(info, Path(f.fullName));
 			}
 		}
 	}
+
+	// Alphabetical, like the shaders, with Default first. It's also built in, in case the assets don't have it.
+	auto defaultIter = std::find(themeInfos.begin(), themeInfos.end(), "Default");
+	ThemeInfo def{};
+	def.name = "Default";
+	if (defaultIter != themeInfos.end()) {
+		def = *defaultIter;
+		themeInfos.erase(defaultIter);
+	}
+	std::stable_sort(themeInfos.begin(), themeInfos.end(), [](const ThemeInfo &a, const ThemeInfo &b) {
+		return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+	});
+	themeInfos.insert(themeInfos.begin(), def);
 }
 
 static UI::Style MakeStyle(uint32_t fg, uint32_t bg) {
@@ -246,6 +264,8 @@ void UpdateTheme() {
 
 	ui_theme.popupSliderColor = themeInfo.uPopupSliderColor;
 	ui_theme.popupSliderFocusedColor = themeInfo.uPopupSliderFocusedColor;
+
+	ui_theme.choiceRoundRadius = themeInfo.choiceRoundRadius;
 }
 
 const UI::Theme *GetTheme() {

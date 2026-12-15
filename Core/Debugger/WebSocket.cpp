@@ -16,16 +16,19 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <vector>
 
+#include "Common/StringUtils.h"
 #include "Common/Thread/ThreadUtil.h"
 #include "Common/TimeUtil.h"
 #include "Core/Core.h"
 #include "Core/Debugger/WebSocket.h"
 #include "Core/Debugger/WebSocket/WebSocketUtils.h"
+#include "Core/RetroAchievements.h"
 
 // This WebSocket (connected through the same port as disc sharing) allows API/debugger access to PPSSPP.
 // Currently, the only subprotocol "debugger.ppsspp.org" uses a simple JSON based interface.
@@ -123,7 +126,9 @@ static void UpdateConnected(int delta) {
 // cap the queue grows without bound and the connection falls further and further behind. Dropping
 // is the only sane answer; cpu.breakpoint.hit carries a sequence number so a client can tell
 // exactly how many it missed rather than silently believing it saw everything.
-static constexpr size_t MAX_PENDING_EVENTS = 4096;
+// Only breakpoint hits are capped. Game and stepping events come one per transition, and dropping
+// one would leave the client believing the CPU is still running.
+static constexpr size_t MAX_PENDING_BREAKPOINT_EVENTS = 4096;
 
 struct DebuggerEventSink {
 	std::mutex lock;
@@ -131,10 +136,15 @@ struct DebuggerEventSink {
 	// A debugger that connects while the CPU is already stopped still wants to hear about it.
 	bool needsSteppingPrime = true;
 
-	void Push(const char *category, std::string json) {
+	int pendingBreakpoints = 0;
+
+	void Push(const char *category, std::string json, bool isBreakpoint = false) {
 		std::lock_guard<std::mutex> guard(lock);
-		if (pending.size() >= MAX_PENDING_EVENTS)
-			return;
+		if (isBreakpoint) {
+			if (pendingBreakpoints >= (int)MAX_PENDING_BREAKPOINT_EVENTS)
+				return;
+			pendingBreakpoints++;
+		}
 		pending.emplace_back(category, std::move(json));
 	}
 
@@ -142,6 +152,7 @@ struct DebuggerEventSink {
 		std::lock_guard<std::mutex> guard(lock);
 		out->swap(pending);
 		pending.clear();
+		pendingBreakpoints = 0;
 	}
 };
 
@@ -187,13 +198,13 @@ void WebSocketNotifyBreakpointHit(const BreakpointHit &hit) {
 	const std::string json = j.str();
 
 	for (DebuggerEventSink *sink : g_sinks)
-		sink->Push("breakpoint", json);
+		sink->Push("breakpoint", json, true);
 }
 
 void WebSocketDebuggerTick() {
 	// Poll unconditionally, even with nothing connected: these track transitions, and skipping them
 	// would let the "previous" state go stale and fire a bogus event at whoever connects next.
-	const std::string gameEvent = GameBroadcaster::PollChange();
+	const std::vector<std::string> gameEvents = GameBroadcaster::PollChange();
 	const std::string steppingEvent = SteppingBroadcaster::PollChange();
 
 	std::lock_guard<std::mutex> guard(g_sinkLock);
@@ -211,15 +222,84 @@ void WebSocketDebuggerTick() {
 				sink->Push("stepping", steppingPrime);
 			continue;
 		}
-		if (!gameEvent.empty())
+		for (const std::string &gameEvent : gameEvents)
 			sink->Push("game", gameEvent);
 		if (!steppingEvent.empty())
 			sink->Push("stepping", steppingEvent);
 	}
 }
 
+// Browsers let any page open a WebSocket to localhost, and the debugger can write files and memory.
+// So only accept pages from this machine, from this server (the bundled UI), or the official web
+// debugger. Non-browser clients don't send an Origin.
+static bool IsAllowedOrigin(const http::ServerRequest &request) {
+	std::string origin;
+	if (!request.GetHeader("origin", &origin)) {
+		return true;
+	}
+	auto toLower = [](std::string s) {
+		std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
+		return s;
+	};
+	origin = toLower(origin);
+
+	size_t schemeEnd = origin.find("://");
+	if (schemeEnd == std::string::npos) {
+		// Includes "null", sent by file:// pages and sandboxed frames.
+		return false;
+	}
+	const std::string scheme = origin.substr(0, schemeEnd);
+	if (scheme != "http" && scheme != "https") {
+		return false;
+	}
+	const std::string hostPort = origin.substr(schemeEnd + 3);
+	if (hostPort == "ppsspp-debugger.unknownbrackets.org") {
+		return true;
+	}
+
+	std::string hostname = hostPort;
+	if (startsWith(hostname, "[")) {
+		hostname = hostname.substr(0, hostname.find(']') + 1);
+	} else {
+		hostname = hostname.substr(0, hostname.find(':'));
+	}
+	if (hostname == "localhost" || hostname == "127.0.0.1" || hostname == "[::1]") {
+		return true;
+	}
+
+	// A name matching Host proves nothing: an attacker's domain can be made to resolve to us (DNS
+	// rebinding). So only an IP address, the way the bundled UI is reached over the LAN.
+	const bool isIP = startsWith(hostname, "[") || (!hostname.empty() && hostname.find_first_not_of("0123456789.") == std::string::npos);
+	std::string host;
+	return isIP && request.GetHeader("host", &host) && toLower(host) == hostPort;
+}
+
+// RetroAchievements hardcore mode bans debugging, as the native debuggers do. These events can't
+// read or change the emulated machine. game.speed.* and game.state.* refuse in hardcore mode themselves.
+// cpu.resume is allowed so that a breakpoint set before hardcore mode came up can't leave the game stuck.
+static bool AllowedInHardcoreMode(std::string_view event) {
+	if (event == "version" || event == "cpu.resume") {
+		return true;
+	}
+	for (std::string_view prefix : { "broadcast.", "client.", "log.", "game.", "gpu.stats." }) {
+		if (startsWith(event, prefix)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void HandleDebuggerRequest(const http::ServerRequest &request) {
 	SetCurrentThreadName("WebSocketDebugger");
+
+	if (!IsAllowedOrigin(request)) {
+		std::string origin;
+		request.GetHeader("origin", &origin);
+		WARN_LOG(Log::Debugger, "Rejected debugger connection from origin '%s'", origin.c_str());
+		request.WriteHttpResponseHeader("1.1", 403, -1, "text/plain");
+		request.Out()->Push("Origin not allowed.");
+		return;
+	}
 
 	net::WebSocketServer *ws = net::WebSocketServer::CreateAsUpgrade(request, "debugger.ppsspp.org");
 	if (!ws) {
@@ -270,7 +350,9 @@ void HandleDebuggerRequest(const http::ServerRequest &request) {
 
 		DebuggerRequest req(event, ws, root, &client_info);
 		auto eventFunc = eventHandlers.find(event);
-		if (eventFunc != eventHandlers.end()) {
+		if (eventFunc != eventHandlers.end() && Achievements::HardcoreModeActive() && !AllowedInHardcoreMode(event)) {
+			req.Fail("Not allowed in RetroAchievements hardcore mode");
+		} else if (eventFunc != eventHandlers.end()) {
 			eventFunc->second(req);
 			if (!req.Finish()) {
 				// The handler arranged something that finishes later - a step, a resume, a stats
@@ -279,7 +361,10 @@ void HandleDebuggerRequest(const http::ServerRequest &request) {
 				// carrying a hardcoded list of the events that don't answer. Everyone else sees
 				// exactly what they saw before; see client.config.set for why it can't be the
 				// default.
-				if (client_info.acknowledgeDeferred)
+				// A request that will be answered with its own ticket gets nothing now: that answer
+				// is its one reply, and a second message with the same ticket would be ambiguous.
+				bool ticketedReplyFollows = req.RepliesLater() && root.get("ticket");
+				if (client_info.acknowledgeDeferred && !ticketedReplyFollows)
 					ws->Send(DebuggerDeferredEvent(event, root));
 				// Poll more frequently for a second in case this triggers something.
 				highActivity = 1000;

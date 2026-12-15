@@ -185,6 +185,8 @@ public:
 		int app_ver;
 		VulkanInitFlags flags;
 		std::string customDriver;
+		// Required on top of our own, by OpenXR for example.
+		std::vector<std::string> extraInstanceExtensions;
 	};
 
 	VkResult CreateInstance(const CreateInfo &info);
@@ -236,6 +238,8 @@ public:
 	// The extents will be automatically determined.
 	VkResult InitSurface(WindowSystem winsys, void *data1, void *data2);
 	VkResult ReinitSurface();
+	// Creates a surface for a window, like InitSurface does for the main one. For additional swapchains.
+	VkResult CreateSurface(WindowSystem winsys, void *data1, void *data2, VkSurfaceKHR *surface);
 
 	// If the present mode is not available, will fall back to the first available (which is almost always FIFO).
 	bool InitSwapchain(VkPresentModeKHR desiredPresentMode);
@@ -252,6 +256,17 @@ public:
 	// Utility functions for shorter code
 	VkFence CreateFence(bool presignalled);
 	bool CreateShaderModule(const std::vector<uint32_t> &spirv, VkShaderModule *shaderModule, const char *tag);
+
+	// Hold the result while creating shader modules and pipelines. It only locks with Bugs::PVR_SHADER_COMPILE_RACE.
+	std::unique_lock<std::mutex> LockShaderCompile() {
+		return serializeShaderCompiles_ ? std::unique_lock<std::mutex>(shaderCompileMutex_) : std::unique_lock<std::mutex>();
+	}
+	bool SerializeShaderCompiles() const {
+		return serializeShaderCompiles_;
+	}
+	void SetSerializeShaderCompiles(bool serialize) {
+		serializeShaderCompiles_ = serialize;
+	}
 
 	void BeginFrame(VkCommandBuffer firstCommandBuffer);
 	void EndFrame();
@@ -307,6 +322,7 @@ public:
 		VkPhysicalDevicePushDescriptorPropertiesKHR pushDescriptorProperties;
 		VkPhysicalDeviceExternalMemoryHostPropertiesEXT externalMemoryHostProperties;
 		VkPhysicalDeviceDepthStencilResolveProperties depthStencilResolve;
+		VkDriverId driverID;  // 0 when the device is below Vulkan 1.2.
 	};
 
 	struct AllPhysicalDeviceFeatures {
@@ -317,6 +333,7 @@ public:
 		VkPhysicalDeviceProvokingVertexFeaturesEXT provokingVertex;
 		VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR presentModeFifoProps;
 		VkPhysicalDeviceScalarBlockLayoutFeatures scalarBlockLayout;
+		VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilitySubset;
 	};
 
 	const PhysicalDeviceProps &GetPhysicalDeviceProperties(int i = -1) const {
@@ -402,6 +419,10 @@ public:
 	VkSwapchainKHR GetSwapchain() const { return swapchain_; }
 	VkFormat GetSwapchainFormat() const { return presentation_ ? presentation_->GetFormat() : swapchainFormat_; }
 	bool IsSwapchainInited() const { return swapchainInited_; }
+	// True when we chose a pre-transform that doesn't match the surface's current one (we refuse 270
+	// degrees, see InitSwapchain). The driver then reports VK_SUBOPTIMAL_KHR on every present, which
+	// is not a reason to recreate the swapchain - we'd just get the same answer again, forever.
+	bool SwapchainTransformMismatch() const { return swapchainTransformMismatch_; }
 
 	// Opt-in replacement for the real-swapchain path above (see VulkanPresentation.h for why a host
 	// application might want this). Null (the default) means "use the real swapchain".
@@ -421,6 +442,8 @@ public:
 
 	int GetBackbufferWidth() { return (int)(presentation_ ? presentation_->GetExtent().width : swapChainExtent_.width); }
 	int GetBackbufferHeight() { return (int)(presentation_ ? presentation_->GetExtent().height : swapChainExtent_.height); }
+	// More than one means a multiview (stereo) backbuffer pass.
+	int GetBackbufferLayers() const { return presentation_ ? (int)presentation_->GetImageLayers() : 1; }
 
 	void SetProfilerEnabledPtr(bool *enabled) {
 		for (auto &frame : frame_) {
@@ -517,6 +540,7 @@ private:
 	// that we really don't want in everything that uses VulkanContext.
 	void *winsysData1_ = nullptr;
 	void *winsysData2_ = nullptr;
+	// The window's current size in pixels, from the platform. Optional.
 	std::function<VkExtent2D()> cbGetDrawSize_;
 
 	VkInstance instance_ = VK_NULL_HANDLE;
@@ -530,6 +554,9 @@ private:
 	// than created by us - in that case DestroyInstance()/DestroyDevice() must not actually destroy them.
 	bool ownsInstance_ = true;
 	bool ownsDevice_ = true;
+
+	bool serializeShaderCompiles_ = false;
+	std::mutex shaderCompileMutex_;
 
 	std::string init_error_;
 	std::vector<const char *> instance_layer_names_;
@@ -586,6 +613,7 @@ private:
 
 	uint32_t queue_count = 0;
 	bool swapchainInited_ = false;
+	bool swapchainTransformMismatch_ = false;
 
 	PhysicalDeviceFeatures deviceFeatures_;
 

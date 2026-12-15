@@ -5,7 +5,6 @@
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/OpenGL/DataFormatGL.h"
 #include "Common/Math/math_util.h"
-#include "Common/VR/PPSSPPVR.h"
 
 #include "Common/Log.h"
 #include "Common/LogReporting.h"
@@ -32,10 +31,6 @@
 
 static constexpr int TEXCACHE_NAME_CACHE_SIZE = 16;
 
-#if PPSSPP_PLATFORM(IOS)
-extern void bindDefaultFBO();
-#endif
-
 // Workaround for Retroarch. Simply declare
 //   extern GLuint g_defaultFBO;
 // and set is as appropriate. Can adjust the variables in ext/native/base/display.h as
@@ -53,6 +48,24 @@ void GLQueueRunner::CreateDeviceObjects() {
 	if (gl_extensions.ARB_vertex_array_object) {
 		glGenVertexArrays(1, &globalVAO_);
 	}
+
+	// Texture uploads pass tightly packed rows. With the default of 4, the driver reads past the end of
+	// any whose rows aren't a multiple of 4 bytes (a 16-bit texture of odd width): the Adreno 840 crashed
+	// on one in SOCOM Fireteam Bravo 3.
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+	// Depth from 0 to w in clip space, as in Vulkan (see depthMinusOneToOne in thin3d_gl.cpp).
+#if defined(USING_GLES2)
+#if defined(__ANDROID__)
+	if (gl_extensions.EXT_clip_control) {
+		glClipControlEXTFunc(GL_LOWER_LEFT_EXT, GL_ZERO_TO_ONE_EXT);
+	}
+#endif
+#else
+	if (gl_extensions.ARB_clip_control) {
+		glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+	}
+#endif
 
 	// An eternal optimist.
 	sawOutOfMemory_ = false;
@@ -109,9 +122,9 @@ static std::string GetInfoLog(GLuint name, Getiv getiv, GetLog getLog) {
 	return infoLog;
 }
 
-void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLCalls) {
-	if (skipGLCalls) {
-		// Some bookkeeping still needs to be done.
+void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun) {
+	if (dryRun) {
+		// Steps that will never run (left over at shutdown): only free what they own.
 		for (size_t i = 0; i < steps.size(); i++) {
 			const GLRInitStep &step = steps[i];
 			switch (step.stepType) {
@@ -139,14 +152,8 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 				}
 				break;
 			}
-			case GLRInitStepType::CREATE_PROGRAM:
-			{
-				WARN_LOG(Log::G3D, "CREATE_PROGRAM found with skipGLCalls, not good");
-				break;
-			}
 			case GLRInitStepType::CREATE_SHADER:
 			{
-				WARN_LOG(Log::G3D, "CREATE_SHADER found with skipGLCalls, not good");
 				delete[] step.create_shader.code;
 				break;
 			}
@@ -627,9 +634,9 @@ retry_depth:
 	}
 
 	GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-	if (status != GL_FRAMEBUFFER_COMPLETE && !fbo->z_buffer) {
+	if (status != GL_FRAMEBUFFER_COMPLETE && !fbo->z_stencil_) {
 		CHECK_GL_ERROR_IF_DEBUG();
-		// Uh oh, maybe we need a z/stencil.  Platforms sometimes, right?
+		// Uh oh, maybe we need a z/stencil.  Platforms sometimes, right? Only retry once.
 		fbo->z_stencil_ = true;
 		goto retry_depth;
 	}
@@ -658,11 +665,8 @@ retry_depth:
 	currentReadHandle_ = fbo->handle;
 }
 
-void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool skipGLCalls, bool keepSteps, bool useVR) {
-	if (skipGLCalls) {
-		if (keepSteps) {
-			return;
-		}
+void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun) {
+	if (dryRun) {
 		// Dry run
 		for (size_t i = 0; i < steps.size(); i++) {
 			const GLRStep &step = *steps[i];
@@ -678,9 +682,6 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 								delete[] c.texture_subimage.data;
 							}
 						}
-						break;
-					case GLRRenderCommand::UNIFORMSTEREOMATRIX:
-						delete[] c.uniformStereoMatrix4.mData;
 						break;
 					default:
 						break;
@@ -727,12 +728,7 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		case GLRStepType::RENDER:
 			renderCount++;
 			profiler_.Begin("RenderPass %s", step.tag);
-			if (IsVREnabled()) {
-				PreprocessStepVR(&step);
-				PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
-			} else {
-				PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
-			}
+			PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
 			profiler_.End();
 			break;
 		case GLRStepType::COPY:
@@ -769,9 +765,7 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		if (frameData.profile.enabled) {
 			frameData.profile.passesString += StepToString(step);
 		}
-		if (!keepSteps) {
-			delete steps[i];
-		}
+		delete steps[i];
 	}
 
 	CHECK_GL_ERROR_IF_DEBUG();
@@ -793,7 +787,11 @@ void GLQueueRunner::PerformBlit(const GLRStep &step) {
 	int dstX2 = step.blit.dstRect.x + step.blit.dstRect.w;
 	int dstY2 = step.blit.dstRect.y + step.blit.dstRect.h;
 
-	if (gl_extensions.GLES3 || gl_extensions.ARB_framebuffer_object) {
+	// Blits are scissored, and between render passes the scissor test is still on (with the last pass's rectangle).
+	if (scissorTestOn_) {
+		glDisable(GL_SCISSOR_TEST);
+	}
+	if (gl_extensions.blitFramebuffer) {
 		glBlitFramebuffer(srcX1, srcY1, srcX2, srcY2, dstX1, dstY1, dstX2, dstY2, step.blit.aspectMask, step.blit.filter ? GL_LINEAR : GL_NEAREST);
 		CHECK_GL_ERROR_IF_DEBUG();
 #if defined(USING_GLES2) && defined(__ANDROID__)  // We only support this extension on Android, it's not even available on PC.
@@ -803,6 +801,9 @@ void GLQueueRunner::PerformBlit(const GLRStep &step) {
 #endif // defined(USING_GLES2) && defined(__ANDROID__)
 	} else {
 		ERROR_LOG(Log::G3D, "GLQueueRunner: Tried to blit without the capability");
+	}
+	if (scissorTestOn_) {
+		glEnable(GL_SCISSOR_TEST);
 	}
 }
 
@@ -822,6 +823,14 @@ static void EnableDisableVertexArrays(uint32_t prevAttr, uint32_t newAttr) {
 void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last, GLQueueProfileContext &profile) {
 	CHECK_GL_ERROR_IF_DEBUG();
 
+	if (step.render.waitForPrevious && (!gl_extensions.IsGLES || gl_extensions.GLES3)) {
+		// Only the GPU waits, not this thread.
+		GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		glFlush();
+		glWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
+		glDeleteSync(sync);
+	}
+
 	PerformBindFramebufferAsRenderTarget(step);
 
 	if (first) {
@@ -831,6 +840,7 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 		glDisable(GL_CULL_FACE);
 		glDisable(GL_DITHER);
 		glEnable(GL_SCISSOR_TEST);
+		scissorTestOn_ = true;
 #ifndef USING_GLES2
 		if (!gl_extensions.IsGLES) {
 			glDisable(GL_COLOR_LOGIC_OP);
@@ -890,6 +900,9 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 	};
 
 	GLRect2D scissorRc = { -1, -1, -1, -1 };
+	// GL_DEPTH_STENCIL_TEXTURE_MODE needs GL 4.3 or GLES 3.1. Without it a depth-stencil texture samples depth,
+	// and setting the mode is an error (Apple's GL 4.1).
+	const bool stencilTexturing = gl_extensions.ARB_stencil_texturing || (gl_extensions.IsGLES && gl_extensions.VersionGEThan(3, 1));
 
 	CHECK_GL_ERROR_IF_DEBUG();
 	auto &commands = step.commands;
@@ -1140,28 +1153,6 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 			CHECK_GL_ERROR_IF_DEBUG();
 			break;
 		}
-		case GLRRenderCommand::UNIFORMSTEREOMATRIX:
-		{
-			_dbg_assert_(curProgram);
-			int loc = c.uniformStereoMatrix4.loc ? *c.uniformStereoMatrix4.loc : -1;
-			if (c.uniformStereoMatrix4.name) {
-				loc = curProgram->GetUniformLoc(c.uniformStereoMatrix4.name);
-			}
-			if (loc >= 0) {
-				if (GetVRFBOIndex() == 0) {
-					glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData);
-				} else {
-					glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData + 16);
-				}
-			}
-			if (GetVRFBOIndex() == 1 || GetVRPassesCount() == 1) {
-				// Only delete the data if we're rendering the only or the second eye.
-				// If we delete during the first eye, we get a use-after-free or double delete.
-				delete[] c.uniformStereoMatrix4.mData;
-			}
-			CHECK_GL_ERROR_IF_DEBUG();
-			break;
-		}
 		case GLRRenderCommand::UNIFORMMATRIX:
 		{
 			_dbg_assert_(curProgram);
@@ -1211,15 +1202,19 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 					glBindTexture(GL_TEXTURE_2D, c.bind_fb_texture.framebuffer->z_stencil_texture.texture);
 					curTex[slot] = &c.bind_fb_texture.framebuffer->z_stencil_texture;
 				}
-				// This should be uncommon, so always set the mode.
-				glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+				// This should be uncommon, so always set the mode (where it exists).
+				if (stencilTexturing) {
+					glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+				}
 			} else if (c.bind_fb_texture.aspect == GL_STENCIL_BUFFER_BIT) {
 				if (curTex[slot] != &c.bind_fb_texture.framebuffer->z_stencil_texture) {
 					glBindTexture(GL_TEXTURE_2D, c.bind_fb_texture.framebuffer->z_stencil_texture.texture);
 					curTex[slot] = &c.bind_fb_texture.framebuffer->z_stencil_texture;
 				}
-				// This should be uncommon, so always set the mode.
-				glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+				// This should be uncommon, so always set the mode (where it exists).
+				if (stencilTexturing) {
+					glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+				}
 			} else {
 				curTex[slot] = nullptr;
 			}
@@ -1249,19 +1244,35 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 		case GLRRenderCommand::DRAW:
 		{
 			GLRInputLayout *layout = c.draw.inputLayout;
+			if (attrMask != layout->semanticsMask_) {
+				EnableDisableVertexArrays(attrMask, layout->semanticsMask_);
+				attrMask = layout->semanticsMask_;
+			}
+			// Stream 1 first, so stream 0 is left bound.
+			if (layout->stride1) {
+				_dbg_assert_(c.draw.vertexBuffer1 && !c.draw.vertexBuffer1->Mapped());
+				GLuint buf1 = c.draw.vertexBuffer1->buffer_;
+				if (buf1 != curArrayBuffer) {
+					glBindBuffer(GL_ARRAY_BUFFER, buf1);
+					curArrayBuffer = buf1;
+				}
+				for (const auto &entry : layout->entries) {
+					if (entry.stream == 1) {
+						glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride1, (const void *)(c.draw.vertexOffset1 + entry.offset));
+					}
+				}
+			}
 			GLuint buf = c.draw.vertexBuffer->buffer_;
 			_dbg_assert_(!c.draw.vertexBuffer->Mapped());
 			if (buf != curArrayBuffer) {
 				glBindBuffer(GL_ARRAY_BUFFER, buf);
 				curArrayBuffer = buf;
 			}
-			if (attrMask != layout->semanticsMask_) {
-				EnableDisableVertexArrays(attrMask, layout->semanticsMask_);
-				attrMask = layout->semanticsMask_;
-			}
 			for (size_t i = 0; i < layout->entries.size(); i++) {
 				auto &entry = layout->entries[i];
-				glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride, (const void *)(c.draw.vertexOffset + entry.offset));
+				if (entry.stream == 0) {
+					glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride, (const void *)(c.draw.vertexOffset + entry.offset));
+				}
 			}
 			if (c.draw.indexBuffer) {
 				GLuint buf = c.draw.indexBuffer->buffer_;
@@ -1411,7 +1422,7 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 				glDisable(GL_DITHER);
 				ditherEnabled = false;
 			}
-#ifndef USING_GLES2
+			// GLES has it too, with GL_EXT_depth_clamp (depthClampSupported).
 			if (c.raster.depthClampEnable) {
 				if (!depthClampEnabled) {
 					glEnable(GL_DEPTH_CLAMP);
@@ -1421,7 +1432,6 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 				glDisable(GL_DEPTH_CLAMP);
 				depthClampEnabled = false;
 			}
-#endif
 			CHECK_GL_ERROR_IF_DEBUG();
 			break;
 		default:
@@ -1450,8 +1460,10 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 	if (last && gl_extensions.ARB_vertex_array_object) {
 		glBindVertexArray(0);
 	}
-	if (last)
+	if (last) {
 		glDisable(GL_SCISSOR_TEST);
+		scissorTestOn_ = false;
+	}
 	if (depthEnabled)
 		glDisable(GL_DEPTH_TEST);
 	if (stencilEnabled)
@@ -1460,9 +1472,9 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 		glDisable(GL_BLEND);
 	if (cullEnabled)
 		glDisable(GL_CULL_FACE);
-#ifndef USING_GLES2
 	if (depthClampEnabled)
 		glDisable(GL_DEPTH_CLAMP);
+#ifndef USING_GLES2
 	if (!gl_extensions.IsGLES && logicEnabled) {
 		glDisable(GL_COLOR_LOGIC_OP);
 	}
@@ -1513,6 +1525,19 @@ void GLQueueRunner::PerformCopy(const GLRStep &step) {
 	_dbg_assert_(srcTex);
 	_dbg_assert_(dstTex);
 
+	// On Mali, glCopyImageSubData made every pass after it expensive on the CPU, and Jak and Daxter: The Lost Frontier
+	// copies 30 times a frame (57 against 23 ms on a Mali-G52). Copying from the framebuffer doesn't, and is no slower
+	// on Adreno. It can't copy within one framebuffer, since that would read the texture it writes.
+	if (step.copy.aspectMask == GL_COLOR_BUFFER_BIT && src != dst) {
+		fbo_bind_fb_target(true, src->handle);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, dstTex);
+		glCopyTexSubImage2D(GL_TEXTURE_2D, dstLevel, dstPos.x, dstPos.y, srcRect.x, srcRect.y, srcRect.w, srcRect.h);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		CHECK_GL_ERROR_IF_DEBUG();
+		return;
+	}
+
 	_assert_msg_(caps_.framebufferCopySupported, "Image copy extension expected");
 
 #if defined(USING_GLES2)
@@ -1557,20 +1582,21 @@ void GLQueueRunner::PerformReadback(const GLRStep &pass) {
 	GLuint format = GL_RGBA;
 	GLuint type = GL_UNSIGNED_BYTE;
 	int srcAlignment = 4;
+	readbackFormat_ = DataFormat::R8G8B8A8_UNORM;
 
 #ifndef USING_GLES2
 	if (pass.readback.aspectMask & GL_DEPTH_BUFFER_BIT) {
 		format = GL_DEPTH_COMPONENT;
 		type = GL_FLOAT;
 		srcAlignment = 4;
+		readbackFormat_ = DataFormat::D32F;
 	} else if (pass.readback.aspectMask & GL_STENCIL_BUFFER_BIT) {
 		format = GL_STENCIL_INDEX;
 		type = GL_UNSIGNED_BYTE;
 		srcAlignment = 1;
+		readbackFormat_ = DataFormat::S8;
 	}
 #endif
-
-	readbackAspectMask_ = pass.readback.aspectMask;
 
 	int pixelStride = pass.readback.srcRect.w;
 	// Apply the correct alignment.
@@ -1589,9 +1615,15 @@ void GLQueueRunner::PerformReadback(const GLRStep &pass) {
 		readbackBufferSize_ = readbackSize;
 	}
 
+	// Clear any earlier errors, so the check below is about this read. Bounded, since a lost context can
+	// keep reporting itself.
+	for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {
+	}
 	glReadPixels(rect.x, rect.y, rect.w, rect.h, format, type, readbackBuffer_);
+	const GLenum readError = glGetError();
+	readbackOk_ = readError == GL_NO_ERROR;
 	#ifdef DEBUG_READ_PIXELS
-	LogReadPixelsError(glGetError());
+	LogReadPixelsError(readError);
 	#endif
 	if (!gl_extensions.IsGLES || gl_extensions.GLES3) {
 		glPixelStorei(GL_PACK_ROW_LENGTH, 0);
@@ -1600,9 +1632,14 @@ void GLQueueRunner::PerformReadback(const GLRStep &pass) {
 }
 
 void GLQueueRunner::PerformReadbackImage(const GLRStep &pass) {
+	readbackFormat_ = Draw::DataFormat::R8G8B8A8_UNORM;
+	readbackOk_ = false;
 #ifndef USING_GLES2
 	GLRTexture *tex = pass.readback_image.texture;
 	GLRect2D rect = pass.readback_image.srcRect;
+
+	for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {
+	}
 
 	if (gl_extensions.VersionGEThan(4, 5)) {
 		int size = 4 * rect.w * rect.h;
@@ -1632,20 +1669,23 @@ void GLQueueRunner::PerformReadbackImage(const GLRStep &pass) {
 		}
 
 		glPixelStorei(GL_PACK_ALIGNMENT, 4);
-		glPixelStorei(GL_PACK_ROW_LENGTH, rect.x + rect.w);
+		// glGetTexImage writes the whole level, so the rows are the texture's width apart.
+		const int srcWidth = std::max((int)w, rect.x + rect.w);
+		glPixelStorei(GL_PACK_ROW_LENGTH, srcWidth);
 		glGetTexImage(GL_TEXTURE_2D, pass.readback_image.mipLevel, GL_RGBA, GL_UNSIGNED_BYTE, readbackBuffer_);
 		glPixelStorei(GL_PACK_ROW_LENGTH, 0);
 
-		if (rect.x != 0 || rect.y != 0) {
+		if (rect.x != 0 || rect.y != 0 || rect.w != srcWidth) {
 			int dstStride = 4 * rect.w;
-			int srcStride = 4 * (rect.x + rect.w);
+			int srcStride = 4 * srcWidth;
 			int xoff = 4 * rect.x;
 			int yoff = rect.y * srcStride;
 			for (int y = 0; y < rect.h; ++y) {
-				memmove(readbackBuffer_ + h * dstStride, readbackBuffer_ + yoff + h * srcStride + xoff, dstStride);
+				memmove(readbackBuffer_ + y * dstStride, readbackBuffer_ + yoff + y * srcStride + xoff, dstStride);
 			}
 		}
 	}
+	readbackOk_ = glGetError() == GL_NO_ERROR;
 #endif
 
 	CHECK_GL_ERROR_IF_DEBUG();
@@ -1667,43 +1707,48 @@ void GLQueueRunner::PerformBindFramebufferAsRenderTarget(const GLRStep &pass) {
 		fbo_bind_fb_target(false, curFB_->handle);
 	} else {
 		fbo_unbind();
-		if (IsVREnabled()) {
-			BindVRFramebuffer();
-		}
 		// Backbuffer is now bound.
 	}
 	CHECK_GL_ERROR_IF_DEBUG();
 }
 
-void GLQueueRunner::CopyFromReadbackBuffer(GLRFramebuffer *framebuffer, int width, int height, Draw::DataFormat srcFormat, Draw::DataFormat destFormat, int pixelStride, uint8_t *pixels) {
+bool GLQueueRunner::CopyFromReadbackBuffer(GLRFramebuffer *framebuffer, int width, int height, Draw::DataFormat destFormat, int pixelStride, uint8_t *pixels) {
 	// TODO: Maybe move data format conversion here, and always read back 8888. Drivers
 	// don't usually provide very optimized conversion implementations, though some do.
 	// Just need to be careful about dithering, which may break Danganronpa.
 	int bpp = (int)Draw::DataFormatSizeInBytes(destFormat);
-	if (!readbackBuffer_ || bpp <= 0 || !pixels) {
-		// Something went wrong during the read and no readback buffer was allocated, probably.
-		return;
+	if (!readbackOk_ || !readbackBuffer_ || bpp <= 0 || !pixels) {
+		// The read failed, or never allocated a buffer.
+		return false;
 	}
 
-	// Always read back in 8888 format for the color aspect.
-	GLuint internalFormat = GL_RGBA;
-#ifndef USING_GLES2
-	if (readbackAspectMask_ & GL_DEPTH_BUFFER_BIT) {
-		internalFormat = GL_DEPTH_COMPONENT;
-	} else if (readbackAspectMask_ & GL_STENCIL_BUFFER_BIT) {
-		internalFormat = GL_STENCIL_INDEX;
-	}
-#endif
-
-	bool convert = internalFormat == GL_RGBA && destFormat != Draw::DataFormat::R8G8B8A8_UNORM;
-	if (convert) {
-		// srcStride is width because we read back "packed" (with no gaps) from GL.
+	// The buffer is packed (no gaps), so its stride is the width. readbackFormat_ is what was actually read.
+	switch (readbackFormat_) {
+	case Draw::DataFormat::R8G8B8A8_UNORM:
 		ConvertFromRGBA8888(pixels, readbackBuffer_, pixelStride, width, width, height, destFormat);
-	} else {
-		for (int y = 0; y < height; y++) {
-			memcpy(pixels + y * pixelStride * bpp, readbackBuffer_ + y * width * bpp, width * bpp);
+		return true;
+	case Draw::DataFormat::D32F:
+		if (destFormat == Draw::DataFormat::D32F) {
+			ConvertToD32F(pixels, readbackBuffer_, pixelStride, width, width, height, Draw::DataFormat::D32F);
+			return true;
+		} else if (destFormat == Draw::DataFormat::D16) {
+			ConvertToD16(pixels, readbackBuffer_, pixelStride, width, width, height, Draw::DataFormat::D32F);
+			return true;
 		}
+		break;
+	case Draw::DataFormat::S8:
+		if (destFormat == Draw::DataFormat::S8) {
+			for (int y = 0; y < height; y++) {
+				memcpy(pixels + y * pixelStride, readbackBuffer_ + y * width, width);
+			}
+			return true;
+		}
+		break;
+	default:
+		break;
 	}
+	ERROR_LOG(Log::G3D, "Unsupported readback conversion from %s to %s", Draw::DataFormatToString(readbackFormat_), Draw::DataFormatToString(destFormat));
+	return false;
 }
 
 // On PC, we always use GL_DEPTH24_STENCIL8. 
@@ -1775,10 +1820,7 @@ void GLQueueRunner::fbo_ext_create(const GLRInitStep &step) {
 #endif
 
 GLenum GLQueueRunner::fbo_get_fb_target(bool read, GLuint **cached) {
-	bool supportsBlit = gl_extensions.ARB_framebuffer_object;
-	if (gl_extensions.IsGLES) {
-		supportsBlit = (gl_extensions.GLES3 || gl_extensions.NV_framebuffer_blit);
-	}
+	bool supportsBlit = gl_extensions.blitFramebuffer || (gl_extensions.IsGLES && gl_extensions.NV_framebuffer_blit);
 
 	// Note: GL_FRAMEBUFFER_EXT and GL_FRAMEBUFFER have the same value, same with _NV.
 	if (supportsBlit) {
@@ -1822,10 +1864,6 @@ void GLQueueRunner::fbo_unbind() {
 	}
 #else
 	glBindFramebuffer(GL_FRAMEBUFFER, g_defaultFBO);
-#endif
-
-#if PPSSPP_PLATFORM(IOS) && !defined(__LIBRETRO__)
-	bindDefaultFBO();
 #endif
 
 	currentDrawHandle_ = 0;
@@ -1923,7 +1961,6 @@ const char *RenderCommandToString(GLRRenderCommand cmd) {
 	case GLRRenderCommand::UNIFORM4UI: return "UNIFORM4UI";
 	case GLRRenderCommand::UNIFORM4F: return "UNIFORM4F";
 	case GLRRenderCommand::UNIFORMMATRIX: return "UNIFORMMATRIX";
-	case GLRRenderCommand::UNIFORMSTEREOMATRIX: return "UNIFORMSTEREOMATRIX";
 	case GLRRenderCommand::TEXTURESAMPLER: return "TEXTURESAMPLER";
 	case GLRRenderCommand::TEXTURELOD: return "TEXTURELOD";
 	case GLRRenderCommand::VIEWPORT: return "VIEWPORT";

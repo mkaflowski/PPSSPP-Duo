@@ -308,31 +308,40 @@ bool TestDepalShaders() {
 		ShaderLanguageDesc desc(languages[k]);
 		std::string errorMessage;
 
-		// TODO: Try some different configurations of the fragment shader.
-		// But first just try one.
-		DepalConfig config{};
-		config.clutFormat = GE_CMODE_16BIT_ABGR4444;
-		config.shift = 8;
-		config.startPos = 64;
-		config.mask = 0xFF;
-		config.bufferFormat = GE_FORMAT_8888;
-		config.textureFormat = GE_TFMT_CLUT32;
-		config.depthUpperBits = 0;
+		// TODO: Try more configurations of the fragment shader.
+		DepalConfig configs[2]{};
+		configs[0].clutFormat = GE_CMODE_16BIT_ABGR4444;
+		configs[0].shift = 8;
+		configs[0].startPos = 64;
+		configs[0].mask = 0xFF;
+		configs[0].bufferFormat = GE_FORMAT_8888;
+		configs[0].textureFormat = GE_TFMT_CLUT32;
+		configs[0].depthUpperBits = 0;
+		// A depth read through the X swizzle, stretched into 16-bit halves (Cars Race-O-Rama).
+		configs[1].clutFormat = GE_CMODE_16BIT_BGR5650;
+		configs[1].shift = 1;
+		configs[1].mask = 0xFF;
+		configs[1].bufferFormat = GE_FORMAT_DEPTH16;
+		configs[1].textureFormat = GE_TFMT_CLUT16;
+		configs[1].depthUpperBits = 2;
+		configs[1].depthIntoHalves = true;
 
-		ShaderWriter writer(buffer, desc, ShaderStage::Fragment);
-		GenerateDepalFs(writer, config);
-		if (strlen(buffer) >= 8192) {
-			printf("Depal shader exceeded buffer:\n\n%s\n", LineNumberString(buffer).c_str());
-			delete[] buffer;
-			return false;
-		}
-		if (!TestCompileShader(buffer, languages[k], ShaderStage::Fragment, &errorMessage)) {
-			printf("Error compiling depal shader:\n\n%s\n\n%s\n", LineNumberString(buffer).c_str(), errorMessage.c_str());
-			delete[] buffer;
-			return false;
-		} else {
-			if (g_testLog) {
-				printf("===\n%s\n===\n", buffer);
+		for (const DepalConfig &config : configs) {
+			ShaderWriter writer(buffer, desc, ShaderStage::Fragment);
+			GenerateDepalFs(writer, config);
+			if (strlen(buffer) >= 8192) {
+				printf("Depal shader exceeded buffer:\n\n%s\n", LineNumberString(buffer).c_str());
+				delete[] buffer;
+				return false;
+			}
+			if (!TestCompileShader(buffer, languages[k], ShaderStage::Fragment, &errorMessage)) {
+				printf("Error compiling depal shader:\n\n%s\n\n%s\n", LineNumberString(buffer).c_str(), errorMessage.c_str());
+				delete[] buffer;
+				return false;
+			} else {
+				if (g_testLog) {
+					printf("===\n%s\n===\n", buffer);
+				}
 			}
 		}
 	}
@@ -351,7 +360,8 @@ const ShaderLanguage languages[] = {
 };
 const int numLanguages = ARRAY_SIZE(languages);
 
-bool TestVertexShaders() {
+// vr: GPU_USE_VIRTUAL_REALITY is set, which only Vulkan uses.
+bool TestVertexShaders(bool vr) {
 	char *buffer[numLanguages];
 
 	for (int i = 0; i < numLanguages; i++) {
@@ -384,6 +394,10 @@ bool TestVertexShaders() {
 		std::string genErrorString[numLanguages];
 
 		for (int j = 0; j < numLanguages; j++) {
+			if (vr && languages[j] != ShaderLanguage::GLSL_VULKAN) {
+				buffer[j][0] = '\0';
+				continue;
+			}
 			generateSuccess[j] = GenerateVShader(id, buffer[j], languages[j], bugs, &genErrorString[j]);
 			if (!genErrorString[j].empty()) {
 				if (g_testLog) {
@@ -450,6 +464,10 @@ bool TestFragmentShaders() {
 
 		// bits we don't need to test because they are irrelevant on d3d11
 		id.SetBit(FS_BIT_NO_DEPTH_CANNOT_DISCARD_STENCIL, false);
+		// CLUT8 depal always comes with the shader texture clamp, which it gets the texture size from.
+		if ((ShaderDepalMode)id.Bits(FS_BIT_SHADER_DEPAL_MODE, 2) == ShaderDepalMode::CLUT8) {
+			id.SetBit(FS_BIT_SHADER_TEX_CLAMP);
+		}
 
 		// DX9 disabling:
 		if (static_cast<ReplaceAlphaType>(id.Bits(FS_BIT_STENCIL_TO_ALPHA, 2)) == ReplaceAlphaType::REPLACE_ALPHA_DUALSOURCE)
@@ -505,6 +523,87 @@ bool TestFragmentShaders() {
 	return true;
 }
 
+// Desktop GL 3.1 without GL_ARB_shader_bit_encoding, set up like thin3d_gl.cpp does: integers, but no float bit casts.
+bool TestGL31Shaders() {
+	ShaderLanguageDesc desc(ShaderLanguage::GLSL_1xx);
+	desc.glslVersionNumber = 140;
+	desc.fragColor0 = "fragColor0";
+	desc.texture = "texture";
+	desc.texture3D = "texture";
+	desc.texelFetch = "texelFetch";
+	desc.varying_vs = "out";
+	desc.varying_fs = "in";
+	desc.attribute = "in";
+	desc.glslES30 = true;
+	desc.bitwiseOps = true;
+
+	std::vector<char> buffer(65536);
+	Draw::Bugs bugs;
+	GMRng rng;
+	int compiled[2]{};
+	for (int i = 0; i < 600; i++) {
+		const ShaderStage stage = (i & 1) ? ShaderStage::Fragment : ShaderStage::Vertex;
+		const uint64_t id64 = rng.R64();
+		std::string errorMessage;
+		uint64_t uniformMask;
+		bool generated;
+		buffer[0] = '\0';
+		if (stage == ShaderStage::Vertex) {
+			VShaderID id;
+			id.FromUint64(id64);
+			if (id.Bit(VS_BIT_IS_THROUGH)) {
+				id.SetBit(VS_BIT_USE_HW_TRANSFORM, 0);
+			}
+			if (id.Bit(VS_BIT_VERTEX_RANGE_CULLING)) {
+				continue;
+			}
+			uint32_t attrMask;
+			VertexShaderFlags flags;
+			generated = GenerateVertexShader(id, buffer.data(), desc, bugs, &attrMask, &uniformMask, &flags, &errorMessage);
+		} else {
+			FShaderID id;
+			id.FromUint64(id64);
+			id.SetBit(FS_BIT_NO_DEPTH_CANNOT_DISCARD_STENCIL, false);
+			if ((ShaderDepalMode)id.Bits(FS_BIT_SHADER_DEPAL_MODE, 2) == ShaderDepalMode::CLUT8) {
+				id.SetBit(FS_BIT_SHADER_TEX_CLAMP);
+			}
+			if (static_cast<ReplaceAlphaType>(id.Bits(FS_BIT_STENCIL_TO_ALPHA, 2)) == ReplaceAlphaType::REPLACE_ALPHA_DUALSOURCE) {
+				continue;
+			}
+			FragmentShaderFlags flags;
+			generated = GenerateFragmentShader(id, buffer.data(), desc, bugs, &uniformMask, &flags, &errorMessage);
+		}
+		if (!generated) {
+			continue;
+		}
+		if (!TestCompileShader(buffer.data(), ShaderLanguage::GLSL_1xx, stage, &errorMessage)) {
+			printf("Error compiling GL 3.1 %s shader:\n\n%s\n\nERROR: %s\n\n", ShaderStageAsString(stage), LineNumberString(buffer.data()).c_str(), errorMessage.c_str());
+			return false;
+		}
+		compiled[i & 1]++;
+	}
+	EXPECT_TRUE(compiled[0] > 0);
+	EXPECT_TRUE(compiled[1] > 0);
+
+	DepalConfig config{};
+	config.clutFormat = GE_CMODE_16BIT_ABGR4444;
+	config.shift = 8;
+	config.startPos = 64;
+	config.mask = 0xFF;
+	config.bufferFormat = GE_FORMAT_8888;
+	config.textureFormat = GE_TFMT_CLUT32;
+	ShaderWriter writer(buffer.data(), desc, ShaderStage::Fragment);
+	GenerateDepalFs(writer, config);
+	// Should be the integer version.
+	EXPECT_TRUE(strstr(buffer.data(), "int index") != nullptr);
+	std::string errorMessage;
+	if (!TestCompileShader(buffer.data(), ShaderLanguage::GLSL_1xx, ShaderStage::Fragment, &errorMessage)) {
+		printf("Error compiling GL 3.1 depal shader:\n\n%s\n\nERROR: %s\n\n", LineNumberString(buffer.data()).c_str(), errorMessage.c_str());
+		return false;
+	}
+	return true;
+}
+
 bool TestShaderGenerators() {
 #if PPSSPP_PLATFORM(WINDOWS)
 	LoadD3D11();
@@ -529,7 +628,28 @@ bool TestShaderGenerators() {
 		return false;
 	}
 
-	if (!TestVertexShaders()) {
+	if (!TestVertexShaders(false)) {
+		return false;
+	}
+
+	if (!TestGL31Shaders()) {
+		return false;
+	}
+
+	// Again with the VR uniforms and the per-eye view (with VS_BIT_SIMPLE_STEREO on Vulkan).
+	const u32 oldFlags = gstate_c.GetUseFlags();
+	gstate_c.SetUseFlags(oldFlags | GPU_USE_VIRTUAL_REALITY);
+	const bool vrResult = TestVertexShaders(true);
+	gstate_c.SetUseFlags(oldFlags);
+	if (!vrResult) {
+		return false;
+	}
+
+	// Again with screen-linear colors (ScreenLinearColors in compat.ini), which changes the varyings.
+	gstate_c.SetUseFlags(oldFlags | GPU_USE_SCREEN_LINEAR_COLOR);
+	const bool screenLinearResult = TestFragmentShaders() && TestVertexShaders(false);
+	gstate_c.SetUseFlags(oldFlags);
+	if (!screenLinearResult) {
 		return false;
 	}
 

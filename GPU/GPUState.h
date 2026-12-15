@@ -439,6 +439,8 @@ struct GEState {
 	static void Reset();
 	void Save(u32_le *ptr);
 	void Restore(const u32_le *ptr);
+	// oldLayout: PPSSPP's layout before savedContextVersion 1, with the matrices as raw floats.
+	void Restore(const u32_le *ptr, bool oldLayout);
 };
 
 bool vertTypeIsSkinningEnabled(u32 vertType);
@@ -471,10 +473,15 @@ enum : u32 {
 	GPU_USE_VS_RANGE_CULLING = FLAG_BIT(3),
 	GPU_USE_BLEND_MINMAX = FLAG_BIT(4),
 	GPU_USE_LOGIC_OP = FLAG_BIT(5),
-	// Free bits: 6-7
+	GPU_USE_SHADER_LOD_BIAS = FLAG_BIT(6),  // The sampler ignores the LOD bias (MoltenVK), so the shader applies it.
+	// ScreenLinearColors in compat.ini: colors and fog interpolated linearly in screen space, like the GE, except on
+	// draws crossing the near plane. Needs highp in the fragment shader.
+	GPU_USE_SCREEN_LINEAR_COLOR = FLAG_BIT(7),
 	GPU_USE_ANISOTROPY = FLAG_BIT(8),
 	GPU_USE_CLEAR_RAM_HACK = FLAG_BIT(9),
-	// Free bit: 10-12
+	GPU_USE_FRAGMENT_DEPTH_WRITE = FLAG_BIT(10),  // gl_FragDepth. GLES 2 doesn't have it.
+	GPU_USE_ZERO_TO_ONE_DEPTH = FLAG_BIT(11),  // Clip space Z goes from 0 to W, not from -W.
+	// Free bit: 12
 	GPU_USE_16BIT_FORMATS = FLAG_BIT(13),
 	GPU_USE_DEPTH_CLAMP = FLAG_BIT(14),
 	GPU_USE_SAMPLER_LOD_CONTROL = FLAG_BIT(15),
@@ -558,6 +565,12 @@ struct GPUStateCache {
 				Dirty(DIRTY_TEXCLAMP);
 		}
 	}
+	void SetTruncateBilinear(bool truncate) {
+		if (truncate != truncateBilinear) {
+			truncateBilinear = truncate;
+			Dirty(DIRTY_FRAGMENTSHADER_STATE);
+		}
+	}
 	void SetTextureIs3D(bool is3D) {
 		if (is3D != curTextureIs3D) {
 			curTextureIs3D = is3D;
@@ -617,6 +630,10 @@ public:
 	bool textureIsArray;
 	bool textureIsFramebuffer;
 	bool textureIsVideo;
+	// For a video texture, how many of its rows hold the frame (see CalcTexClamp).
+	int videoRows;
+	// And how many of its columns, 0 if not known.
+	int videoColumns;
 	bool useFlagsChanged;
 
 	float morphWeights[8];
@@ -628,6 +645,8 @@ public:
 	int curTextureXOffset;
 	int curTextureYOffset;
 	bool curTextureIs3D;
+	// TruncateBilinear (compat.ini) is on and the current sampler filters linearly. See FS_BIT_TRUNCATE_BILINEAR.
+	bool truncateBilinear;
 
 	// Cached 4x4 products of the matrices.
 	// Useful for culling and extracing the final Z from vertices (so we can check if clipping is needed).
@@ -637,8 +656,22 @@ public:
 	float worldviewproj[16];
 	float cullMatrix[16];
 	bool viewportNearPlaneMatchesOutput;
+	// The viewport's near and far planes both fall on min or max Z where those are clipped (above 0, below 65535),
+	// so the min/max clip planes clip exactly where the GE does.
+	bool viewportZPlanesOnClipPlanes;
 
 	KnownVertexBounds vertBounds;
+	// Where the self-texturing draws since the last flush write, in the render target's pixels, x2/y2 exclusive.
+	// Empty when x1 >= x2.
+	DrawnBounds queuedSelfTextureDraws;
+	// What's been drawn over the render target since the self-texturing copy was taken, not counting queued draws.
+	DrawnBounds drawnSinceSelfTextureCopy;
+	// For Bugs::EQUAL_DEPTH_TEST_BROKEN: the current draw tests EQUAL, which the backend may then do with
+	// shaderDepthEqual.
+	bool depthEqualNeedsShader;
+	// The EQUAL depth test is done as GEQUAL, and the fragment shader discards what's in front of a copy of the
+	// depth buffer (bound where shader blending binds its framebuffer copy, which these draws then don't use).
+	bool shaderDepthEqual;
 
 	GEBufferFormat framebufFormat;
 	// Some games use a very specific masking setup to draw into the alpha channel of a 4444 target using the blue channel of a 565 target.
@@ -649,6 +682,9 @@ public:
 
 	// DST squared, used in Brave Story
 	bool dstSquared;
+
+	// The 3D projection hacks are off while the Screen button is held (latched once per host frame).
+	bool projectionHacksSuspended;
 
 	// TODO: These should be accessed from the current VFB object directly.
 	u32 curRTWidth;
@@ -672,6 +708,14 @@ public:
 
 	ShaderDepalMode shaderDepalMode;
 	GEBufferFormat depalTextureFormat;
+	// The pixelMapped that the depal uniform was last packed with (it turns bilinear depal off).
+	bool depalPixelMapped;
+	// CLUT8 depal from a 16-bit framebuffer: interpolate the CLUT for the high byte (see CanUseSmoothClut8).
+	bool depalSmoothClut8;
+	// CLUT8 depal: the byte of each pixel every pixel of the draw reads, plus one, or 0 when it varies (see
+	// ExpandRectangles). Next is set for the coming draw, and DirtyDepalForDraw moves it over.
+	u8 nextDepalLockedByte;
+	u8 depalLockedByte;
 
 	void SetShaderDepal(ShaderDepalMode mode, GEBufferFormat texFormat = {}) {
 		if (mode != shaderDepalMode || (mode != ShaderDepalMode::OFF && texFormat != depalTextureFormat)) {
@@ -693,3 +737,6 @@ class GPUInterface;
 class GPUCommon;
 
 extern GPUStateCache gstate_c;
+
+// The projection matrix to render with: gstate.projMatrix, or that with the field of view hack applied, in temp.
+const float *GetRenderProjMatrix(float temp[16]);

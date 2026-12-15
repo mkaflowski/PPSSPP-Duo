@@ -25,10 +25,13 @@
 #include "Common/Math/curves.h"
 #include "Common/Data/Text/Parsers.h"
 #include "Common/System/NativeApp.h"
+#include "Common/System/OSD.h"
 #include "Common/System/Request.h"
 #include "Common/UI/Context.h"
 #include "Common/UI/View.h"
 #include "Common/UI/PopupScreens.h"
+#include "Common/UI/Root.h"
+#include "Common/UI/ScrollView.h"
 #include "Common/UI/ViewGroup.h"
 #include "Common/UI/AsyncImageFileView.h"
 #include "Common/UI/ScreenManager.h"
@@ -37,11 +40,11 @@
 #include "UI/GameInfoCache.h"
 #include "UI/PauseScreen.h"
 #include "UI/MiscScreens.h"
+#include "UI/ShareFiles.h"
 
 #include "Common/File/FileUtil.h"
 #include "Common/TimeUtil.h"
 #include "Common/StringUtils.h"
-#include "Core/Config.h"
 #include "Core/Loaders.h"
 #include "Core/SaveState.h"
 #include "Core/System.h"
@@ -50,14 +53,45 @@
 
 class SavedataButton;
 
+// Adds a folder's files to a zip under nameInZip, the layout the savedata import expects (DIR/PARAM.SFO).
+static void AddFolderToZip(const Path &folder, const std::string &nameInZip, std::vector<ShareZipEntry> *entries) {
+	std::vector<File::FileInfo> files;
+	File::GetFilesInDir(folder, &files);
+	for (const File::FileInfo &file : files) {
+		const std::string name = nameInZip + "/" + file.name;
+		if (file.isDirectory) {
+			AddFolderToZip(file.fullName, name, entries);
+		} else {
+			entries->push_back({ file.fullName, name });
+		}
+	}
+}
+
+static void ExportAsZip(std::string_view zipName, const std::vector<ShareZipEntry> &entries) {
+	if (!ShareFilesAsZip(zipName, entries)) {
+		auto sa = GetI18NCategory(I18NCat::SAVEDATA);
+		g_OSD.Show(OSDType::MESSAGE_ERROR, sa->T("Export failed"));
+	}
+}
+
+void ExportAllGameSavesForGame(GameInfo *info) {
+	std::vector<ShareZipEntry> entries;
+	for (const Path &dir : info->GetSaveDataDirectories()) {
+		// Installed data is large and not a save, so it's left out.
+		if (File::Exists(dir / "PARAM.SFO") && !IsInstalledGameData(dir)) {
+			AddFolderToZip(dir, dir.GetFilename(), &entries);
+		}
+	}
+	ExportAsZip(info->GetTitle() + " (" + info->id + ")", entries);
+}
+
 SavedataView::SavedataView(UIContext &dc, const Path &savePath, IdentifiedFileType type, std::string_view title, std::string_view savedataTitle, std::string_view savedataDetail, std::string_view fileSize, std::string_view mtime, bool showIcon, UI::LayoutParams *layoutParams)
 	: LinearLayout(ORIENT_VERTICAL, layoutParams)
 {
 	using namespace UI;
 
 	const Style &textStyle = dc.GetTheme().popupStyle;
-	LinearLayout *toprow = new LinearLayout(ORIENT_HORIZONTAL, new LayoutParams(FILL_PARENT, WRAP_CONTENT));
-	Add(toprow);
+	LinearLayout *toprow = Add(new LinearLayout(ORIENT_HORIZONTAL, new LayoutParams(FILL_PARENT, WRAP_CONTENT)));
 	toprow->SetSpacing(0.0);
 
 	savedataTitle_ = nullptr;
@@ -66,11 +100,11 @@ SavedataView::SavedataView(UIContext &dc, const Path &savePath, IdentifiedFileTy
 	detail_ = nullptr;
 	if (type == IdentifiedFileType::PSP_SAVEDATA_DIRECTORY) {
 		if (showIcon) {
-			toprow->Add(new GameImageView(savePath, GameInfoFlags::ICON, 2.0f, new LinearLayoutParams(Margins(5, 5))));
+			toprow->Add(new GameImageView(savePath, GameInfoFlags::ICON, new LinearLayoutParams(Margins(0, 0, 12, 0))));
 		}
 		// Contents to the right of the image:
 		LinearLayout *topright = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1.0f));
-		topright->SetSpacing(1.0f);
+		topright->SetSpacing(2.0f);
 		savedataTitle_ = topright->Add(new TextView(savedataTitle, ALIGN_LEFT | FLAG_WRAP_TEXT, false));
 		savedataTitle_->SetTextColor(textStyle.fgColor);
 		fileSize_ = topright->Add(new TextView(fileSize, 0, true));
@@ -80,20 +114,22 @@ SavedataView::SavedataView(UIContext &dc, const Path &savePath, IdentifiedFileTy
 		toprow->Add(topright);
 
 		// Content below the image.
-		Add(new Spacer(3.0));
-		detail_ = Add(new TextView(SanitizeString(savedataDetail, StringRestriction::ConvertToUnixEndings), ALIGN_LEFT | FLAG_WRAP_TEXT, true, new LinearLayoutParams(Margins(10, 0))));
-		detail_->SetTextColor(textStyle.fgColor);
+		if (savedataDetail.size() > 1) {  // Excludes "-" which is sometimes seen.
+			Add(new Spacer(3.0));
+			detail_ = Add(new TextView(SanitizeString(savedataDetail, StringRestriction::ConvertToUnixEndings), ALIGN_LEFT | FLAG_WRAP_TEXT, true, new LinearLayoutParams(Margins(10, 0))));
+			detail_->SetTextColor(textStyle.fgColor);
+		}
 		Add(new Spacer(3.0));
 	} else {
 		_dbg_assert_(type == IdentifiedFileType::PPSSPP_SAVESTATE);
 		Path image_path;
 		if (savePath.WithReplacedExtension(".ppst", ".jpg", &image_path) && File::Exists(image_path)) {
-			toprow->Add(new AsyncImageFileView(image_path, IS_KEEP_ASPECT, new LinearLayoutParams(480, 272, Margins(10, 0))));
+			toprow->Add(new AsyncImageFileView(image_path, IS_KEEP_ASPECT, new LinearLayoutParams(480, 272, Margins(0, 0))));
 		} else {
 			auto sa = GetI18NCategory(I18NCat::SAVEDATA);
 			toprow->Add(new TextView(sa->T("No screenshot"), new LinearLayoutParams(Margins(10, 5))))->SetTextColor(textStyle.fgColor);
 		}
-		mTime_ = Add(new TextView(mtime, 0, true, new LinearLayoutParams(Margins(10, 5))));
+		mTime_ = Add(new TextView(mtime, 0, true));
 		mTime_->SetTextColor(textStyle.fgColor);
 	}
 }
@@ -133,7 +169,7 @@ SavedataView::SavedataView(UIContext &dc, GameInfo *ginfo, IdentifiedFileType ty
 	}
 }
 
-SavedataPopupScreen::SavedataPopupScreen(Path gamePath, Path savePath, std::string_view title) : PopupScreen(StripSpaces(title)), savePath_(savePath), gamePath_(gamePath) {}
+SavedataPopupScreen::SavedataPopupScreen(Path gamePath, Path savePath, bool showHint, std::string_view title) : PopupScreen(StripSpaces(title)), savePath_(savePath), gamePath_(gamePath), showHint_(showHint) {}
 
 void SavedataPopupScreen::update() {
 	PopupScreen::update();
@@ -159,17 +195,55 @@ void SavedataPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	ScrollView *contentScroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f, UI::Margins(0, 3)));
 	parent->Add(contentScroll);
 
+	LinearLayout *content = contentScroll->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+
+	if (showHint_) {
+		auto g = GetI18NCategory(I18NCat::GAME);
+		content->Add(new HintView(g->T("SaveData")));
+	}
+
 	// TODO: If the game info wasn't already loaded, we'll get a bogus fileType here.
-	savedataView_ = contentScroll->Add(new SavedataView(dc, ginfo.get(), ginfo->fileType, true));
+	savedataView_ = content->Add(new SavedataView(dc, ginfo.get(), ginfo->fileType, true));
 
 	auto di = GetI18NCategory(I18NCat::DIALOG);
+	auto sa = GetI18NCategory(I18NCat::SAVEDATA);
 
-	LinearLayout *buttonRow = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
-	buttonRow->SetSpacing(0);
-	Margins buttonMargins(5, 5, 5, 13);  // not sure why we need more at the bottom to make it look right
+	const bool isState = savePath_.GetFileExtension() == ".ppst";
+	// Installed data is large and not a save, so it's left out of exports.
+	bool canExport = false;
+	if (CanShareFiles()) {
+		canExport = isState || !IsInstalledGameData(savePath_);
+		if (!canExport) {
+			TextView *installedNote = content->Add(new TextView(sa->T("InstalledDataNotExported", "This is data the game installed, not a save, so it can't be exported."), ALIGN_LEFT | FLAG_WRAP_TEXT, true, new LinearLayoutParams(Margins(10, 0, 10, 5))));
+			installedNote->SetTextColor(dc.GetTheme().popupStyle.fgColor);
+		}
+	}
 
-	buttonRow->Add(new Choice(di->T("Back"), ImageID("I_NAVIGATE_BACK"), new LinearLayoutParams(1.0f, buttonMargins)))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
-	buttonRow->Add(new Choice(di->T("Delete"), ImageID("I_TRASHCAN"), new LinearLayoutParams(1.0f, buttonMargins)))->OnClick.Add([this](UI::EventParams &e) {
+	LinearLayout *buttonRow1 = parent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	LinearLayout *buttonRow2 = parent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	buttonRow1->SetSpacing(12);
+
+	if (canExport) {
+		buttonRow1->Add(new Choice(sa->T("Export"), ImageID("I_SHARE"), new LinearLayoutParams(1.0f)))->OnClick.Add([this, isState](UI::EventParams &e) {
+			std::vector<ShareZipEntry> entries;
+			if (isState) {
+				// The state and its screenshot, in the root of the zip, which the import takes as savestates.
+				entries.push_back({ savePath_, "" });
+				Path screenshot;
+				if (savePath_.WithReplacedExtension(".ppst", ".jpg", &screenshot) && File::Exists(screenshot)) {
+					entries.push_back({ screenshot, "" });
+				}
+				std::string name = savePath_.GetFilename();
+				name.resize(name.size() - strlen(".ppst"));
+				ExportAsZip(name, entries);
+			} else {
+				AddFolderToZip(savePath_, savePath_.GetFilename(), &entries);
+				ExportAsZip(savePath_.GetFilename(), entries);
+			}
+		});
+	}
+
+	buttonRow1->Add(new Choice(di->T("Delete"), ImageID("I_TRASHCAN"), new LinearLayoutParams(1.0f)))->OnClick.Add([this](UI::EventParams &e) {
 		auto di = GetI18NCategory(I18NCat::DIALOG);
 		std::shared_ptr<GameInfo> ginfo = g_gameInfoCache->GetInfo(nullptr, savePath_, GameInfoFlags::PARAM_SFO);
 
@@ -183,12 +257,15 @@ void SavedataPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 			}
 		}));
 	});
+
+	buttonRow2->Add(new Choice(di->T("Back"), ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams(1.0f)))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
 	if (System_GetPropertyBool(SYSPROP_CAN_SHOW_FILE)) {
-		buttonRow->Add(new Choice(di->T("Show in folder"), ImageID("I_FOLDER"), new LinearLayoutParams(1.0f, buttonMargins)))->OnClick.Add([this](UI::EventParams &e) {
+		buttonRow2->Add(new Choice(di->T("Show in folder"), ImageID("I_FOLDER"), new LinearLayoutParams(1.0f)))->OnClick.Add([this](UI::EventParams &e) {
 			System_ShowFileInFolder(savePath_);
 		});
 	}
-	parent->Add(buttonRow);
+	buttonRow1->SetRoundCorners();
+	buttonRow2->SetRoundCorners();
 }
 
 class SortedLinearLayout : public UI::LinearLayoutList {
@@ -368,14 +445,13 @@ void SavedataButton::Draw(UIContext &dc) {
 
 	dc.Draw()->Flush();
 	dc.RebindTexture();
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 
 	float tw, th;
 	dc.Draw()->Flush();
 	dc.PushScissor(bounds_);
 
 	UpdateText(ginfo);
-	dc.MeasureText(dc.GetFontStyle(), 1.0f, 1.0f, title_, &tw, &th, 0);
+	dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, title_, &tw, &th, 0);
 
 	int availableWidth = bounds_.w - 150;
 	float sineWidth = std::max(0.0f, (tw - availableWidth)) / 2.0f;
@@ -389,9 +465,9 @@ void SavedataButton::Draw(UIContext &dc) {
 		tb.w = std::max(1.0f, bounds_.w - 150.0f);
 		dc.PushScissor(tb);
 	}
-	dc.DrawText(title_, bounds_.x + tx, bounds_.y + 4, style.fgColor, ALIGN_TOPLEFT);
+	dc.DrawText(dc.GetTheme().uiFont, title_, bounds_.x + tx, bounds_.y + 4, style.fgColor, ALIGN_TOPLEFT);
 	dc.SetFontScale(0.6f, 0.6f);
-	dc.DrawText(subtitle_, bounds_.x + tx, bounds_.y2() - 7, style.fgColor, ALIGN_BOTTOM);
+	dc.DrawText(dc.GetTheme().uiFont, subtitle_, bounds_.x + tx, bounds_.y2() - 7, style.fgColor, ALIGN_BOTTOM);
 	dc.SetFontScale(1.0f, 1.0f);
 
 	if (availableWidth < tw) {
@@ -401,6 +477,11 @@ void SavedataButton::Draw(UIContext &dc) {
 	dc.PopScissor();
 
 	dc.RebindTexture();
+	if (highlighted_) {
+		// Square corners. (A zero radius draws no outline at all.) Medium, since a thin line looks like the gaps between the rows.
+		dc.Draw()->DrawRoundRect(bounds_, ROUND_RECT_RADII[0], 0xFFFFFFFF, RoundRectStyle::OutlineMedium, RoundCorners::None);
+		dc.Draw()->Flush();
+	}
 }
 
 std::string SavedataButton::DescribeText() const {
@@ -408,13 +489,48 @@ std::string SavedataButton::DescribeText() const {
 	return ApplySafeSubstitutions(u->T("%1 button"), title_) + "\n" + subtitle_;
 }
 
-SavedataBrowser::SavedataBrowser(const Path &path, UI::LayoutParams *layoutParams)
-	: LinearLayout(ORIENT_VERTICAL, layoutParams), path_(path) {
+SavedataBrowser::SavedataBrowser(const Path &path, std::string_view highlightPrefix, UI::LayoutParams *layoutParams)
+	: LinearLayout(ORIENT_VERTICAL, layoutParams), path_(path), highlightPrefix_(highlightPrefix) {
 	Refresh();
+}
+
+void SavedataBrowser::ScrollToHighlighted() {
+	if (!gameList_) {
+		scrollPending_ = false;
+		return;
+	}
+	SavedataButton *first = nullptr;
+	for (int i = 0; i < gameList_->GetNumSubviews(); i++) {
+		SavedataButton *button = static_cast<SavedataButton *>(gameList_->GetViewByIndex(i));
+		if (!button->IsHighlighted() || button->GetVisibility() != UI::V_VISIBLE) {
+			continue;
+		}
+		// Scrolling needs the position, so wait until the tab has been shown and laid out (after sorting).
+		if (button->GetBounds().h <= 0.0f) {
+			return;
+		}
+		if (!first || button->GetBounds().y < first->GetBounds().y) {
+			first = button;
+		}
+	}
+	scrollPending_ = false;
+	if (!first) {
+		return;
+	}
+	UI::ScrollView *scrollView = UI::GetEnclosingScrollView(first);
+	if (scrollView) {
+		scrollView->ScrollToCenter(first);
+	}
+	if (UI::IsFocusMovementEnabled()) {
+		UI::SetFocusedView(first, UI::FocusFlags::CAUSE_RESTORE);
+	}
 }
 
 void SavedataBrowser::Update() {
 	LinearLayout::Update();
+	if (scrollPending_) {
+		ScrollToHighlighted();
+	}
 	if (searchPending_) {
 		searchPending_ = false;
 
@@ -551,7 +667,13 @@ void SavedataBrowser::Refresh() {
 			isSaveData = true;
 
 		if (isSaveData || isState) {
-			savedataButtons.push_back(new SavedataButton(fileInfo[i].fullName, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT)));
+			SavedataButton *button = new SavedataButton(fileInfo[i].fullName, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT));
+			// Save folders and savestates both start with the game ID.
+			if (!highlightPrefix_.empty() && startsWith(fileInfo[i].name, highlightPrefix_)) {
+				button->SetHighlighted(true);
+				scrollPending_ = true;
+			}
+			savedataButtons.push_back(button);
 		}
 	}
 
@@ -607,6 +729,8 @@ void SavedataScreen::CreateSavedataTab(UI::ViewGroup *savedata) {
 	using namespace UI;
 	Path savedata_dir = GetSysDirectory(DIRECTORY_SAVEDATA);
 
+	savedata->Add(new Spacer(12.0f));
+
 	ChoiceStrip *sortStrip = new ChoiceStrip(ORIENT_HORIZONTAL, new LinearLayoutParams(0.0f, UI::Gravity::G_CENTER));
 	sortStrip->AddChoice(sa->T("Filename"));
 	sortStrip->AddChoice(sa->T("Size"));
@@ -616,9 +740,10 @@ void SavedataScreen::CreateSavedataTab(UI::ViewGroup *savedata) {
 		sortOption_ = SavedataSortOption(e.a);
 		dataBrowser_->SetSortOption(sortOption_);
 	});
+	sortStrip->SetRoundCorners();
 	savedata->Add(sortStrip);
 
-	dataBrowser_ = savedata->Add(new SavedataBrowser(savedata_dir, new LayoutParams(FILL_PARENT, FILL_PARENT)));
+	dataBrowser_ = savedata->Add(new SavedataBrowser(savedata_dir, gameID_, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(12, 0))));
 	dataBrowser_->SetSortOption(sortOption_);
 	if (!searchFilter_.empty())
 		dataBrowser_->SetSearchFilter(searchFilter_);
@@ -630,6 +755,8 @@ void SavedataScreen::CreateSavestateTab(UI::ViewGroup *savestate) {
 	using namespace UI;
 	Path savestate_dir = GetSysDirectory(DIRECTORY_SAVESTATE);
 
+	savestate->Add(new Spacer(12.0f));
+
 	ChoiceStrip *sortStrip = new ChoiceStrip(ORIENT_HORIZONTAL, new LinearLayoutParams(0.0f, UI::Gravity::G_CENTER));
 	sortStrip->AddChoice(sa->T("Filename"));
 	sortStrip->AddChoice(sa->T("Size"));
@@ -639,13 +766,44 @@ void SavedataScreen::CreateSavestateTab(UI::ViewGroup *savestate) {
 		sortOption_ = SavedataSortOption(e.a);
 		stateBrowser_->SetSortOption(sortOption_);
 	});
+	sortStrip->SetRoundCorners();
 	savestate->Add(sortStrip);
 
-	stateBrowser_ = savestate->Add(new SavedataBrowser(savestate_dir));
+	stateBrowser_ = savestate->Add(new SavedataBrowser(savestate_dir, gameID_, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(12, 0))));
 	stateBrowser_->SetSortOption(sortOption_);
 	if (!searchFilter_.empty())
 		stateBrowser_->SetSearchFilter(searchFilter_);
 	stateBrowser_->OnChoice.Handle(this, &SavedataScreen::OnSavedataButtonClick);
+}
+
+bool SavedataScreen::LookUpGame() {
+	gameID_.clear();
+	if (gamePath_.empty()) {
+		return true;
+	}
+	std::shared_ptr<GameInfo> ginfo = g_gameInfoCache->GetInfo(nullptr, gamePath_, GameInfoFlags::PARAM_SFO);
+	if (!ginfo->Ready(GameInfoFlags::PARAM_SFO)) {
+		gameLookupPending_ = true;
+		return false;
+	}
+	gameLookupPending_ = false;
+	// Same rule as GetSaveDataDirectories(), or every folder would match.
+	if (ginfo->id.size() < 5) {
+		return true;
+	}
+	gameID_ = ginfo->id;
+	return true;
+}
+
+void SavedataScreen::PreCreateViews() {
+	LookUpGame();
+}
+
+void SavedataScreen::update() {
+	UITabbedBaseDialogScreen::update();
+	if (gameLookupPending_ && LookUpGame()) {
+		RecreateViews();
+	}
 }
 
 void SavedataScreen::CreateTabs() {
@@ -665,8 +823,9 @@ void SavedataScreen::CreateExtraButtons(UI::ViewGroup *verticalLayout, int margi
 	using namespace UI;
 	if (System_GetPropertyBool(SYSPROP_HAS_TEXT_INPUT_DIALOG)) {
 		auto di = GetI18NCategory(I18NCat::DIALOG);
-		verticalLayout->Add(new Choice(di->T("Search"), ImageID("I_SEARCH"), new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 0.0f, Margins(0, 0, margins, margins))))
-			->OnClick.Handle<SavedataScreen>(this, &SavedataScreen::OnSearch);
+		Choice *searchButton = verticalLayout->Add(new Choice(di->T("Search"), ImageID("I_SEARCH"), new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 0.0f, Margins(0, 0, margins, margins))));
+		searchButton->OnClick.Handle<SavedataScreen>(this, &SavedataScreen::OnSearch);
+		searchButton->SetRoundCorners();
 	}
 }
 
@@ -688,7 +847,7 @@ void SavedataScreen::OnSavedataButtonClick(UI::EventParams &e) {
 
 	// Sanitize the title.
 	std::string title = SanitizeString(ginfo->GetTitle(), StringRestriction::NoLineBreaksOrSpecials, 0, 200);
-	SavedataPopupScreen *popupScreen = new SavedataPopupScreen(gamePath_, Path(e.s), title);
+	SavedataPopupScreen *popupScreen = new SavedataPopupScreen(gamePath_, Path(e.s), false, title);
 	if (e.v) {
 		popupScreen->SetPopupOrigin(e.v);
 	}

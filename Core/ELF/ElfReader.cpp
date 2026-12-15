@@ -15,6 +15,9 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <algorithm>
+#include <cstring>
+
 #include "Common/StringUtils.h"
 #include "Common/Data/Text/Demangle.h"
 #include "Common/File/DirListing.h"
@@ -31,22 +34,28 @@
 #include "Core/HLE/sceKernelMemory.h"
 #include "Core/HLE/sceKernelModule.h"
 
+BlockAllocator *g_elfAllocatorOverride = nullptr;
+
 const char *ElfReader::GetSectionName(int section) const {
 	if (sections[section].sh_type == SHT_NULL)
 		return nullptr;
 
 	int stringsOffset = GetSectionDataOffset(header->e_shstrndx);
 	int nameOffset = sections[section].sh_name;
-	if (nameOffset < 0 || (size_t)nameOffset + stringsOffset >= size_) {
+	if (nameOffset < 0 || (u64)nameOffset + (u32)stringsOffset >= size_) {
 		ERROR_LOG(Log::Loader, "ELF: Bad name offset %d + %d in section %d (max = %d)", nameOffset, stringsOffset, section, (int)size_);
 		return nullptr;
 	}
 	const char *ptr = (const char *)GetSectionDataPtr(header->e_shstrndx);
-
-	if (ptr)
-		return ptr + nameOffset;
-	else
+	if (!ptr)
 		return nullptr;
+	// The name has to end before the file does.
+	const size_t maxLen = size_ - ((size_t)nameOffset + stringsOffset);
+	if (strnlen(ptr + nameOffset, maxLen) == maxLen) {
+		ERROR_LOG(Log::Loader, "ELF: Unterminated name in section %d", section);
+		return nullptr;
+	}
+	return ptr + nameOffset;
 }
 
 void addrToHiLo(u32 addr, u16 &hi, s16 &lo)
@@ -63,12 +72,50 @@ void addrToHiLo(u32 addr, u16 &hi, s16 &lo)
 	}
 }
 
+bool ElfReader::ConsumeRelocBudget(u64 bytes) {
+	relocBytesProcessed_ += bytes;
+	if (relocBytesProcessed_ > size_) {
+		ERROR_LOG_REPORT(Log::Loader, "ELF: More relocation data than the file holds, ignoring the rest");
+		return false;
+	}
+	return true;
+}
+
 bool ElfReader::LoadRelocations(const Elf32_Rel *rels, int numRelocs) {
+	if (numRelocs <= 0)
+		return true;
+	if (!ConsumeRelocBudget((u64)numRelocs * sizeof(Elf32_Rel)))
+		return false;
+
 	std::vector<u32> relocOps;
 	relocOps.resize(numRelocs);
 
 	DEBUG_LOG(Log::Loader, "Loading %i relocations...", numRelocs);
 	int numErrors = 0;
+
+	// A HI16 pairs with the next relocation that can serve as its LO16, skipping other HI16s.
+	// Whether one can doesn't depend on the HI16, so find them all in one backward pass, rather
+	// than scanning forward from every HI16 (quadratic, with a table of only HI16s).
+	auto isLoCandidate = [&](int t) {
+		int t_type = rels[t].r_info & 0xF;
+		// In MotorStorm: Arctic Edge (US), these are sometimes R_MIPS_16 (instead of LO16.)
+		// It appears the PSP takes any relocation that is not a HI16, but let's play it safe and
+		// skip the others, we've only seen R_MIPS_16.
+		if (t_type != R_MIPS_LO16 && t_type != R_MIPS_16)
+			return false;
+		// The candidate LO16 declares its own segment - use that rather than the HI16's,
+		// which is what the mismatch warning further down is there to detect.
+		int t_readwrite = (rels[t].r_info >> 8) & 0xff;
+		if (!SegmentIsLoaded(t_readwrite))
+			return false;
+		return Memory::IsValidAddress(rels[t].r_offset + segmentVAddr[t_readwrite]);
+	};
+	std::vector<int> nextLo(numRelocs + 1, -1);
+	for (int t = numRelocs - 1; t >= 0; t--) {
+		nextLo[t] = isLoCandidate(t) ? t : nextLo[t + 1];
+	}
+	// Relocations up to here have already been logged as skipped by an earlier HI16.
+	int loggedSkipsUpTo = 0;
 
 	{
 		for (int r = 0; r < numRelocs; r++) {
@@ -76,6 +123,11 @@ bool ElfReader::LoadRelocations(const Elf32_Rel *rels, int numRelocs) {
 			u32 addr = rels[r].r_offset;
 
 			int type = info & 0xf;
+			// R_MIPS_NONE changes nothing, so its address doesn't matter. Ultraman Fighting
+			// Evolution 0 has many at misaligned addresses.
+			if (type == R_MIPS_NONE) {
+				continue;
+			}
 
 			// Often: 0 = code, 1 = data.
 			int readwrite = (info >> 8) & 0xff;
@@ -97,8 +149,8 @@ bool ElfReader::LoadRelocations(const Elf32_Rel *rels, int numRelocs) {
 
 			addr += segmentVAddr[readwrite];
 
-			// It appears that misaligned relocations are allowed.
-			if (((addr & 3) && type != R_MIPS_32) || !Memory::IsValidAddress(addr)) {
+			// It appears that misaligned relocations are allowed. We read and write 4 bytes either way.
+			if (((addr & 3) && type != R_MIPS_32) || !Memory::IsValidRange(addr, 4)) {
 				if (numErrors < 10) {
 					WARN_LOG_REPORT(Log::Loader, "Suspicious address %08x, skipping reloc, type = %d", addr, type);
 				} else if (numErrors == 10) {
@@ -123,12 +175,12 @@ bool ElfReader::LoadRelocations(const Elf32_Rel *rels, int numRelocs) {
 			int relative = (info >> 16) & 0xff;
 
 			// Already logged by the pass above.
-			if (!SegmentIsLoaded(readwrite)) {
+			if (type == R_MIPS_NONE || !SegmentIsLoaded(readwrite)) {
 				continue;
 			}
 
 			addr += segmentVAddr[readwrite];
-			if (((addr & 3) && type != R_MIPS_32) || !Memory::IsValidAddress(addr)) {
+			if (((addr & 3) && type != R_MIPS_32) || !Memory::IsValidRange(addr, 4)) {
 				continue;
 			}
 
@@ -164,31 +216,30 @@ bool ElfReader::LoadRelocations(const Elf32_Rel *rels, int numRelocs) {
 				u32 cur = (op & 0xFFFF) << 16;
 				u16 hi = 0;
 				bool found = false;
-				for (int t = r + 1; t < numRelocs; t++) {
-					int t_type = rels[t].r_info & 0xF;
-					if (t_type == R_MIPS_HI16)
+				const int t = nextLo[r + 1];
+				const int skipEnd = t < 0 ? numRelocs : t;
+				for (int s = std::max(r + 1, loggedSkipsUpTo); s < skipEnd; s++) {
+					int s_type = rels[s].r_info & 0xF;
+					int s_readwrite = (rels[s].r_info >> 8) & 0xff;
+					if (s_type == R_MIPS_HI16 || !SegmentIsLoaded(s_readwrite))
 						continue;
-
-					// The candidate LO16 declares its own segment - use that rather than the HI16's,
-					// which is what the mismatch warning further down is there to detect.
-					int t_readwrite = (rels[t].r_info >> 8) & 0xff;
-					if (!SegmentIsLoaded(t_readwrite))
-						continue;
-					u32 corrLoAddr = rels[t].r_offset + segmentVAddr[t_readwrite];
-
-					// In MotorStorm: Arctic Edge (US), these are sometimes R_MIPS_16 (instead of LO16.)
-					// It appears the PSP takes any relocation that is not a HI16.
-					if (t_type != R_MIPS_LO16) {
-						if (t_type != R_MIPS_16) {
-							// Let's play it safe for now and skip. We've only seen this type.
-							// These exists in some popular games like Assassin's Creed: Bloodlines and GTA: VCS: (https://report.ppsspp.org/logs/kind/1187)
-							ERROR_LOG_REPORT(Log::Loader, "ELF relocation HI16/%d pair (instead of LO16) at %08x / %08x", t_type, addr, corrLoAddr);
-							continue;
-						} else {
-							WARN_LOG_REPORT(Log::Loader, "ELF relocation HI16/%d(16) pair (instead of LO16) at %08x / %08x", t_type, addr, corrLoAddr);
-						}
+					u32 skippedAddr = rels[s].r_offset + segmentVAddr[s_readwrite];
+					if (s_type != R_MIPS_LO16 && s_type != R_MIPS_16) {
+						// These exists in some popular games like Assassin's Creed: Bloodlines and GTA: VCS: (https://report.ppsspp.org/logs/kind/1187)
+						ERROR_LOG_REPORT(Log::Loader, "ELF relocation HI16/%d pair (instead of LO16) at %08x / %08x", s_type, addr, skippedAddr);
+					} else {
+						ERROR_LOG(Log::Loader, "Bad corrLoAddr %08x", skippedAddr);
 					}
-
+				}
+				loggedSkipsUpTo = std::max(loggedSkipsUpTo, skipEnd);
+				if (t >= 0) {
+					int t_type = rels[t].r_info & 0xF;
+					int t_readwrite = (rels[t].r_info >> 8) & 0xff;
+					u32 corrLoAddr = rels[t].r_offset + segmentVAddr[t_readwrite];
+					if (t_type == R_MIPS_16 && log) {
+						// Common in commercial games, and handled by isLoCandidate.
+						DEBUG_LOG(Log::Loader, "ELF relocation HI16/R_MIPS_16 pair (instead of LO16) at %08x / %08x", addr, corrLoAddr);
+					}
 					// Should have matching index and segment info, according to llvm, which makes sense.
 					if ((rels[t].r_info >> 8) != (rels[r].r_info >> 8)) {
 						WARN_LOG_REPORT(Log::Loader, "ELF relocation HI16/LO16 with mismatching r_info lo=%08x, hi=%08x", rels[t].r_info, rels[r].r_info);
@@ -196,16 +247,11 @@ bool ElfReader::LoadRelocations(const Elf32_Rel *rels, int numRelocs) {
 					if (log) {
 						DEBUG_LOG(Log::Loader, "Corresponding lo found at %08x", corrLoAddr);
 					}
-					if (Memory::IsValidAddress(corrLoAddr)) {
-						s16 lo = (s16)relocOps[t];
-						cur += lo;
-						cur += relocateTo;
-						addrToHiLo(cur, hi, lo);
-						found = true;
-						break;
-					} else {
-						ERROR_LOG(Log::Loader, "Bad corrLoAddr %08x", corrLoAddr);
-					}
+					s16 lo = (s16)relocOps[t];
+					cur += lo;
+					cur += relocateTo;
+					addrToHiLo(cur, hi, lo);
+					found = true;
 				}
 				if (found) {
 					op = (op & 0xFFFF0000) | hi;
@@ -285,10 +331,12 @@ void ElfReader::LoadRelocations2(int rel_seg)
 		return;
 	}
 	// GetSegmentPtr only vouches for where the segment starts - p_filesz comes from the file too.
-	if ((size_t)ph->p_offset + ph->p_filesz > size_) {
+	if ((u64)ph->p_offset + ph->p_filesz > size_) {
 		ERROR_LOG_REPORT(Log::Loader, "Rel2 segment extends past the end of the file");
 		return;
 	}
+	if (!ConsumeRelocBudget(ph->p_filesz))
+		return;
 	end = buf+ph->p_filesz;
 
 	// Everything below reads forward from buf, so check there's something there each time. All of
@@ -310,6 +358,12 @@ void ElfReader::LoadRelocations2(int rel_seg)
 	seg_bits = 1;
 	while((1<<seg_bits)<rel_seg)
 		seg_bits += 1;
+
+	// The three fields are packed into 16-bit commands, and the shifts below assume they fit.
+	if (flag_bits + seg_bits + type_bits > 16) {
+		ERROR_LOG_REPORT(Log::Loader, "Rel2: bad field sizes %d/%d/%d", flag_bits, seg_bits, type_bits);
+		return;
+	}
 
 	buf += 4;
 
@@ -353,7 +407,7 @@ void ElfReader::LoadRelocations2(int rel_seg)
 		flag = ( cmd<<(16-flag_bits))&0xffff;
 		flag = (flag>>(16-flag_bits))&0xffff;
 		if (flag >= flag_table_size) {
-			ERROR_LOG_REPORT(Log::Loader, "Rel2: flag %d out of range (table has %d)", flag, flag_table_size);
+			ERROR_LOG(Log::Loader, "Rel2: flag %d out of range (table has %d)", flag, flag_table_size);
 			return;
 		}
 		flag = flag_table[flag];
@@ -364,7 +418,7 @@ void ElfReader::LoadRelocations2(int rel_seg)
 		type = ( cmd<<(16-type_bits-seg_bits-flag_bits))&0xffff;
 		type = (type>>(16-type_bits))&0xffff;
 		if (type >= type_table_size) {
-			ERROR_LOG_REPORT(Log::Loader, "Rel2: type %d out of range (table has %d)", type, type_table_size);
+			ERROR_LOG(Log::Loader, "Rel2: type %d out of range (table has %d)", type, type_table_size);
 			return;
 		}
 		type = type_table[type];
@@ -379,21 +433,21 @@ void ElfReader::LoadRelocations2(int rel_seg)
 				rel_base = buf[0] | (buf[1]<<8) | (buf[2]<<16) | (buf[3]<<24);
 				buf += 4;
 			}else{
-				ERROR_LOG_REPORT(Log::Loader, "Rel2: invalid size flag! %x", flag);
+				ERROR_LOG(Log::Loader, "Rel2: invalid size flag! %x", flag);
 				rel_base = 0;
 			}
 		}else{
 			addr_seg = seg;
 			if (!SegmentIsLoaded(addr_seg)) {
 				if (!loggedBadSegment) {
-					ERROR_LOG_REPORT(Log::Loader, "Rel2: relocating against segment %d, which we didn't load", addr_seg);
+					ERROR_LOG(Log::Loader, "Rel2: relocating against segment %d, which we didn't load", addr_seg);
 					loggedBadSegment = true;
 				}
 				continue;
 			}
 			relocate_to = segmentVAddr[addr_seg];
 			if (!Memory::IsValidAddress(relocate_to)) {
-				ERROR_LOG_REPORT(Log::Loader, "ELF: Bad address to relocate to: %08x (segment %d)", relocate_to, addr_seg);
+				ERROR_LOG(Log::Loader, "ELF: Bad address to relocate to: %08x (segment %d)", relocate_to, addr_seg);
 				continue;
 			}
 
@@ -423,21 +477,23 @@ void ElfReader::LoadRelocations2(int rel_seg)
 				rel_base = buf[0] | (buf[1]<<8) | (buf[2]<<16) | (buf[3]<<24);
 				buf += 4;
 			}else{
-				ERROR_LOG_REPORT(Log::Loader, "Rel2: invalid relocat size flag! %x", flag);
+				ERROR_LOG(Log::Loader, "Rel2: invalid relocat size flag! %x", flag);
 			}
 
 			// seg is seg_bits wide, so it can name more segments than the file actually has - and
 			// naming one we didn't load leaves nothing to write to.
 			if (!SegmentIsLoaded(off_seg)) {
 				if (!loggedBadSegment) {
-					ERROR_LOG_REPORT(Log::Loader, "Rel2: bad or unloaded offset segment %d", off_seg);
+					ERROR_LOG(Log::Loader, "Rel2: bad or unloaded offset segment %d", off_seg);
 					loggedBadSegment = true;
 				}
 				continue;
 			}
 			rel_offset = rel_base+segmentVAddr[off_seg];
-			if (!Memory::IsValidAddress(rel_offset)) {
-				ERROR_LOG_REPORT(Log::Loader, "ELF: Bad rel_offset: %08x", rel_offset);
+
+			// We didn't check alignment here before, but it has to be right to do so.
+			if (!Memory::IsValid4AlignedAddress(rel_offset)) {
+				ERROR_LOG(Log::Loader, "ELF: Bad rel_offset: %08x", rel_offset);
 				continue;
 			}
 
@@ -459,10 +515,10 @@ void ElfReader::LoadRelocations2(int rel_seg)
 					lo16 |= 0xffff0000;
 				buf += 2;
 			}else{
-				ERROR_LOG_REPORT(Log::Loader, "Rel2: invalid lo16 type! %x", flag);
+				ERROR_LOG(Log::Loader, "Rel2: invalid lo16 type! %x", flag);
 			}
 
-			op = Memory::Read_Instruction(rel_offset, true).encoding;
+			op = Memory::Read_Instruction(rel_offset).encoding;
 			const u32 origOp = op;
 			VERBOSE_LOG(Log::Loader, "Rel2: %5d: CMD=0x%04X flag=%x type=%d off_seg=%d offset=%08x addr_seg=%d op=%08x", rcount, cmd, flag, type, off_seg, rel_base, addr_seg, op);
 
@@ -496,7 +552,7 @@ void ElfReader::LoadRelocations2(int rel_seg)
 				op = (op&0xffff0000) | (((op&0xffff)+relocate_to)&0xffff);
 				break;
 			default:
-				ERROR_LOG_REPORT(Log::Loader, "Rel2: unexpected relocation type! %x", type);
+				ERROR_LOG(Log::Loader, "Rel2: unexpected relocation type! %x", type);
 				break;
 			}
 
@@ -520,13 +576,12 @@ void ElfReader::LoadRelocations2(int rel_seg)
 
 
 int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
-	DEBUG_LOG(Log::Loader,"String section: %i", header->e_shstrndx);
-
 	if (size_ < sizeof(Elf32_Ehdr)) {
 		ERROR_LOG(Log::Loader, "Truncated ELF header, %d bytes", (int)size_);
 		// Probably not the right error code.
 		return SCE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
 	}
+	DEBUG_LOG(Log::Loader,"String section: %i", header->e_shstrndx);
 
 	if (header->e_ident[0] != ELFMAG0 || header->e_ident[1] != ELFMAG1
 		|| header->e_ident[2] != ELFMAG2 || header->e_ident[3] != ELFMAG3)
@@ -544,14 +599,14 @@ int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
 	if (header->e_ident[EI_DATA] != ELFDATA2LSB)
 		return SCE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED;
 
-	const size_t phdrEnd = header->e_phoff + sizeof(Elf32_Phdr) * GetNumSegments();
-	const size_t shdrEnd = header->e_shoff + sizeof(Elf32_Shdr) * GetNumSections();
+	const u64 phdrEnd = (u64)header->e_phoff + sizeof(Elf32_Phdr) * GetNumSegments();
+	const u64 shdrEnd = (u64)header->e_shoff + sizeof(Elf32_Shdr) * GetNumSections();
 	if (size_ < phdrEnd || size_ < shdrEnd) {
 		// Say which table runs off the end and by how much. "Truncated ELF" on its own sends you
 		// looking at the executable, when the usual cause is that we were handed fewer bytes than
 		// the file really has - a short read, or a size clamped somewhere upstream.
 		const char *which = size_ < phdrEnd ? "program header table" : "section header table";
-		const size_t needed = size_ < phdrEnd ? phdrEnd : shdrEnd;
+		const u64 needed = size_ < phdrEnd ? phdrEnd : shdrEnd;
 		loadError_ = StringFromFormat(
 			"Truncated ELF: %s ends at %d but only %d bytes are available (%d short), %d sections, %d segments",
 			which, (int)needed, (int)size_, (int)(needed - size_), GetNumSections(), GetNumSegments());
@@ -575,15 +630,32 @@ int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
 	for (int i = 0; i < GetNumSections(); i++) {
 		const Elf32_Shdr *s = &sections[i];
 		const char *name = GetSectionName(i);
-		if (name && !strcmp(name, ".rodata.sceModuleInfo") && s->sh_offset + sizeof(PspModuleInfo) <= size_) {
+		if (name && !strcmp(name, ".rodata.sceModuleInfo") && (u64)s->sh_offset + sizeof(PspModuleInfo) <= size_) {
 			modInfo = (const PspModuleInfo *)GetPtr(s->sh_offset);
 		}
 	}
-	if (!modInfo && GetNumSegments() >= 1 && (segments[0].p_paddr & 0x7FFFFFFF) + sizeof(PspModuleInfo) <= size_) {
+	if (!modInfo && GetNumSegments() >= 1 && (u64)(segments[0].p_paddr & 0x7FFFFFFF) + sizeof(PspModuleInfo) <= size_) {
 		modInfo = (const PspModuleInfo *)GetPtr(segments[0].p_paddr & 0x7FFFFFFF);
 	}
 
 	bool kernelModule = modInfo ? (modInfo->moduleAttrs & 0x1000) != 0 : false;
+
+	// A PRX cut off where its relocation sections start, like PMDVIS's kcall.prx. On a PSP-1000
+	// (6.61) it loads unrelocated if syslib is its only export library, from user or kernel mode, but
+	// with another library the load never returns and the PSP hangs (pspautotests modules/cutrel and
+	// modules/cutrel/kernel, which leave that case out). Refuse that one instead, with the error
+	// PSPLink's modload gave for PMDVIS's file, so the program can carry on without it.
+	const bool exportsLibraries = modInfo && modInfo->libentend - modInfo->libent > 16;  // One entry is syslib's.
+	if (bRelocate && exportsLibraries) {
+		for (int i = 0; i < GetNumSections(); i++) {
+			const Elf32_Shdr *s = &sections[i];
+			if (s->sh_type == SHT_PSPREL && s->sh_size != 0 && s->sh_offset >= size_) {
+				loadError_ = StringFromFormat("Relocation section %d starts at %d, past the end of the file (%d bytes)", i, (int)s->sh_offset, (int)size_);
+				ERROR_LOG(Log::Loader, "%s", loadError_.c_str());
+				return SCE_KERNEL_ERROR_UNSUPPORTED_PRX_TYPE;
+			}
+		}
+	}
 
 	std::string modName = "ELF";
 	if (modInfo) {
@@ -617,7 +689,7 @@ int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
 
 	// If a load address is specified that's in regular RAM, override kernel module status
 	bool inUser = totalStart >= PSP_GetUserMemoryBase();
-	BlockAllocator &memblock = (kernelModule && !inUser) ? kernelMemory : userMemory;
+	BlockAllocator &memblock = g_elfAllocatorOverride ? *g_elfAllocatorOverride : ((kernelModule && !inUser) ? kernelMemory : userMemory);
 
 	if (!bRelocate)
 	{
@@ -767,14 +839,14 @@ int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
 			{
 				if (!(sections[sectionToModify].sh_flags & SHF_ALLOC))
 				{
-					ERROR_LOG_REPORT(Log::Loader, "Trying to relocate non-loaded section %s", GetSectionName(sectionToModify));
+					INFO_LOG(Log::Loader, "Trying to relocate non-loaded section '%s', skipping. Typically caused by embedded debug info.", GetSectionName(sectionToModify));
 					continue;
 				}
 
 				int numRelocs = s->sh_size / sizeof(Elf32_Rel);
 
 				Elf32_Rel *rels = (Elf32_Rel *)GetSectionDataPtr(i);
-				if (GetSectionDataOffset(i) + sizeof(Elf32_Rel) * numRelocs > size_)
+				if ((u64)GetSectionDataOffset(i) + sizeof(Elf32_Rel) * (u64)numRelocs > size_)
 					rels = nullptr;
 
 				DEBUG_LOG(Log::Loader,"%s: Performing %i relocations on %s : offset = %08x", name, numRelocs, GetSectionName(sectionToModify), sections[i].sh_offset);
@@ -787,31 +859,22 @@ int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
 				WARN_LOG_REPORT(Log::Loader, "sectionToModify = %i - ignoring PSP relocation sector %i", sectionToModify, i);
 			}
 		}
-		else if (s->sh_type == SHT_REL)
-		{
-			DEBUG_LOG(Log::Loader, "Traditional relocation section found.");
-			if (!bRelocate)
-			{
-				DEBUG_LOG(Log::Loader, "Binary is prerelocated. Skipping relocations.");
-			}
-			else
-			{
-				//We have a relocation table!
+		else if (s->sh_type == SHT_REL) {
+			if (!bRelocate) {
+				DEBUG_LOG(Log::Loader, "Binary is prerelocated. Skipping traditional relocations (unsupported anyway).");
+			} else {
+				// We have a relocation table! This is unexpected, or the binary is corrupt. Let's just log and report if it looks
+				// like it should actually be used for real.
 				int sectionToModify = s->sh_info;
-				if (sectionToModify >= 0 && sectionToModify < GetNumSections())
-				{
-					if (!(sections[sectionToModify].sh_flags & SHF_ALLOC))
-					{
+				if (sectionToModify >= 0 && sectionToModify < GetNumSections()) {
+					if (!(sections[sectionToModify].sh_flags & SHF_ALLOC)) {
 						// Generally stuff like debug info. We don't need it.
 						INFO_LOG(Log::Loader, "Skipping relocation of non-loaded section %s", GetSectionName(sectionToModify));
 						continue;
 					}
-				}
-				else
-				{
+				} else if (sectionToModify != -1) {
 					WARN_LOG_REPORT(Log::Loader, "sectionToModify = %i - ignoring relocation sector %i", sectionToModify, i);
 				}
-				ERROR_LOG_REPORT(Log::Loader, "Traditional relocations unsupported.");
 			}
 		}
 	}
@@ -826,7 +889,7 @@ int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
 				int numRelocs = p->p_filesz / sizeof(Elf32_Rel);
 
 				Elf32_Rel *rels = (Elf32_Rel *)GetSegmentPtr(i);
-				if (p->p_offset + p->p_filesz > size_)
+				if ((u64)p->p_offset + p->p_filesz > size_)
 					rels = nullptr;
 				if (!rels || !LoadRelocations(rels, numRelocs)) {
 					ERROR_LOG(Log::Loader, "LoadInto: Relocs failed, trying anyway (2)");
@@ -858,6 +921,10 @@ SectionID ElfReader::GetSectionByName(const char *name, int firstSection) const
 u32 ElfReader::GetTotalTextSize() const {
 	u32 total = 0;
 	for (int i = 0; i < GetNumSections(); ++i) {
+		// The firmware doesn't count newer toolchains' .MIPS.abiflags (modules/selfunload).
+		if (sections[i].sh_type == SHT_MIPS_ABIFLAGS) {
+			continue;
+		}
 		if (!(sections[i].sh_flags & SHF_WRITE) && (sections[i].sh_flags & SHF_ALLOC) && !(sections[i].sh_flags & SHF_STRINGS)) {
 			total += sections[i].sh_size;
 		}
@@ -923,7 +990,7 @@ bool ElfReader::LoadSymbols()
 		u32 symtabOffset = GetSectionDataOffset(sec);
 
 		int numSymbols = sections[sec].sh_size / sizeof(Elf32_Sym);
-		if (!stringBase || !symtab || (size_t)symtabOffset + sections[sec].sh_size > size_) {
+		if (!stringBase || !symtab || (u64)symtabOffset + sections[sec].sh_size > size_) {
 			ERROR_LOG(Log::Loader, "Symbols truncated - ignoring");
 			return false;
 		}
@@ -943,7 +1010,7 @@ bool ElfReader::LoadSymbols()
 			int type = symtab[sym].st_info & 0xF;
 			int sectionIndex = symtab[sym].st_shndx;
 			int value = symtab[sym].st_value;
-			const size_t nameOffset = (size_t)stringOffset + symtab[sym].st_name;
+			const u64 nameOffset = (u64)stringOffset + symtab[sym].st_name;
 			if (nameOffset >= size_)
 				continue;
 			const char *name = stringBase + symtab[sym].st_name;
@@ -1006,7 +1073,7 @@ static bool CompanionElfMatchesModule(const std::string &data, u32 moduleSize, c
 	*why = "no section headers";
 	if (!header->e_shoff || header->e_shentsize < sizeof(Elf32_Shdr))
 		return false;
-	if ((size_t)header->e_shoff + (size_t)header->e_shnum * header->e_shentsize > data.size())
+	if ((u64)header->e_shoff + (u64)header->e_shnum * header->e_shentsize > data.size())
 		return false;
 
 	// Identity check. The companion links at base 0 and covers the same image the module was
@@ -1049,9 +1116,9 @@ static int LoadSymbolsFromCompanion(const std::string &data, u32 moduleBase, u32
 	if (symtab->sh_link >= header->e_shnum || symtab->sh_entsize < sizeof(Elf32_Sym))
 		return 0;
 	const Elf32_Shdr *strtab = section(symtab->sh_link);
-	if ((size_t)symtab->sh_offset + symtab->sh_size > data.size())
+	if ((u64)symtab->sh_offset + symtab->sh_size > data.size())
 		return 0;
-	if ((size_t)strtab->sh_offset + strtab->sh_size > data.size())
+	if ((u64)strtab->sh_offset + strtab->sh_size > data.size())
 		return 0;
 
 	const char *strings = data.data() + strtab->sh_offset;

@@ -26,7 +26,9 @@
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/HLE/sceKernelMemory.h"
 #include "Core/HLE/sceKernelInterrupt.h"
+#include "Core/HLE/sceDisplay.h"
 #include "Core/HLE/sceGe.h"
+#include "Core/HLE/sceCtrl.h"
 #include "Core/HLE/scePower.h"
 #include "Core/Util/PPGeDraw.h"
 #include "Core/MemMapHelpers.h"
@@ -41,7 +43,9 @@
 bool __KernelIsDispatchEnabled();
 
 void GPUCommon::Flush() {
-	drawEngineCommon_->Flush();
+	if (drawEngineCommon_->HasQueuedDraws()) {
+		drawEngineCommon_->Flush();
+	}
 }
 
 GPUCommon::GPUCommon(GraphicsContext *gfxCtx, Draw::DrawContext *draw) :
@@ -57,7 +61,9 @@ GPUCommon::GPUCommon(GraphicsContext *gfxCtx, Draw::DrawContext *draw) :
 	Reinitialize();
 	gstate.Reset();
 	gstate_c.Reset();
-	gpuStats.ResetFrame();
+	// Including the flip count, which framebuffer ages are measured in. Otherwise a frame dump replayed after
+	// another in the same process (headless) renders differently from one replayed alone.
+	gpuStats.Reset();
 
 	PPGeSetDrawContext(draw);
 	ResetMatrices();
@@ -69,11 +75,19 @@ void GPUCommon::BeginHostFrame(const DisplayLayoutConfig &config) {
 	// TODO: Assume config may have changed - maybe move to resize.
 	gstate_c.Dirty(DIRTY_ALL);
 
+	// Holding Screen shows the game's own view (on VR, the flat view). DIRTY_ALL above picks up a change.
+	gstate_c.projectionHacksSuspended = (__CtrlPeekButtons() & CTRL_SCREEN) != 0;
+
 	UpdateCmdInfo();
 
 	UpdateMSAALevel(draw_);
 	CheckConfigChanged(config);
 	CheckDisplayResized();
+	// Skip Buffer Effects only takes effect on a render resize, and not everything that changes it posts one
+	// (turning on Auto FrameSkip clears it).
+	if (framebufferManager_ && framebufferManager_->UseBufferedRendering() == g_Config.bSkipBufferEffects) {
+		renderResized_ = true;
+	}
 	CheckRenderResized(config);
 
 	// After the resizes, which ask for the post shaders to be rebuilt at the new size.
@@ -228,12 +242,15 @@ int GPUCommon::EstimateFillCycles(GEPrimitiveType prim, const void *verts, const
 	for (int i = 0; i + 1 < count; i += 2) {
 		const s16 *p0 = (const s16 *)((const u8 *)verts + stride * conv(i) + posOffset);
 		const s16 *p1 = (const s16 *)((const u8 *)verts + stride * conv(i + 1) + posOffset);
-		const int width = std::abs(p1[0] - p0[0]);
 		const int x0 = std::max(left, (int)std::min(p0[0], p1[0]));
 		const int x1 = std::min(right, (int)std::max(p0[0], p1[0]));
 		const int y0 = std::max(top, (int)std::min(p0[1], p1[1]));
 		const int y1 = std::min(bottom, (int)std::max(p0[1], p1[1]));
 		if (x1 > x0 && y1 > y0) {
+			// The cache sees the part inside the scissor: a full-width sprite drawn once per 64-pixel
+			// scissor strip costs the same as 64-pixel sprites, and pixels outside are free
+			// (blittiming, "sprite480 x8 scissor64"). Tekken 6 draws its movie this way.
+			const int width = x1 - x0;
 			// Measured 144 texels wide falls halfway, so interpolate between 128 and 160.
 			const float wide = std::clamp((width - 128) / 32.0f, 0.0f, 1.0f);
 			ns += (float)((x1 - x0) * (y1 - y0)) * (rate.narrow + wide * (rate.wide - rate.narrow));
@@ -256,8 +273,45 @@ bool GPUCommon::IsVideo(u32 addr) const {
 	return false;
 }
 
-void GPUCommon::NoteVideoRange(u32 addr, u32 size) {
+u32 GPUCommon::VideoBytesFrom(u32 addr) const {
 	addr &= 0x3FFFFFFF;
+	u32 bytes = 0;
+	for (const VideoInfo &info : videos_) {
+		if (addr >= info.addr && addr < info.addr + info.size) {
+			bytes = std::max(bytes, info.addr + info.size - addr);
+		}
+	}
+	return bytes;
+}
+
+u32 GPUCommon::VideoRowBytesFrom(u32 addr, u32 rowBytes) const {
+	addr &= 0x3FFFFFFF;
+	u32 covered = 0;
+	for (const VideoInfo &info : videos_) {
+		// The frames that start in the first row, which strips converted side by side do.
+		if (info.rowBytes != 0 && info.addr >= addr && info.addr < addr + rowBytes) {
+			covered = std::max(covered, info.addr - addr + info.rowBytes);
+		}
+	}
+	return covered;
+}
+
+void GPUCommon::NoteVideoRange(u32 addr, u32 size, u32 rowBytes) {
+	addr &= 0x3FFFFFFF;
+	// A copy that touches or overlaps a copied range extends it. Infected copies each converted
+	// frame into VRAM one row per sceDmacMemcpy, and as separate ranges the texture clamp only saw
+	// the first row (VideoBytesFrom), so every row of the video showed that one.
+	if (rowBytes == 0) {
+		for (VideoInfo &info : videos_) {
+			if (info.rowBytes == 0 && addr <= info.addr + info.size && info.addr <= addr + size) {
+				const u32 end = std::max(info.addr + info.size, addr + size);
+				info.addr = std::min(info.addr, addr);
+				info.size = end - info.addr;
+				info.flips = gpuStats.totals.numFlips;
+				return;
+			}
+		}
+	}
 	// A game blits its video frame every displayed frame while waiting for the next one, so the
 	// same few buffers arrive over and over. Refresh the one we already have rather than stacking
 	// a duplicate per frame - IsVideo() scans this linearly.
@@ -265,10 +319,11 @@ void GPUCommon::NoteVideoRange(u32 addr, u32 size) {
 		if (info.addr == addr) {
 			info.size = size;
 			info.flips = gpuStats.totals.numFlips;
+			info.rowBytes = rowBytes;
 			return;
 		}
 	}
-	videos_.push_back({ addr, size, gpuStats.totals.numFlips });
+	videos_.push_back({ addr, size, gpuStats.totals.numFlips, rowBytes });
 }
 
 // So the list doesn't grow unboundedly, and a buffer reused for something else once the movie is
@@ -488,6 +543,13 @@ bool GPUCommon::GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits) {
 
 void GPUCommon::ResetMatrices() {
 	// This means we restored a context, so update the visible matrix data.
+	CopyMatricesToVisible();
+
+	// Assume all the matrices changed, so dirty things related to them.
+	gstate_c.Dirty(DIRTY_WORLDMATRIX | DIRTY_VIEWMATRIX | DIRTY_PROJMATRIX | DIRTY_TEXMATRIX | DIRTY_FRAGMENTSHADER_STATE);
+}
+
+void GPUCommon::CopyMatricesToVisible() {
 	for (size_t i = 0; i < ARRAY_SIZE(gstate.boneMatrix); ++i)
 		matrixVisible.bone[i] = toFloat24(gstate.boneMatrix[i]);
 	for (size_t i = 0; i < ARRAY_SIZE(gstate.worldMatrix); ++i)
@@ -498,9 +560,6 @@ void GPUCommon::ResetMatrices() {
 		matrixVisible.proj[i] = toFloat24(gstate.projMatrix[i]);
 	for (size_t i = 0; i < ARRAY_SIZE(gstate.tgenMatrix); ++i)
 		matrixVisible.tgen[i] = toFloat24(gstate.tgenMatrix[i]);
-
-	// Assume all the matrices changed, so dirty things related to them.
-	gstate_c.Dirty(DIRTY_WORLDMATRIX | DIRTY_VIEWMATRIX | DIRTY_PROJMATRIX | DIRTY_TEXMATRIX | DIRTY_FRAGMENTSHADER_STATE);
 }
 
 u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList) {
@@ -511,7 +570,7 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 	// Check alignment
 	// TODO Check the context and stack alignement too
 	if (((listpc | stall) & 3) != 0 || !Memory::IsValidAddress(listpc)) {
-		ERROR_LOG_REPORT(Log::G3D, "sceGeListEnqueue: invalid address %08x", listpc);
+		ERROR_LOG(Log::G3D, "sceGeListEnqueue: invalid address %08x", listpc);
 		return SCE_KERNEL_ERROR_INVALID_POINTER;
 	}
 
@@ -565,7 +624,7 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 		}
 	}
 	if (id < 0) {
-		ERROR_LOG_REPORT(Log::G3D, "No DL ID available to enqueue");
+		ERROR_LOG_REPORT_ONCE(dlidnotavailable, Log::G3D, "No DL ID available to enqueue");
 		for (int i : dlQueue) {
 			DisplayList &dl = dls[i];
 			DEBUG_LOG(Log::G3D, "DisplayList %d status %d pc %08x stall %08x", i, dl.state, dl.pc, dl.stall);
@@ -590,7 +649,8 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 	dl.bboxResult = false;
 	dl.stackAddr = stackAddr;
 
-	if (args.IsValid() && args->context.IsValid())
+	// The whole 512-word context is saved and restored there, not just what PSPPointer checks.
+	if (args.IsValid() && args->context.IsValid() && Memory::IsValidRange(args->context.ptr, 512 * 4))
 		dl.context = args->context;
 	else
 		dl.context = 0;
@@ -662,7 +722,8 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 	if (dl.state == PSP_GE_DL_STATE_COMPLETED)
 		return SCE_KERNEL_ERROR_ALREADY;
 
-	dl.stall = newstall & 0x0FFFFFFF;
+	// The GE fetches whole words, and an unaligned stall would never equal the PC.
+	dl.stall = newstall & 0x0FFFFFFC;
 
 	gpuStats.perFrame.numUpdateStall++;
 
@@ -746,30 +807,23 @@ u32 GPUCommon::Break(int mode) {
 		return -1;
 	}
 
-	if (currentList->state == PSP_GE_DL_STATE_PAUSED)
-	{
-		if (sceKernelGetCompiledSdkVersion() > 0x02000010)
-		{
-			if (currentList->signal == PSP_GE_SIGNAL_HANDLER_PAUSE)
-			{
-				ERROR_LOG_REPORT(Log::G3D, "sceGeBreak: can't break signal-pausing list");
-			}
-			else
+	if (currentList->state == PSP_GE_DL_STATE_PAUSED) {
+		if (sceKernelGetCompiledSdkVersion() > 0x02000010) {
+			if (currentList->signal == PSP_GE_SIGNAL_HANDLER_PAUSE) {
+				ERROR_LOG_REPORT_ONCE(signalpause, Log::G3D, "sceGeBreak: can't break signal-pausing list");
+			} else {
 				return SCE_KERNEL_ERROR_ALREADY;
+			}
 		}
 		return SCE_KERNEL_ERROR_BUSY;
 	}
 
-	if (currentList->state == PSP_GE_DL_STATE_QUEUED)
+	if (currentList->state == PSP_GE_DL_STATE_QUEUED) 
 	{
 		currentList->state = PSP_GE_DL_STATE_PAUSED;
 		return currentList->id;
 	}
 
-	// TODO Save BASE
-	// TODO Adjust pc to be just before SIGNAL/END
-
-	// TODO: Is this right?
 	if (currentList->signal == PSP_GE_SIGNAL_SYNC)
 		currentList->pc += 8;
 
@@ -841,6 +895,12 @@ bool GPUCommon::SlowRunLoop(DisplayList &list) {
 	return true;
 }
 
+// How many commands can run from pc: up to the stall, and never past the end of memory.
+static int ListDowncount(u32 pc, u32 stall) {
+	const u32 toStall = stall == 0 ? 0x0FFFFFFF : (stall - pc) / 4;
+	return (int)std::min(toStall, std::min(Memory::MaxSizeAtAddress(pc) / 4, (u32)0x0FFFFFFF));
+}
+
 // The newPC parameter is used for jumps, we don't count cycles between.
 void GPUCommon::UpdatePC(u32 currentPC, u32 newPC) {
 	// Rough estimate, 2 CPU ticks (it's double the clock rate) per GPU instruction.
@@ -850,7 +910,7 @@ void GPUCommon::UpdatePC(u32 currentPC, u32 newPC) {
 
 	// Exit the runloop and recalculate things.  This happens a lot in some games.
 	if (currentList)
-		downcount = currentList->stall == 0 ? 0x0FFFFFFF : (currentList->stall - newPC) / 4;
+		downcount = ListDowncount(newPC, currentList->stall);
 	else
 		downcount = 0;
 }
@@ -954,6 +1014,9 @@ DLResult GPUCommon::ProcessDLQueue() {
 			if (!list.started && list.context.IsValid()) {
 				gstate.Save(list.context);
 			}
+			if (!list.started) {
+				paceListStartTicks_ = startingTicks + cyclesExecuted;
+			}
 			list.started = true;
 
 			gstate_c.offsetAddr = list.offsetAddr;
@@ -969,7 +1032,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 
 			cycleLastPC = list.pc;
 			cyclesExecuted += 60;
-			downcount = list.stall == 0 ? 0x0FFFFFFF : (list.stall - list.pc) / 4;
+			downcount = ListDowncount(list.pc, list.stall);
 			list.state = PSP_GE_DL_STATE_RUNNING;
 			list.interrupted = false;
 
@@ -982,7 +1045,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 			resumingFromDebugBreak_ = false;
 			// The bottom part of the gpuState loop below, that wasn't executed
 			// when we bailed.
-			downcount = list.stall == 0 ? 0x0FFFFFFF : (list.stall - list.pc) / 4;
+			downcount = ListDowncount(list.pc, list.stall);
 			if (gpuState == GPUSTATE_STALL && list.pc != list.stall) {
 				// Unstalled (Can this happen?)
 				gpuState = GPUSTATE_RUNNING;
@@ -996,6 +1059,11 @@ DLResult GPUCommon::ProcessDLQueue() {
 			if (list.pc == list.stall) {
 				gpuState = GPUSTATE_STALL;
 				downcount = 0;
+			} else if (downcount == 0 && !Memory::IsValidAddress(list.pc)) {
+				// Ran (or jumped) off the end of memory. There's nothing more to run.
+				ERROR_LOG(Log::G3D, "Display list %d ran off the end of memory at %08x", listIndex, list.pc);
+				gpuState = GPUSTATE_ERROR;
+				break;
 			}
 
 			if (useFastRunLoop) {
@@ -1014,7 +1082,7 @@ DLResult GPUCommon::ProcessDLQueue() {
 				}
 			}
 
-			downcount = list.stall == 0 ? 0x0FFFFFFF : (list.stall - list.pc) / 4;
+			downcount = ListDowncount(list.pc, list.stall);
 			if (gpuState == GPUSTATE_STALL && list.pc != list.stall) {
 				// Unstalled (Can this happen?)
 				gpuState = GPUSTATE_RUNNING;
@@ -1135,8 +1203,6 @@ void GPUCommon::Execute_BJump(u32 op, u32 diff) {
 }
 
 void GPUCommon::Execute_Call(u32 op, u32 diff) {
-	PROFILE_THIS_SCOPE("gpu_call");
-
 	const u32 target = gstate_c.getRelativeAddress(op & 0x00FFFFFC);
 	if (!Memory::IsValidAddress(target)) {
 		ERROR_LOG(Log::G3D, "CALL to illegal address %08x - ignoring! data=%06x", target, op & 0x00FFFFFF);
@@ -1152,6 +1218,13 @@ void GPUCommon::Execute_Call(u32 op, u32 diff) {
 void GPUCommon::DoExecuteCall(u32 target) {
 	// Local variable for better codegen
 	DisplayList *currentList = this->currentList;
+
+	// Soul Calibur: Broken Destiny reaches its lighting setup for weapon trails with a third CALL, so
+	// on hardware they stay unlit and take their color from the vertices (#7395).
+	if (currentList->HardwareCallDepth() >= 2) {
+		DEBUG_LOG(Log::G3D, "CALL to %08x: skipped, already two levels deep", target);
+		return;
+	}
 
 	// Bone matrix optimization - many games will CALL a bone matrix (!).
 	// We don't optimize during recording or debugging - so the matrix data gets recorded.
@@ -1175,7 +1248,8 @@ void GPUCommon::DoExecuteCall(u32 target) {
 		auto &stackEntry = currentList->stack[currentList->stackptr++];
 		stackEntry.pc = currentList->pc + 4;
 		stackEntry.offsetAddr = gstate_c.offsetAddr;
-		// The base address is NOT saved/restored for a regular call.
+		// The base address is NOT saved/restored for a regular call, and 0 marks it as one.
+		stackEntry.baseAddr = 0;
 		UpdatePC(currentList->pc, target - 4);
 		currentList->pc = target - 4;	// pc will be increased after we return, counteract that
 	}
@@ -1195,7 +1269,7 @@ void GPUCommon::Execute_Ret(u32 op, u32 diff) {
 		currentList->pc = target - 4;
 #ifdef _DEBUG
 		if (!Memory::IsValidAddress(currentList->pc)) {
-			ERROR_LOG_REPORT(Log::G3D, "Invalid DL PC %08x on return", currentList->pc);
+			ERROR_LOG(Log::G3D, "Invalid DL PC %08x on return", currentList->pc);
 			UpdateState(GPUSTATE_ERROR);
 		}
 #endif
@@ -1204,11 +1278,11 @@ void GPUCommon::Execute_Ret(u32 op, u32 diff) {
 
 void GPUCommon::Execute_End(u32 op, u32 diff) {
 	if (flushOnParams_) {
-		drawEngineCommon_->FlushQueuedDepth();
+		drawEngineCommon_->SubmitQueuedDepth();
 		Flush();
 	}
 
-	const u32 prev = Memory::ReadUnchecked_U32(currentList->pc - 4);
+	const u32 prev = Memory::IsValidAddress(currentList->pc - 4) ? Memory::ReadUnchecked_U32(currentList->pc - 4) : 0;
 	UpdatePC(currentList->pc, currentList->pc);
 	// Count in a few extra cycles on END.
 	cyclesExecuted += 60;
@@ -1276,7 +1350,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 					}
 
 					if (!Memory::IsValidAddress(target)) {
-						ERROR_LOG_REPORT(Log::G3D, "Signal with Jump (%s): bad address. signal/end: %04x %04x", targetType, signal, enddata);
+						ERROR_LOG(Log::G3D, "Signal with Jump (%s): bad address. signal/end: %04x %04x", targetType, signal, enddata);
 						UpdateState(GPUSTATE_ERROR);
 					} else {
 						UpdatePC(currentList->pc, target);
@@ -1303,16 +1377,16 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 					}
 
 					if (currentList->stackptr == ARRAY_SIZE(currentList->stack)) {
-						ERROR_LOG_REPORT(Log::G3D, "Signal with Call (%s): stack full. signal/end: %04x %04x", targetType, signal, enddata);
+						ERROR_LOG(Log::G3D, "Signal with Call (%s): stack full. signal/end: %04x %04x", targetType, signal, enddata);
 					} else if (!Memory::IsValidAddress(target)) {
-						ERROR_LOG_REPORT(Log::G3D, "Signal with Call (%s): bad address. signal/end: %04x %04x", targetType, signal, enddata);
+						ERROR_LOG(Log::G3D, "Signal with Call (%s): bad address. signal/end: %04x %04x", targetType, signal, enddata);
 						UpdateState(GPUSTATE_ERROR);
 					} else {
 						// TODO: This might save/restore other state...
 						auto &stackEntry = currentList->stack[currentList->stackptr++];
 						stackEntry.pc = currentList->pc;
 						stackEntry.offsetAddr = gstate_c.offsetAddr;
-						stackEntry.baseAddr = gstate.base;
+						stackEntry.baseAddr = gstate.base | (GE_CMD_BASE << 24);
 						UpdatePC(currentList->pc, target);
 						currentList->pc = target;
 						DEBUG_LOG(Log::G3D, "Signal with Call (%s). signal/end: %04x %04x", targetType, signal, enddata);
@@ -1324,7 +1398,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 					trigger = false;
 					currentList->signal = behaviour;
 					if (currentList->stackptr == 0) {
-						ERROR_LOG_REPORT(Log::G3D, "Signal with Return: stack empty. signal/end: %04x %04x", signal, enddata);
+						ERROR_LOG(Log::G3D, "Signal with Return: stack empty. signal/end: %04x %04x", signal, enddata);
 					} else {
 						// TODO: This might save/restore other state...
 						auto &stackEntry = currentList->stack[--currentList->stackptr];
@@ -1337,7 +1411,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 				}
 				break;
 			default:
-				ERROR_LOG_REPORT(Log::G3D, "UNKNOWN Signal UNIMPLEMENTED %i ! signal/end: %04x %04x", behaviour, signal, enddata);
+				ERROR_LOG(Log::G3D, "UNKNOWN Signal UNIMPLEMENTED %i ! signal/end: %04x %04x", behaviour, signal, enddata);
 				break;
 			}
 			// TODO: Technically, jump/call/ret should generate an interrupt, but before the pc change maybe?
@@ -1370,6 +1444,14 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
 			FlushImm();
 			currentList->subIntrToken = prev & 0xFFFF;
 			UpdateState(GPUSTATE_DONE);
+
+			if (__DisplayLimitTo30FPS()) {
+				// Make the GE look slow enough that the frame misses the next vblank. Games that drop
+				// to 30fps when they can't make 60 then do. Everything that follows (interrupt, list
+				// and draw sync, busy time) is timed from here.
+				const u64 doneTicks = startingTicks + cyclesExecuted;
+				cyclesExecuted += (int)(__DisplayPaceFrameEnd(paceListStartTicks_, doneTicks) - doneTicks);
+			}
 
 			if (currentList->interruptsEnabled && __GeTriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
 				// The context is restored once the finish callback has run, which gets to see the state
@@ -1428,8 +1510,8 @@ void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
 	const VertexDecoder *dec = drawEngineCommon_->GetVertexDecoder(vertType);
 	int bytesRead = (useInds ? 1 : dec->VertexSize()) * count;
 
-	if (!Memory::IsValidRange(gstate_c.vertexAddr, bytesRead)) {
-		ERROR_LOG_REPORT_ONCE(boundingbox, Log::G3D, "Bad bounding box data: %06x", count);
+	if (!Memory::IsValidRange(gstate_c.vertexAddr, bytesRead) || IsMisalignedFloatVertexData(gstate_c.vertexAddr, vertType)) {
+		ERROR_LOG(Log::G3D, "Bad bounding box data: %06x", count);
 		// Data seems invalid. Let's assume the box test passed.
 		currentList->bboxResult = true;
 		return;
@@ -1438,9 +1520,8 @@ void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
 
 	const void *inds = nullptr;
 	if (useInds) {
-		const int indexSizeShift = ((vertType & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT) - 1;
-		if (!Memory::IsValidRange(gstate_c.indexAddr, count << indexSizeShift)) {
-			ERROR_LOG_REPORT_ONCE(boundingboxInds, Log::G3D, "Invalid inds in bounding box check");
+		if (!IsValidDrawRange(gstate_c.vertexAddr, gstate_c.indexAddr, count, vertType, dec->VertexSize())) {
+			ERROR_LOG(Log::G3D, "Invalid inds in bounding box check");
 			currentList->bboxResult = true;
 			return;
 		}
@@ -1474,7 +1555,7 @@ void GPUCommon::Execute_ImmVertexAlphaPrim(u32 op, u32 diff) {
 	if (immCount_ >= MAX_IMMBUFFER_SIZE) {
 		// Only print once for each overrun.
 		if (immCount_ == MAX_IMMBUFFER_SIZE) {
-			ERROR_LOG_REPORT_ONCE(exceed_imm_buffer, Log::G3D, "Exceeded immediate draw buffer size. gstate.imm_ap=%06x , prim=%d", gstate.imm_ap & 0xFFFFFF, (int)immPrim_);
+			ERROR_LOG(Log::G3D, "Exceeded immediate draw buffer size. gstate.imm_ap=%06x , prim=%d", gstate.imm_ap & 0xFFFFFF, (int)immPrim_);
 		}
 		if (immCount_ < 0x7fffffff)  // Paranoia :)
 			immCount_++;
@@ -1521,7 +1602,7 @@ void GPUCommon::Execute_ImmVertexAlphaPrim(u32 op, u32 diff) {
 		if (immCount_ == flushPrimCount[immPrim_ & 7])
 			FlushImm();
 	} else {
-		ERROR_LOG_REPORT_ONCE(imm_draw_prim, Log::G3D, "Immediate draw: Unexpected primitive %d at count %d", prim, immCount_);
+		ERROR_LOG(Log::G3D, "Immediate draw: Unexpected primitive %d at count %d", prim, immCount_);
 	}
 }
 
@@ -1543,6 +1624,7 @@ void GPUCommon::FlushImm() {
 	}
 
 	SetDrawType(DRAW_PRIM, immPrim_);
+	gstate_c.framebufFormat = gstate.FrameBufFormat();
 
 	VirtualFramebuffer *vfb = nullptr;
 	if (framebufferManager_) {
@@ -1551,6 +1633,8 @@ void GPUCommon::FlushImm() {
 	}
 	if (vfb) {
 		CheckDepthUsage(vfb);
+		framebufferManager_->RebuildStencilIfPending(vfb);
+		framebufferManager_->CheckMaskCopy(vfb);
 	}
 
 	bool antialias = (immFlags_ & GE_IMM_ANTIALIAS) != 0;
@@ -1620,6 +1704,269 @@ void GPUCommon::FastLoadBoneMatrix(u32 target) {
 	}
 }
 
+void GPUCommon::Execute_WorldMtxNum(u32 op, u32 diff) {
+	if (!currentList) {
+		gstate.worldmtxnum = (GE_CMD_WORLDMATRIXNUMBER << 24) | (op & 0xF);
+		return;
+	}
+
+	// This is almost always followed by GE_CMD_WORLDMATRIXDATA.
+	const u32_le *src = (const u32_le *)Memory::GetPointerUnchecked(currentList->pc + 4);
+	u32 *dst = (u32 *)(gstate.worldMatrix + (op & 0xF));
+	const int end = 12 - (op & 0xF);
+	int i = 0;
+
+	// We must record the individual data commands while debugRecording_.
+	bool fastLoad = !debugRecording_ && end > 0;
+	// Stalling in the middle of a matrix would be stupid, I doubt this check is necessary.
+	if ((currentList->pc < currentList->stall && currentList->pc + end * 4 >= currentList->stall) || !Memory::IsValidRange(currentList->pc + 4, end * 4)) {
+		fastLoad = false;
+	}
+
+	if (fastLoad) {
+		while ((src[i] >> 24) == GE_CMD_WORLDMATRIXDATA) {
+			const u32 newVal = src[i] << 8;
+			if (dst[i] != newVal) {
+				Flush();
+				dst[i] = newVal;
+				gstate_c.Dirty(DIRTY_WORLDMATRIX | DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
+			}
+			if (++i >= end) {
+				break;
+			}
+		}
+	}
+
+	const int count = i;
+	gstate.worldmtxnum = (GE_CMD_WORLDMATRIXNUMBER << 24) | ((op & 0xF) + count);
+
+	// Skip over the loaded data, it's done now.
+	currentList->pc += count * 4;
+	UpdatePC(currentList->pc, currentList->pc);
+}
+
+void GPUCommon::Execute_WorldMtxData(u32 op, u32 diff) {
+	// Note: it's uncommon to get here now, see above.
+	int num = gstate.worldmtxnum & 0x00FFFFFF;
+	u32 newVal = op << 8;
+	if (num < 12 && newVal != ((const u32 *)gstate.worldMatrix)[num]) {
+		Flush();
+		((u32 *)gstate.worldMatrix)[num] = newVal;
+		gstate_c.Dirty(DIRTY_WORLDMATRIX | DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
+	}
+	num++;
+	gstate.worldmtxnum = (GE_CMD_WORLDMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
+	gstate.worldmtxdata = GE_CMD_WORLDMATRIXDATA << 24;
+}
+
+void GPUCommon::Execute_ViewMtxNum(u32 op, u32 diff) {
+	if (!currentList) {
+		gstate.viewmtxnum = (GE_CMD_VIEWMATRIXNUMBER << 24) | (op & 0xF);
+		return;
+	}
+
+	// This is almost always followed by GE_CMD_VIEWMATRIXDATA.
+	const u32_le *src = (const u32_le *)Memory::GetPointerUnchecked(currentList->pc + 4);
+	u32 *dst = (u32 *)(gstate.viewMatrix + (op & 0xF));
+	const int end = 12 - (op & 0xF);
+	int i = 0;
+
+	bool fastLoad = !debugRecording_ && end > 0;
+	if ((currentList->pc < currentList->stall && currentList->pc + end * 4 >= currentList->stall) || !Memory::IsValidRange(currentList->pc + 4, end * 4)) {
+		fastLoad = false;
+	}
+
+	if (fastLoad) {
+		while ((src[i] >> 24) == GE_CMD_VIEWMATRIXDATA) {
+			const u32 newVal = src[i] << 8;
+			if (dst[i] != newVal) {
+				Flush();
+				dst[i] = newVal;
+				gstate_c.Dirty(DIRTY_VIEWMATRIX | DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX) ;
+			}
+			if (++i >= end) {
+				break;
+			}
+		}
+	}
+
+	const int count = i;
+	gstate.viewmtxnum = (GE_CMD_VIEWMATRIXNUMBER << 24) | ((op & 0xF) + count);
+
+	// Skip over the loaded data, it's done now.
+	currentList->pc += count * 4;
+	UpdatePC(currentList->pc, currentList->pc);
+}
+
+void GPUCommon::Execute_ViewMtxData(u32 op, u32 diff) {
+	// Note: it's uncommon to get here now, see above.
+	int num = gstate.viewmtxnum & 0x00FFFFFF;
+	u32 newVal = op << 8;
+	if (num < 12 && newVal != ((const u32 *)gstate.viewMatrix)[num]) {
+		Flush();
+		((u32 *)gstate.viewMatrix)[num] = newVal;
+		gstate_c.Dirty(DIRTY_VIEWMATRIX | DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
+	}
+	num++;
+	gstate.viewmtxnum = (GE_CMD_VIEWMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
+	gstate.viewmtxdata = GE_CMD_VIEWMATRIXDATA << 24;
+}
+
+void GPUCommon::Execute_ProjMtxNum(u32 op, u32 diff) {
+	if (!currentList) {
+		gstate.projmtxnum = (GE_CMD_PROJMATRIXNUMBER << 24) | (op & 0xF);
+		return;
+	}
+
+	// This is almost always followed by GE_CMD_PROJMATRIXDATA.
+	const u32_le *src = (const u32_le *)Memory::GetPointerUnchecked(currentList->pc + 4);
+	u32 *dst = (u32 *)(gstate.projMatrix + (op & 0xF));
+	const int end = 16 - (op & 0xF);
+	int i = 0;
+
+	bool fastLoad = !debugRecording_;
+	if ((currentList->pc < currentList->stall && currentList->pc + end * 4 >= currentList->stall) || !Memory::IsValidRange(currentList->pc + 4, end * 4)) {
+		fastLoad = false;
+	}
+
+	if (fastLoad) {
+		while ((src[i] >> 24) == GE_CMD_PROJMATRIXDATA) {
+			const u32 newVal = src[i] << 8;
+			if (dst[i] != newVal) {
+				Flush();
+				dst[i] = newVal;
+				gstate_c.Dirty(DIRTY_PROJMATRIX | DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
+			}
+			if (++i >= end) {
+				break;
+			}
+		}
+	}
+
+	const int count = i;
+	gstate.projmtxnum = (GE_CMD_PROJMATRIXNUMBER << 24) | ((op & 0xF) + count);
+
+	// Skip over the loaded data, it's done now.
+	currentList->pc += count * 4;
+	UpdatePC(currentList->pc, currentList->pc);
+}
+
+void GPUCommon::Execute_ProjMtxData(u32 op, u32 diff) {
+	// Note: it's uncommon to get here now, see above.
+	int num = gstate.projmtxnum & 0x00FFFFFF;
+	u32 newVal = op << 8;
+	if (num < 16 && newVal != ((const u32 *)gstate.projMatrix)[num]) {
+		Flush();
+		((u32 *)gstate.projMatrix)[num] = newVal;
+		gstate_c.Dirty(DIRTY_PROJMATRIX | DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
+	}
+	num++;
+	if (num <= 16)
+		gstate.projmtxnum = (GE_CMD_PROJMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
+	gstate.projmtxdata = GE_CMD_PROJMATRIXDATA << 24;
+}
+
+void GPUCommon::Execute_TgenMtxNum(u32 op, u32 diff) {
+	if (!currentList) {
+		gstate.texmtxnum = (GE_CMD_TGENMATRIXNUMBER << 24) | (op & 0xF);
+		return;
+	}
+
+	// This is almost always followed by GE_CMD_TGENMATRIXDATA.
+	const u32_le *src = (const u32_le *)Memory::GetPointerUnchecked(currentList->pc + 4);
+	u32 *dst = (u32 *)(gstate.tgenMatrix + (op & 0xF));
+	const int end = 12 - (op & 0xF);
+	int i = 0;
+
+	bool fastLoad = !debugRecording_ && end > 0;
+	if ((currentList->pc < currentList->stall && currentList->pc + end * 4 >= currentList->stall) || !Memory::IsValidRange(currentList->pc + 4, end * 4)) {
+		fastLoad = false;
+	}
+
+	if (fastLoad) {
+		while ((src[i] >> 24) == GE_CMD_TGENMATRIXDATA) {
+			const u32 newVal = src[i] << 8;
+			if (dst[i] != newVal) {
+				Flush();
+				dst[i] = newVal;
+				// We check the matrix to see if we need projection.
+				gstate_c.Dirty(DIRTY_TEXMATRIX | DIRTY_FRAGMENTSHADER_STATE);
+			}
+			if (++i >= end) {
+				break;
+			}
+		}
+	}
+
+	const int count = i;
+	gstate.texmtxnum = (GE_CMD_TGENMATRIXNUMBER << 24) | ((op & 0xF) + count);
+
+	// Skip over the loaded data, it's done now.
+	currentList->pc += count * 4;
+	UpdatePC(currentList->pc, currentList->pc);
+}
+
+void GPUCommon::Execute_TgenMtxData(u32 op, u32 diff) {
+	// Note: it's uncommon to get here now, see above.
+	int num = gstate.texmtxnum & 0x00FFFFFF;
+	u32 newVal = op << 8;
+	if (num < 12 && newVal != ((const u32 *)gstate.tgenMatrix)[num]) {
+		Flush();
+		((u32 *)gstate.tgenMatrix)[num] = newVal;
+		gstate_c.Dirty(DIRTY_TEXMATRIX | DIRTY_FRAGMENTSHADER_STATE);  // We check the matrix to see if we need projection
+	}
+	num++;
+	gstate.texmtxnum = (GE_CMD_TGENMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
+	gstate.texmtxdata = GE_CMD_TGENMATRIXDATA << 24;
+}
+
+void GPUCommon::Execute_BoneMtxNum(u32 op, u32 diff) {
+	if (!currentList) {
+		gstate.boneMatrixNumber = (GE_CMD_BONEMATRIXNUMBER << 24) | (op & 0x7F);
+		return;
+	}
+
+	// This is almost always followed by GE_CMD_BONEMATRIXDATA.
+	const u32_le *src = (const u32_le *)Memory::GetPointerUnchecked(currentList->pc + 4);
+	u32 *dst = (u32 *)(gstate.boneMatrix + (op & 0x7F));
+	const int end = 12 * 8 - (op & 0x7F);
+	int i = 0;
+
+	bool fastLoad = !debugRecording_ && end > 0;
+	if ((currentList->pc < currentList->stall && currentList->pc + end * 4 >= currentList->stall) || !Memory::IsValidRange(currentList->pc + 4, end * 4)) {
+		fastLoad = false;
+	}
+
+	if (fastLoad) {
+		while ((src[i] >> 24) == GE_CMD_BONEMATRIXDATA) {
+			dst[i] = src[i] << 8;
+			if (++i >= end) {
+				break;
+			}
+		}
+	}
+
+	const int count = i;
+	gstate.boneMatrixNumber = (GE_CMD_BONEMATRIXNUMBER << 24) | ((op & 0x7F) + count);
+
+	// Skip over the loaded data, it's done now.
+	currentList->pc += count * 4;
+	UpdatePC(currentList->pc, currentList->pc);
+}
+
+void GPUCommon::Execute_BoneMtxData(u32 op, u32 diff) {
+	// Note: it's uncommon to get here now, see above.
+	int num = gstate.boneMatrixNumber & 0x00FFFFFF;
+	u32 newVal = op << 8;
+	if (num < 96 && newVal != ((const u32 *)gstate.boneMatrix)[num]) {
+		// Bone matrices should NOT flush, as we're always doing skinning in decode nowadays!
+		((u32 *)gstate.boneMatrix)[num] = newVal;
+	}
+	num++;
+	gstate.boneMatrixNumber = (GE_CMD_BONEMATRIXNUMBER << 24) | (num & 0x00FFFFFF);
+	gstate.boneMatrixData = GE_CMD_BONEMATRIXDATA << 24;
+}
+
 struct DisplayList_v1 {
 	int id;
 	u32 startpc;
@@ -1663,7 +2010,7 @@ struct DisplayList_v2 {
 };
 
 void GPUCommon::DoState(PointerWrap &p) {
-	auto s = p.Section("GPUCommon", 1, 7);
+	auto s = p.Section("GPUCommon", 1, 9);
 	if (!s)
 		return;
 
@@ -1741,8 +2088,11 @@ void GPUCommon::DoState(PointerWrap &p) {
 		for (int id : dlQueue) {
 			valid = valid && id >= 0 && id < DisplayListMaxCount;
 		}
+		for (const DisplayList &dl : dls) {
+			valid = valid && dl.stackptr >= 0 && dl.stackptr <= (int)ARRAY_SIZE(dl.stack);
+		}
 		if (!valid) {
-			ERROR_LOG(Log::G3D, "Savestate has an invalid display list id");
+			ERROR_LOG(Log::G3D, "Savestate has an invalid display list id or stack pointer");
 			p.SetError(p.ERROR_FAILURE);
 			return;
 		}
@@ -1760,13 +2110,45 @@ void GPUCommon::DoState(PointerWrap &p) {
 	Do(p, isbreak);
 	Do(p, drawCompleteTicks);
 	Do(p, busyTicks);
+	if (p.mode == PointerWrap::MODE_READ) {
+		paceListStartTicks_ = 0;
+	}
 
+	// A renderer that doesn't track the visible matrices saves the ones it uses, so the software renderer
+	// gets the game's matrices from its state. Older states may have come from one with stale values: the
+	// context a utility dialog saved and restored then had zeros for them, and Phantasy Star Portable 2
+	// Infinity drew nothing after "Connecting".
+	if (p.mode != PointerWrap::MODE_READ && !TracksVisibleMatrices()) {
+		CopyMatricesToVisible();
+	}
 	if (s >= 5) {
 		Do(p, matrixVisible.all);
 	}
+	if (s < 9 && p.mode == PointerWrap::MODE_READ) {
+		ResetMatrices();
+	}
 	if (s >= 6) {
 		Do(p, edramTranslation_);
+	} else if (p.mode == PointerWrap::MODE_READ) {
+		edramTranslation_ = 0x400;
 	}
+	// Which slot (and so which id) the next list gets. Older states start over at 0, rather than
+	// carry on from the session before the load.
+	if (s >= 8) {
+		Do(p, nextListID);
+	} else {
+		nextListID = 0;
+	}
+	if (p.mode == PointerWrap::MODE_READ) {
+		if (nextListID < 0 || nextListID > DisplayListMaxCount) {
+			nextListID = 0;
+		}
+		recorder_.RestartAfterLoad();
+	}
+}
+
+void GPUCommon::WaitForSubmittedDepth() {
+	drawEngineCommon_->WaitForSubmittedDepth();
 }
 
 void GPUCommon::InterruptStart(int listid) {
@@ -1966,6 +2348,64 @@ void GPUCommon::SetCmdValue(u32 op) {
 	downcount = 0;
 }
 
+// One row of a block transfer whose source and destination overlap, as the GE copies it (ppsspp-re geprobe
+// exp219, exp220: 562 of 570 cases exact). The source is read in whole aligned 16-byte blocks, four at a
+// time from the row's first block, and each byte placed at its destination address in a buffer of four
+// 16-byte slots (indexed by destination address bits 4-5, tagged by destination block), only the bytes
+// inside the transfer marked written. Placing into a slot tagged with another block writes that block's
+// written bytes to memory and retags the slot, keeping its bytes. Reading a source block that its slot is
+// tagged with takes the slot's bytes as they are, stale ones included. The slots are written out after the row.
+static void BlockTransferOverlappingRow(u32 srcAddr, u32 dstAddr, u32 bytes) {
+	struct Slot {
+		u32 block;
+		bool used;
+		u16 written;
+		u8 data[16];
+	};
+	Slot slots[4]{};
+	auto writeOut = [](const Slot &slot) {
+		if (!slot.used || !slot.written)
+			return;
+		u8 *p = Memory::GetPointerWriteUnchecked(slot.block << 4);
+		for (int k = 0; k < 16; ++k) {
+			if (slot.written & (1 << k))
+				p[k] = slot.data[k];
+		}
+	};
+	const u32 firstBlock = srcAddr >> 4, lastBlock = (srcAddr + bytes - 1) >> 4;
+	const u32 delta = dstAddr - srcAddr;
+	for (u32 group = firstBlock; group <= lastBlock; group += 4) {
+		const u32 count = std::min(4u, lastBlock - group + 1);
+		u8 read[4][16];
+		for (u32 i = 0; i < count; ++i) {
+			const u32 block = group + i;
+			const Slot &slot = slots[block & 3];
+			if (slot.used && slot.block == block && slot.written)
+				memcpy(read[i], slot.data, 16);
+			else
+				memcpy(read[i], Memory::GetPointerUnchecked(block << 4), 16);
+		}
+		for (u32 i = 0; i < count; ++i) {
+			for (u32 k = 0; k < 16; ++k) {
+				const u32 addr = ((group + i) << 4) + k;
+				const u32 dst = addr + delta;
+				Slot &slot = slots[(dst >> 4) & 3];
+				if (!slot.used || slot.block != dst >> 4) {
+					writeOut(slot);
+					slot.used = true;
+					slot.block = dst >> 4;
+					slot.written = 0;
+				}
+				slot.data[dst & 15] = read[i][k];
+				if (addr - srcAddr < bytes)
+					slot.written |= 1 << (dst & 15);
+			}
+		}
+	}
+	for (const Slot &slot : slots)
+		writeOut(slot);
+}
+
 void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
 	u32 srcBasePtr = gstate.getTransferSrcAddress();
 	u32 srcStride = gstate.getTransferSrcStride();
@@ -1997,8 +2437,8 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
 	// NOTE: The sizes are only used for validity checks and memory info tracking.
 	const uint32_t src = srcBasePtr + (srcY * srcStride + srcX) * bpp;
 	const uint32_t dst = dstBasePtr + (dstY * dstStride + dstX) * bpp;
-	const uint32_t srcSize = ((height - 1) * srcStride) + width * bpp;
-	const uint32_t dstSize = ((height - 1) * dstStride) + width * bpp;
+	const uint32_t srcSize = ((height - 1) * srcStride + width) * bpp;
+	const uint32_t dstSize = ((height - 1) * dstStride + width) * bpp;
 
 	bool srcDstOverlap = src + srcSize > dst && dst + dstSize > src;
 	bool srcValid = Memory::IsValidRange(src, srcSize);
@@ -2015,8 +2455,10 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
 		// Can use GetPointerUnchecked because we checked the addresses above. We could also avoid them
 		// entirely by walking a couple of pointers...
 
-		// Simple case: just a straight copy, no overlap or wrapping.
-		if (srcStride == dstStride && (u32)width == srcStride && !srcDstOverlap && srcValid && dstValid) {
+		if (CopyBlockTransfer(srcBasePtr, srcStride, srcX, srcY, dstBasePtr, dstStride, dstX, dstY, width, height, bpp)) {
+			// The backend copied it.
+		} else if (srcStride == dstStride && (u32)width == srcStride && !srcDstOverlap && srcValid && dstValid) {
+			// Simple case: just a straight copy, no overlap or wrapping.
 			u32 srcLineStartAddr = srcBasePtr + (srcY * srcStride + srcX) * bpp;
 			u32 dstLineStartAddr = dstBasePtr + (dstY * dstStride + dstX) * bpp;
 			u32 bytesToCopy = width * height * bpp;
@@ -2062,11 +2504,16 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
 				bool dstLineWrap = !Memory::IsValidRange(dstLineStartAddr, bytesToCopy);
 
 				if (!srcLineWrap && !dstLineWrap) {
-					const u8 *srcp = Memory::GetPointerOrException(srcLineStartAddr);
-					u8 *dstp = Memory::GetPointerWriteOrException(dstLineStartAddr);
-					for (u32 i = 0; i < bytesToCopy; i += 64) {
-						u32 chunk = i + 64 > bytesToCopy ? bytesToCopy - i : 64;
-						memmove(dstp + i, srcp + i, chunk);
+					const bool lineOverlap = srcLineStartAddr < dstLineStartAddr + bytesToCopy && dstLineStartAddr < srcLineStartAddr + bytesToCopy;
+					// The whole blocks the GE reads and writes.
+					const u32 srcBlocksStart = srcLineStartAddr & ~15, dstBlocksStart = dstLineStartAddr & ~15;
+					if (lineOverlap && Memory::IsValidRange(srcBlocksStart, ((srcLineStartAddr + bytesToCopy + 15) & ~15) - srcBlocksStart) &&
+						Memory::IsValidRange(dstBlocksStart, ((dstLineStartAddr + bytesToCopy + 15) & ~15) - dstBlocksStart)) {
+						BlockTransferOverlappingRow(srcLineStartAddr, dstLineStartAddr, bytesToCopy);
+					} else {
+						const u8 *srcp = Memory::GetPointerOrException(srcLineStartAddr);
+						u8 *dstp = Memory::GetPointerWriteOrException(dstLineStartAddr);
+						memmove(dstp, srcp, bytesToCopy);
 					}
 
 					// If we're tracking detail, it's useful to have the gaps illustrated properly.
@@ -2161,7 +2608,8 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
 		} else {
 			// This seems to cause the GE to require a break/reset on a PSP.
 			// TODO: Handle that and figure out which bytes are still copied?
-			ERROR_LOG_REPORT_ONCE(invalidtransfer, Log::G3D, "Block transfer invalid: %08x/%x -> %08x/%x, %ix%ix%i (%i,%i)->(%i,%i)", srcBasePtr, srcStride, dstBasePtr, dstStride, width, height, bpp, srcX, srcY, dstX, dstY);
+			// Looking at reports, this is entirely noise from garbage executed as display lists.
+			ERROR_LOG(Log::G3D, "Block transfer invalid: %08x/%x -> %08x/%x, %ix%ix%i (%i,%i)->(%i,%i)", srcBasePtr, srcStride, dstBasePtr, dstStride, width, height, bpp, srcX, srcY, dstX, dstY);
 		}
 
 		if (framebufferManager_) {
@@ -2187,6 +2635,7 @@ void GPUCommon::NotifyVideoCopy(u32 dest, u32 src, int size) {
 }
 
 bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags) {
+	PROFILE_THIS_SCOPE("gpu_memcpy");
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemoryCopy: %08x -> %08x, size %d (flag: %d)", src, dest, size, (int)flags);
 		return false;
@@ -2200,18 +2649,21 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 
 	// Check for invalid memory range. Should we reject? For now, let's clamp it.
 	if (Memory::ClampValidSizeAt(dest, size) < (u32)size) {
-		ERROR_LOG_REPORT_ONCE(invalidmemset, Log::G3D, "PerformMemorySet with invalid range: %08x, size %d", dest, size);
+		ERROR_LOG(Log::G3D, "PerformMemorySet with invalid range: %08x, size %d", dest, size);
 		size = Memory::ClampValidSizeAt(dest, size);
 	}
 
 	// Track stray copies of a framebuffer in RAM. MotoGP does this.
-	if (framebufferManager_->MayIntersectFramebufferColor(src) || framebufferManager_->MayIntersectFramebufferColor(dest)) {
+	// Depth buffers are usually above the color range, so requested depth copies always go through.
+	if ((flags & GPUCopyFlag::DEPTH_REQUESTED) || framebufferManager_->MayIntersectFramebufferColor(src) || framebufferManager_->MayIntersectFramebufferColor(dest)) {
 		if (!framebufferManager_->NotifyFramebufferCopy(src, dest, size, flags, gstate_c.skipDrawReason)) {
 			// We use matching values in PerformReadbackToMemory/PerformWriteColorFromMemory.
 			// Since they're identical we don't need to copy.
 			if (dest != src) {
 				if (Memory::IsValidRange(dest, size) && Memory::IsValidRange(src, size)) {
-					memcpy(Memory::GetPointerWriteUnchecked(dest), Memory::GetPointerUnchecked(src), size);
+					// The game's memmove ends up here too, and memcpy of an overlapping range depends on the
+					// host's C library: Spider-Man 3 shifting an array in VRAM lost an element on Android.
+					memmove(Memory::GetPointerWriteUnchecked(dest), Memory::GetPointerUnchecked(src), size);
 				}
 				if (MemBlockInfoDetailed(size)) {
 					NotifyMemInfoCopy(dest, src, size, "GPUMemcpy/");
@@ -2232,6 +2684,7 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 }
 
 bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
+	PROFILE_THIS_SCOPE("gpu_memset");
 	if (size == 0) {
 		_dbg_assert_msg_(false, "Zero-sized PerformMemorySet: %08x, value %02x, size %d", dest, v, size);
 		return false;
@@ -2245,7 +2698,7 @@ bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
 
 	// Check for invalid memory range. Should we reject? For now, let's clamp it.
 	if (Memory::ClampValidSizeAt(dest, size) < (u32)size) {
-		ERROR_LOG_REPORT_ONCE(invalidmemset, Log::G3D, "PerformMemorySet with invalid range: %08x, size %d", dest, size);
+		ERROR_LOG(Log::G3D, "PerformMemorySet with invalid range: %08x, size %d", dest, size);
 		size = Memory::ClampValidSizeAt(dest, size);
 	}
 
@@ -2265,6 +2718,14 @@ bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
 	return false;
 }
 
+bool GPUCommon::PerformDelayedReadbackToMemory(u32 dest, int size) {
+	if (!framebufferManager_) {
+		// The software renderer draws to memory.
+		return PerformReadbackToMemory(dest, size);
+	}
+	return framebufferManager_->ReadbackFramebufferRows(dest, size, Draw::ReadbackMode::OLD_DATA_OK);
+}
+
 bool GPUCommon::PerformReadbackToMemory(u32 dest, int size) {
 	if (Memory::IsVRAMAddress(dest)) {
 		return PerformMemoryCopy(dest, dest, size, GPUCopyFlag::FORCE_DST_MATCH_MEM);
@@ -2273,6 +2734,7 @@ bool GPUCommon::PerformReadbackToMemory(u32 dest, int size) {
 }
 
 bool GPUCommon::PerformWriteColorFromMemory(u32 dest, int size) {
+	PROFILE_THIS_SCOPE("gpu_upload");
 	if (Memory::IsVRAMAddress(dest)) {
 		recorder_.NotifyUpload(dest, size);
 		return PerformMemoryCopy(dest, dest, size, GPUCopyFlag::FORCE_SRC_MATCH_MEM | GPUCopyFlag::DEBUG_NOTIFIED);
@@ -2280,12 +2742,30 @@ bool GPUCommon::PerformWriteColorFromMemory(u32 dest, int size) {
 	return false;
 }
 
-void GPUCommon::PerformWriteFormattedFromMemory(u32 addr, int size, int frameWidth, GEBufferFormat format) {
-	NoteVideoRange(addr, (u32)size);
+void GPUCommon::PerformWriteFormattedFromMemory(u32 addr, int size, int frameWidth, GEBufferFormat format, int rectWidth) {
+	NoteVideoRange(addr, (u32)size, (u32)(rectWidth * BufferFormatBytesPerPixel(format)));
+	bool rectWritten = false;
 	if (Memory::IsVRAMAddress(addr)) {
-		framebufferManager_->PerformWriteFormattedFromMemory(addr, size, frameWidth, format);
+		rectWritten = framebufferManager_->PerformWriteFormattedFromMemory(addr, size, frameWidth, format, rectWidth);
 	}
-	InvalidateCache(addr, size, GPU_INVALIDATE_SAFE);
+	// SAFE also uploads a whole framebuffer starting at addr from memory, which a written rectangle
+	// makes unnecessary. FORCE invalidates the textures the same way without it.
+	InvalidateCache(addr, size, rectWritten ? GPU_INVALIDATE_FORCE : GPU_INVALIDATE_SAFE);
+}
+
+void GPUCommon::PerformWriteRectFromMemory(u32 addr, int stride, int width, int height, GEBufferFormat format) {
+	const int bpp = BufferFormatBytesPerPixel(format);
+	if (Memory::IsVRAMAddress(addr) && framebufferManager_) {
+		framebufferManager_->WriteRectFromMemory(addr, height * stride * bpp, stride, format, width);
+	}
+	InvalidateCache(addr, ((height - 1) * stride + width) * bpp, GPU_INVALIDATE_SAFE);
+}
+
+bool GPUCommon::PerformReadbackStencilToMemory(u32 dest, int size) {
+	if (Memory::IsVRAMAddress(dest) && framebufferManager_->MayIntersectFramebufferColor(dest)) {
+		return framebufferManager_->ReadbackStencilToMemory(dest, size);
+	}
+	return false;
 }
 
 bool GPUCommon::PerformWriteStencilFromMemory(u32 dest, int size, WriteStencil flags) {
@@ -2488,7 +2968,8 @@ void GPUCommon::UpdateMatrixProducts() {
 	// Compute any dirty product matrices.
 	if (gstate_c.IsDirty(DIRTY_VIEW_PROJ_MATRIX)) {
 		Mat4x3F32 view(gstate.viewMatrix);
-		Mat4F32 proj(gstate.projMatrix);
+		float temp[16];
+		Mat4F32 proj(GetRenderProjMatrix(temp));
 		Mul4x3By4x4(view, proj).Store(gstate_c.viewproj);
 	}
 
@@ -2549,13 +3030,18 @@ void GPUCommon::UpdateMatrixProducts() {
 
 		// Now, check the Z range. If the viewport matches the limits of Z, we can avoid the need to do near clipping in many cases
 		// since the host hardware will take care of it automatically.
-		const float absZScale = fabsf(gstate.getViewportZScale());
+		const float zScale = gstate.getViewportZScale();
 		const float zCenter = gstate.getViewportZCenter();
 		const float zMin = gstate.getDepthRangeMin();
-		const float frontPlane = zCenter - absZScale;
-		if (frontPlane == zMin || frontPlane == zMin + 1.0f) {
-			gstate_c.viewportNearPlaneMatchesOutput = true;
-		}
+		const float zMax = gstate.getDepthRangeMax();
+		const float frontPlane = zCenter - fabsf(zScale);
+		gstate_c.viewportNearPlaneMatchesOutput = frontPlane == zMin || frontPlane == zMin + 1.0f;
+
+		// The near plane (z = -w) and the far plane (z = w) in screen Z.
+		auto onClipPlane = [&](float planeZ) {
+			return (zMin > 0.0f && fabsf(planeZ - zMin) <= 1.0f) || (zMax < 65535.0f && fabsf(planeZ - zMax) <= 1.0f);
+		};
+		gstate_c.viewportZPlanesOnClipPlanes = onClipPlane(zCenter - zScale) && onClipPlane(zCenter + zScale);
 	}
 	// It's just a bit operation, cheaper to clean all three together.
 	gstate_c.Clean(DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);

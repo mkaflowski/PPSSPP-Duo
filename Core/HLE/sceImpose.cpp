@@ -20,6 +20,8 @@
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/FunctionWrappers.h"
 #include "Core/HLE/ErrorCodes.h"
+#include "Core/HLE/PopsBoot.h"
+#include "Core/HLE/sceCtrl.h"
 #include "Core/HLE/sceImpose.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/MIPS/MIPS.h"
@@ -43,6 +45,8 @@ static u32 backlightOffTime;
 // See sceImposeChanges, further down.
 static u32 imposeChanges;
 static u32 imposeAvls;
+static u32 impose80000006;
+static u32 impose80000007;
 
 void __ImposeInit() {
 	language = GetPSPLanguage();
@@ -56,10 +60,12 @@ void __ImposeInit() {
 	backlightOffTime = 0;
 	imposeChanges = 0;
 	imposeAvls = 0;
+	impose80000006 = 0;
+	impose80000007 = 0;
 }
 
 void __ImposeDoState(PointerWrap &p) {
-	auto s = p.Section("sceImpose", 1, 2);
+	auto s = p.Section("sceImpose", 1, 3);
 	if (!s)
 		return;
 
@@ -73,6 +79,13 @@ void __ImposeDoState(PointerWrap &p) {
 	} else if (p.mode == p.MODE_READ) {
 		imposeChanges = 0;
 		imposeAvls = 0;
+	}
+	if (s >= 3) {
+		Do(p, impose80000006);
+		Do(p, impose80000007);
+	} else if (p.mode == p.MODE_READ) {
+		impose80000006 = 0;
+		impose80000007 = 0;
 	}
 }
 
@@ -124,6 +137,14 @@ static u32 sceImposeGetBacklightOffTime() {
 	return hleLogDebug(Log::sceUtility, backlightOffTime);
 }
 
+// Whether HOME is held, when impose leaves HOME to the application. impose.prx's init does that
+// for POPS (and application type 0x400), so for a game it's always 0. The PS1 emulator polls it for
+// its menu.
+static u32 sceImpose_9BA61B49() {
+	const bool held = PopsBootActive() && (__CtrlPeekButtons() & CTRL_HOME) != 0;
+	return hleLogVerbose(Log::sceUtility, held ? 1 : 0);
+}
+
 // OSD stuff? home button?
 const HLEFunction sceImpose[] = {
 	{0X36AA6E91, &WrapU_UU<sceImposeSetLanguageMode>,      "sceImposeSetLanguageMode",      'i', "ii"},
@@ -139,7 +160,7 @@ const HLEFunction sceImpose[] = {
 	{0XFCD44963, nullptr,                                  "sceImpose_FCD44963",            '?', ""  },
 	{0XA9884B00, nullptr,                                  "sceImpose_A9884B00",            '?', ""  },
 	{0XBB3F5DEC, nullptr,                                  "sceImpose_BB3F5DEC",            '?', ""  },
-	{0X9BA61B49, nullptr,                                  "sceImpose_9BA61B49",            '?', ""  }, // jpcsp: isHomeButtonPressed() -> bool
+	{0X9BA61B49, &WrapU_V<sceImpose_9BA61B49>,             "sceImpose_9BA61B49",            'x', ""  },
 	{0XFF1A2F07, nullptr,                                  "sceImpose_FF1A2F07",            '?', ""  },
 };
 
@@ -199,6 +220,10 @@ static int sceImposeGetParam(int param) {
 		return hleLogDebug(Log::sceUtility, 3);
 	case PSP_IMPOSE_AVLS:
 		return hleLogDebug(Log::sceUtility, imposeAvls);
+	case PSP_IMPOSE_80000006:
+		return hleLogDebug(Log::sceUtility, impose80000006);
+	case PSP_IMPOSE_80000007:
+		return hleLogDebug(Log::sceUtility, impose80000007);
 	case PSP_IMPOSE_MUTE:
 	case PSP_IMPOSE_SOUND_REDUCTION:
 	case PSP_IMPOSE_BACKLIGHT_OFF_INTERVAL:
@@ -215,8 +240,6 @@ static int sceImposeGetParam(int param) {
 	case PSP_IMPOSE_80000003:
 	case PSP_IMPOSE_80000004:
 	case PSP_IMPOSE_80000005:
-	case PSP_IMPOSE_80000006:
-	case PSP_IMPOSE_80000007:
 	case PSP_IMPOSE_80000008:
 	case PSP_IMPOSE_80000009:
 	case PSP_IMPOSE_8000000A:
@@ -228,7 +251,17 @@ static int sceImposeGetParam(int param) {
 }
 
 static int sceImposeSetParam(int param, int value) {
-	switch (param) {
+	switch ((u32)param) {
+	// The 6.61 impose_02g.prx setter stores these separately from the change flags.
+	case PSP_IMPOSE_80000006:
+		if (value < 0 || value > 1) {
+			return hleLogWarning(Log::sceUtility, SCE_KERNEL_ERROR_INVALID_VALUE);
+		}
+		impose80000006 = value;
+		break;
+	case PSP_IMPOSE_80000007:
+		impose80000007 = value;
+		break;
 	case PSP_IMPOSE_AVLS:
 		if (value < 0 || value > 1)
 			return hleLogWarning(Log::sceUtility, SCE_KERNEL_ERROR_INVALID_VALUE);
@@ -283,6 +316,10 @@ const HLEFunction sceImpose_driver[] = {
 	{0X01EF0650, &WrapI_I<sceImposeSetStatus>,            "sceImposeSetStatus",            'i', "i" },
 	{0X2462EFE4, &WrapI_I<sceImposeSetStatus>,            "sceImposeSetStatus",            'i', "i" },
 	{0XC10C3D39, &WrapI_I<sceImposeSetStatus>,            "sceImposeSetStatus",            'i', "i" },
+
+	// Unknown, spams in older firmwares (3.80). Probably aliases for Get something.
+	{0x21d3ea22, 0,                                       "sceImpose_21D3EA22",            '?', ""},
+	{0xd4fda428, 0,                                       "sceImpose_d4fda428",            '?', ""},
 };
 
 void Register_sceImpose_driver() {

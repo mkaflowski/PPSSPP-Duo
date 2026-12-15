@@ -20,11 +20,10 @@
 #ifndef _WIN32
 #ifndef __SWITCH__
 #include <sys/mman.h>
-#else
-#include <switch.h>
 #endif // !__SWITCH__
 #endif
-#include <stdint.h>
+#include <cstdint>
+#include <cstddef>
 
 // Returns true if we need to avoid setting both writable and executable at the same time (W^X)
 bool PlatformIsWXExclusive();
@@ -44,6 +43,11 @@ void* AllocateMemoryPages(size_t size, uint32_t memProtFlags);
 // Note that on platforms returning PlatformIsWXExclusive, you cannot set a page to be both readable and writable at the same time.
 bool ProtectMemoryPages(const void* ptr, size_t size, uint32_t memProtFlags);
 void FreeMemoryPages(void* ptr, size_t size);
+
+// Reserves address space without backing it. Accessing it faults until CommitMemoryPages
+// makes a range readable and writable (zero-filled, backed lazily). Free with FreeMemoryPages.
+void *ReserveMemoryPages(size_t size);
+bool CommitMemoryPages(void *ptr, size_t size);
 
 // Regular aligned memory. Don't try to apply memory protection willy-nilly to memory allocated this way as in-page alignment is unknown (though could be checked).
 // No longer asserts, will return nullptr on failure.

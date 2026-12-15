@@ -3,7 +3,6 @@
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/thin3d.h"
 #include "Common/Thread/ThreadUtil.h"
-#include "Common/VR/PPSSPPVR.h"
 
 #include "Common/Log.h"
 #include "Common/TimeUtil.h"
@@ -41,7 +40,7 @@ GLRenderManager::~GLRenderManager() {
 		_assert_(frameData_[i].deleter_prev.IsEmpty());
 	}
 	// Was anything deleted during shutdown?
-	deleter_.Perform(this, skipGLCalls_);
+	deleter_.Perform(this);
 	_assert_(deleter_.IsEmpty());
 }
 
@@ -52,7 +51,6 @@ void GLRenderManager::ThreadStart(Draw::DrawContext *draw) {
 
 	exitNotified_ = false;
 	hitExit_ = false;
-	skipGLCalls_ = false;
 
 	if (newInflightFrames_ != -1) {
 		INFO_LOG(Log::G3D, "OpenGL: Updating inflight frames to %d", newInflightFrames_);
@@ -103,17 +101,16 @@ void GLRenderManager::ThreadEnd() {
 
 	VLOG("  PULL: Quitting");
 
-	// Good time to run all the deleters to get rid of leftover objects.
+	// Good time to run all the deleters to get rid of leftover objects. The context is still current.
 	for (int i = 0; i < MAX_INFLIGHT_FRAMES; i++) {
-		// Since we're in shutdown, we should skip the GL calls on Android.
-		frameData_[i].deleter.Perform(this, skipGLCalls_);
-		frameData_[i].deleter_prev.Perform(this, skipGLCalls_);
+		frameData_[i].deleter.Perform(this);
+		frameData_[i].deleter_prev.Perform(this);
 	}
-	deleter_.Perform(this, skipGLCalls_);
+	deleter_.Perform(this);
 	// Steps that never got submitted. A dry run frees the data they own (texture uploads etc), and the steps.
 	queueRunner_.RunInitSteps(initSteps_, true);
 	initSteps_.clear();
-	queueRunner_.RunSteps(steps_, frameData_[0], true, false, false);
+	queueRunner_.RunSteps(steps_, frameData_[0], true);
 	steps_.clear();
 	INFO_LOG(Log::G3D, "GLRenderManager::ThreadEnd end");
 }
@@ -205,6 +202,8 @@ void GLRenderManager::BindFramebufferAsRenderTarget(GLRFramebuffer *fb, GLRRende
 	step->render.color = color;
 	step->render.depth = depth;
 	step->render.stencil = stencil;
+	step->render.numDraws = 0;
+	step->render.waitForPrevious = false;
 	step->tag = tag;
 	steps_.push_back(step);
 
@@ -230,6 +229,7 @@ void GLRenderManager::BindFramebufferAsRenderTarget(GLRFramebuffer *fb, GLRRende
 		data.clear.clearMask = clearMask;
 		data.clear.colorMask = 0xF;
 		step->commands.push_back(data);
+		step->render.numDraws++;
 	}
 	curRenderStep_ = step;
 
@@ -254,6 +254,7 @@ void GLRenderManager::BindFramebufferAsTexture(GLRFramebuffer *fb, int binding, 
 	data.bind_fb_texture.aspect = aspectBit;
 	curRenderStep_->commands.push_back(data);
 	curRenderStep_->dependencies.insert(fb);
+	textureBindings_[binding] = { nullptr, fb, aspectBit };
 }
 
 void GLRenderManager::CopyFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLOffset2D dstPos, int aspectMask, const char *tag) {
@@ -271,6 +272,34 @@ void GLRenderManager::CopyFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLR
 	steps_.push_back(step);
 }
 
+// Whether the depth buffer's contents matter to, or are changed by, anything recorded in the pass so far.
+static bool PassHasUsedDepth(const GLRStep &step) {
+	// Passes start with the depth test off.
+	bool depthTest = false;
+	for (const GLRRenderData &c : step.commands) {
+		switch (c.cmd) {
+		case GLRRenderCommand::DEPTH:
+			depthTest = c.depth.enabled != 0;
+			break;
+		case GLRRenderCommand::CLEAR:
+			if (c.clear.clearMask & GL_DEPTH_BUFFER_BIT) {
+				return true;
+			}
+			break;
+		case GLRRenderCommand::INVALIDATE:
+			return true;
+		case GLRRenderCommand::DRAW:
+			if (depthTest) {
+				return true;
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	return false;
+}
+
 void GLRenderManager::BlitFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLRFramebuffer *dst, GLRect2D dstRect, int aspectMask, bool filter, const char *tag) {
 	GLRStep *step = new GLRStep{ GLRStepType::BLIT };
 	step->blit.srcRect = srcRect;
@@ -284,6 +313,17 @@ void GLRenderManager::BlitFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLR
 	bool fillsDst = dst && dstRect.x == 0 && dstRect.y == 0 && dstRect.w == dst->width && dstRect.h == dst->height;
 	if (!fillsDst)
 		step->dependencies.insert(dst);
+
+	// Depth often gets copied into a framebuffer just after the first draws to it, which may not use depth. Blit
+	// before the pass then, since splitting it in two is expensive on tiled GPUs. Colin McRae Rally 2005 does this
+	// twice per frame.
+	GLRStep *pass = curRenderStep_;
+	if (aspectMask == GL_DEPTH_BUFFER_BIT && src != dst && pass && !steps_.empty() && steps_.back() == pass &&
+		pass->stepType == GLRStepType::RENDER && pass->render.framebuffer == dst &&
+		pass->render.depth == GLRRenderPassAction::KEEP && !PassHasUsedDepth(*pass)) {
+		steps_.insert(steps_.end() - 1, step);
+		return;
+	}
 	steps_.push_back(step);
 }
 
@@ -302,20 +342,7 @@ bool GLRenderManager::CopyFramebufferToMemory(GLRFramebuffer *src, int aspectBit
 	curRenderStep_ = nullptr;
 	FlushSync();
 
-	Draw::DataFormat srcFormat;
-	if (aspectBits & GL_COLOR_BUFFER_BIT) {
-		srcFormat = Draw::DataFormat::R8G8B8A8_UNORM;
-	} else if (aspectBits & GL_STENCIL_BUFFER_BIT) {
-		// Copies from stencil are always S8.
-		srcFormat = Draw::DataFormat::S8;
-	} else if (aspectBits & GL_DEPTH_BUFFER_BIT) {
-		// TODO: Do this properly.
-		srcFormat = Draw::DataFormat::D24_S8;
-	} else {
-		return false;
-	}
-	queueRunner_.CopyFromReadbackBuffer(src, w, h, srcFormat, destFormat, pixelStride, pixels);
-	return true;
+	return queueRunner_.CopyFromReadbackBuffer(src, w, h, destFormat, pixelStride, pixels);
 }
 
 void GLRenderManager::CopyImageToMemorySync(GLRTexture *texture, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag) {
@@ -331,7 +358,7 @@ void GLRenderManager::CopyImageToMemorySync(GLRTexture *texture, int mipLevel, i
 	curRenderStep_ = nullptr;
 	FlushSync();
 
-	queueRunner_.CopyFromReadbackBuffer(nullptr, w, h, Draw::DataFormat::R8G8B8A8_UNORM, destFormat, pixelStride, pixels);
+	queueRunner_.CopyFromReadbackBuffer(nullptr, w, h, destFormat, pixelStride, pixels);
 }
 
 void GLRenderManager::BeginFrame(bool enableProfiling) {
@@ -468,15 +495,15 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
 	if (!frameData.hasBegun) {
 		frameData.hasBegun = true;
 
-		frameData.deleter_prev.Perform(this, skipGLCalls_);
+		frameData.deleter_prev.Perform(this);
 		frameData.deleter_prev.Take(frameData.deleter);
 	}
 
 	// queueRunner_.LogSteps(stepsOnThread);
-	queueRunner_.RunInitSteps(task.initSteps, skipGLCalls_);
+	queueRunner_.RunInitSteps(task.initSteps, false);
 
 	// Run this after RunInitSteps so any fresh GLRBuffers for the pushbuffers can get created.
-	if (!skipGLCalls_) {
+	{
 		std::lock_guard<std::mutex> lock(pushBuffersMutex_);
 		for (auto iter : frameData.activePushBuffers) {
 			iter->Flush();
@@ -488,22 +515,13 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
 		frameData.profile.cpuStartTime = time_now_d();
 	}
 
-	if (IsVREnabled()) {
-		int passes = GetVRPassesCount();
-		for (int i = 0; i < passes; i++) {
-			PreVRFrameRender(i);
-			queueRunner_.RunSteps(task.steps, frameData, skipGLCalls_, i < passes - 1, true);
-			PostVRFrameRender();
-		}
-	} else {
-		queueRunner_.RunSteps(task.steps, frameData, skipGLCalls_, false, false);
-	}
+	queueRunner_.RunSteps(task.steps, frameData, false);
 
 	if (frameData.profile.enabled) {
 		frameData.profile.cpuEndTime = time_now_d();
 	}
 
-	if (!skipGLCalls_) {
+	{
 		std::lock_guard<std::mutex> lock(pushBuffersMutex_);
 		for (auto iter : frameData.activePushBuffers) {
 			iter->MapDevice(bufferStrategy_);

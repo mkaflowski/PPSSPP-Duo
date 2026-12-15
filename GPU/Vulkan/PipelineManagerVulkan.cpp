@@ -11,6 +11,7 @@
 #include "GPU/Vulkan/ShaderManagerVulkan.h"
 #include "GPU/Common/ShaderId.h"
 #include "GPU/GPUDefinitions.h"
+#include "GPU/GPU.h"
 #include "Common/GPU/thin3d.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
 #include "Common/GPU/Vulkan/VulkanQueueRunner.h"
@@ -98,11 +99,11 @@ static const DeclTypeInfo VComp[] = {
 	{ VK_FORMAT_R16G16B16A16_UNORM, "R16G16B16A16_UNORM " }, // DEC_U16_4,
 };
 
-static void VertexAttribSetup(VkVertexInputAttributeDescription *attr, int fmt, int offset, PspAttributeLocation location) {
+static void VertexAttribSetup(VkVertexInputAttributeDescription *attr, int fmt, int offset, PspAttributeLocation location, uint32_t binding = 0) {
 	_assert_(fmt != DEC_NONE);
 	_assert_(fmt < ARRAY_SIZE(VComp));
 	attr->location = (uint32_t)location;
-	attr->binding = 0;
+	attr->binding = binding;
 	attr->format = VComp[fmt].type;
 	attr->offset = offset;
 }
@@ -112,11 +113,10 @@ static void VertexAttribSetup(VkVertexInputAttributeDescription *attr, int fmt, 
 // as we will only call this code when we need to create a new VkPipeline.
 static int SetupVertexAttribs(VkVertexInputAttributeDescription attrs[], const DecVtxFormat &decFmt) {
 	int count = 0;
-	if (decFmt.w0fmt != 0) {
-		VertexAttribSetup(&attrs[count++], decFmt.w0fmt, decFmt.w0off, PspAttributeLocation::W1);
-	}
-	if (decFmt.w1fmt != 0) {
-		VertexAttribSetup(&attrs[count++], decFmt.w1fmt, decFmt.w1off, PspAttributeLocation::W2);
+	if (decFmt.cpuLit) {
+		// From the second stream.
+		VertexAttribSetup(&attrs[count++], DEC_U8_4, decFmt.cpuLitOff, PspAttributeLocation::CPU_LIT0, 1);
+		VertexAttribSetup(&attrs[count++], DEC_U8_4, decFmt.cpuLitOff + 4, PspAttributeLocation::CPU_LIT1, 1);
 	}
 	if (decFmt.uvfmt != 0) {
 		VertexAttribSetup(&attrs[count++], decFmt.uvfmt, decFmt.uvoff, PspAttributeLocation::TEXCOORD);
@@ -200,7 +200,15 @@ static VulkanPipeline *CreateVulkanPipeline(VulkanRenderManager *renderManager, 
 	VulkanPipeline *vulkanPipeline = new VulkanPipeline();
 	vulkanPipeline->desc = new VKRGraphicsPipelineDesc();
 	VKRGraphicsPipelineDesc *desc = vulkanPipeline->desc;
+#if PPSSPP_PLATFORM(MAC) || PPSSPP_PLATFORM(IOS)
+	// MoltenVK serializes MSL compiles of pipelines that share a VkPipelineCache (its "retrieve shader
+	// library from the cache" time drops from 142ms to 11ms average without one), and all the cache saves
+	// it is SPIR-V to MSL conversion, under a millisecond. On a cold Wipeout Pure start (no shader caches,
+	// Metal's included), rendering blocked on pipelines for 1.2s instead of 2.9s, longest stall 0.3s instead of 1s.
+	desc->pipelineCache = VK_NULL_HANDLE;
+#else
 	desc->pipelineCache = pipelineCache;
+#endif
 
 	desc->fragmentShader = fs->GetModule();
 	desc->vertexShader = vs->GetModule();
@@ -303,15 +311,23 @@ static VulkanPipeline *CreateVulkanPipeline(VulkanRenderManager *renderManager, 
 		vertexStride = (int)sizeof(TransformedVertex);
 	}
 
-	VkVertexInputBindingDescription &ibd = desc->ibd;
+	VkVertexInputBindingDescription &ibd = desc->ibd[0];
 	ibd.binding = 0;
 	ibd.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 	ibd.stride = vertexStride;
+	// The CPU-lit colors come in a second stream.
+	const bool cpuLitStream = useHwTransform && decFmt->cpuLit;
+	if (cpuLitStream) {
+		VkVertexInputBindingDescription &ibd1 = desc->ibd[1];
+		ibd1.binding = 1;
+		ibd1.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+		ibd1.stride = 8;
+	}
 
 	VkPipelineVertexInputStateCreateInfo &vis = desc->vis;
 	vis.flags = 0;
-	vis.vertexBindingDescriptionCount = 1;
-	vis.pVertexBindingDescriptions = &desc->ibd;
+	vis.vertexBindingDescriptionCount = cpuLitStream ? 2 : 1;
+	vis.pVertexBindingDescriptions = desc->ibd;
 	vis.vertexAttributeDescriptionCount = attributeCount;
 	vis.pVertexAttributeDescriptions = attrs;
 
@@ -371,7 +387,7 @@ VulkanPipeline *PipelineManagerVulkan::GetOrCreatePipeline(VulkanRenderManager *
 
 	PipelineFlags pipelineFlags = (PipelineFlags)0;
 	if (fs->Flags() & FragmentShaderFlags::USES_DISCARD) {
-		pipelineFlags |= PipelineFlags::USES_DISCARD;
+		pipelineFlags |= PipelineFlags::WANTS_SAMPLE_SHADING;
 	}
 	if (fs->Flags() & FragmentShaderFlags::USES_FLAT_SHADING) {
 		pipelineFlags |= PipelineFlags::USES_FLAT_SHADING;
@@ -388,6 +404,7 @@ VulkanPipeline *PipelineManagerVulkan::GetOrCreatePipeline(VulkanRenderManager *
 
 	// If the above failed, we got a null pipeline. We still insert it to keep track.
 	pipelines_.Insert(key, pipeline);
+	gpuStats.totals.numPipelinesCreated++;
 
 	// Don't return placeholder null pipelines.
 	if (pipeline && pipeline->pipeline) {

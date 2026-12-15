@@ -17,9 +17,9 @@
 
 #pragma once
 
-// This is used for opening a debug file as a blob, and mounting it.
+// This is used for opening a file as a blob, and mounting it.
 // Importantly, uses a fileLoader for all access, so http:// URLs are supported.
-// As of writing, only used by GE dump replay.
+// Used by GE dump replay, and for the EBOOT a PS1 disc image is presented as.
 
 #include <map>
 #include <string>
@@ -41,7 +41,7 @@ public:
 	size_t   ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) override;
 	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size) override;
 	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec) override;
-	size_t   SeekFile(u32 handle, s32 position, FileMove type) override;
+	size_t   SeekFile(u32 handle, s64 position, FileMove type) override;
 	PSPFileInfo GetFileInfo(std::string filename) override;
 	PSPFileInfo GetFileInfoByHandle(u32 handle) override;
 	bool     OwnsHandle(u32 handle) override;

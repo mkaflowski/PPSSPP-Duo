@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 #include "Common/UI/View.h"
 #include "Common/UI/UIScreen.h"
@@ -55,8 +57,8 @@ public:
 
 protected:
 	void BeforeCreateViews() override;
-	void CreateSettingsViews(UI::ViewGroup *) override;
-	void CreateContentViews(UI::ViewGroup *) override;
+	void CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) override;
+	void CreateContentViews(UI::ViewGroup *parent) override;
 	std::string_view GetTitle() const override;
 
 	void dialogFinished(const Screen *dialog, DialogResult result) override;
@@ -73,9 +75,18 @@ private:
 
 	CWCheatEngine *engine_ = nullptr;
 	std::vector<CheatFileInfo> fileInfo_;
+	std::vector<std::string> parseErrors_;
 	std::string gameID_;
 	int fileCheckCounter_ = 0;
 	uint64_t fileCheckHash_ = 0;
+	// The check for outside edits reads the file on a worker thread. Reset to drop a check that
+	// started before we wrote the file ourselves.
+	struct FileCheck {
+		std::atomic<bool> done{};
+		bool read = false;
+		uint64_t hash = 0;
+	};
+	std::shared_ptr<FileCheck> fileCheck_;
 
 	std::string errorMessage_;
 	NoticeLevel errorLevel_ = NoticeLevel::ERROR;

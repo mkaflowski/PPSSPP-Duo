@@ -13,7 +13,7 @@ enum : uint64_t {
 	DIRTY_WORLDMATRIX | DIRTY_FRAMEBUFFER_DIM | DIRTY_VIEWMATRIX | DIRTY_TEXMATRIX | DIRTY_ALPHACOLORREF |
 	DIRTY_PROJMATRIX | DIRTY_FOGCOLOR | DIRTY_FOGCOEF | DIRTY_TEXENV | DIRTY_TEX_ALPHA_MUL | DIRTY_STENCILREPLACEVALUE |
 	DIRTY_ALPHACOLORMASK | DIRTY_SHADERBLEND | DIRTY_COLORWRITEMASK | DIRTY_UVSCALEOFFSET | DIRTY_TEXCLAMP | DIRTY_MATAMBIENTALPHA |
-	DIRTY_DEPAL | DIRTY_VIEWPORT_UNIFORMS | DIRTY_RASTER_OFFSET,
+	DIRTY_DEPAL | DIRTY_VIEWPORT_UNIFORMS | DIRTY_RASTER_OFFSET | DIRTY_MIPBIAS,
 	DIRTY_LIGHT_UNIFORMS =
 	DIRTY_LIGHT_CONTROL | DIRTY_LIGHT0 | DIRTY_LIGHT1 | DIRTY_LIGHT2 | DIRTY_LIGHT3 |
 	DIRTY_MATDIFFUSE | DIRTY_MATSPECULAR | DIRTY_MATEMISSIVE | DIRTY_AMBIENT,
@@ -36,7 +36,7 @@ struct alignas(16) UB_VS_FS_Base {
 	uint32_t colorWriteMask; float mipBias;
 	// Fragment data
 	float texNoAlpha; float texMul; float texClampOffset[2];;  // this vec4 will hold ubershader stuff. We won't use integer flags in the fragment shader.
-	float fogCoef[2]; float padding4[2];
+	float fogCoef[2]; float texLodBias; float padding4;
 	float fogColor[3]; uint32_t alphaColorRef;
 	float texEnvColor[3]; uint32_t colorTestMask;
 	float texClamp[4];
@@ -63,7 +63,7 @@ R"(  mat4 u_proj;
   uint u_colorWriteMask;
   float u_mipBias;
   vec2 u_texNoAlphaMul; vec2 u_texclampoff;
-  vec2 u_fogcoef; float pad1; float pad2;
+  vec2 u_fogcoef; float u_texLodBias; float pad2;
   vec3 u_fogcolor;  uint u_alphacolorref;
   vec3 u_texenv;    uint u_alphacolormask;
   vec4 u_texclamp;
@@ -104,17 +104,44 @@ R"(  vec4 u_ambient;
   vec3 u_lightspecular[4];
 )";
 
+// VR (GPU_USE_VIRTUAL_REALITY) on Vulkan. Pushed right after UB_VS_FS_Base, as the end of the
+// vertex shader's base block, so other backends and non-VR drawing don't pay for it.
+struct alignas(16) UB_VS_VR {
+	float projLens[16];  // The headset's projection, with the game's signs.
+	float viewRight[12];  // The right eye's view. The left eye's (or the only one) is in the base view.
+	float scaleX; float scaleY; float padding[2];  // HUD scaling.
+};
+static_assert(sizeof(UB_VS_VR) == 128);
+
+static const char * const ub_vrStr =
+R"(  mat4 u_proj_lens;
+  mat3x4 u_viewR;
+  float u_scaleX; float u_scaleY; vec2 u_vrPadding;
+)";
+
 // useBufferedRendering is only used to determine the rotation uniform.
 void BaseUpdateUniforms(UB_VS_FS_Base *ub, uint64_t dirtyUniforms, bool useBufferedRendering, bool pixelMapped);
 void LightUpdateUniforms(UB_VS_Lights *ub, uint64_t dirtyUniforms);
+// Call for every draw after BaseUpdateUniforms: the HUD guess depends on state that dirties nothing.
+// Replaces the base view with the left eye's.
+void VRUpdateUniforms(UB_VS_FS_Base *base, UB_VS_VR *vr, uint64_t dirtyUniforms);
+// Whether a draw looks like part of the HUD, which VR scales down to keep in view.
+bool GuessVRDrawingHUD(bool is2D, bool flatScreen);
 
 uint32_t PackLightControlBits();
 uint32_t PackDepalBits(bool pixelMapped);
+// Call before reading the dirty uniforms: the depal uniform depends on pixelMapped, which changes per draw.
+void DirtyDepalForDraw(bool pixelMapped);
 
 void UpdateFogCoef(const GEState &state, float fogCoef[2]);
 
 // Computes u_texclamp and u_texclampoff. Only meaningful when gstate_c.needShaderTexClamp is set.
 void CalcTexClamp(float texClamp[4], float texClampOffset[2]);
+// The part of a video texture the frame fills, and whether it's smaller than the texture.
+int VideoFrameWidth();
+int VideoFrameHeight();
+bool VideoClampsS();
+bool VideoClampsT();
 
 // This happens so much that I want it inline.
 inline void UpdateUVScaleOff(const GEState &state, float uvScaleOff[4]) {

@@ -31,8 +31,9 @@ public:
 	StereoResampler() noexcept;
 	~StereoResampler();
 
-	// Called from audio threads
-	void Mix(s16 *samples, unsigned int numSamples, bool consider_framelimit, int sampleRate);
+	// Called from audio threads. Returns how many of the samples came from the buffer, the rest is
+	// padding after an underrun.
+	int Mix(s16 *samples, unsigned int numSamples, bool consider_framelimit, int sampleRate);
 
 	// Called from main thread
 	// This clamps the samples to 16-bit before starting to work on them.
@@ -44,6 +45,14 @@ public:
 	void GetAudioDebugStats(char *buf, size_t bufSize);
 	void ResetStatCounters();
 
+	// The buffer fill to aim for, in 44.1 kHz stereo frames. GranularMixer sizes its queue from this too.
+	static int TargetBufferSize();
+
+	// In stereo samples at the input rate.
+	int BufferedSamples() const;
+	int CurrentTargetBufferSize() const { return targetBufsize_; }
+	int DroppedExcess() const { return droppedExcess_; }
+
 private:
 	void UpdateBufferSize();
 
@@ -54,8 +63,8 @@ private:
 	int inputSampleRateHz_ = 44100;
 
 	int16_t *buffer_ = nullptr;
-	std::atomic<u32> indexW_;
-	std::atomic<u32> indexR_;
+	std::atomic<u32> indexW_{};
+	std::atomic<u32> indexR_{};
 	float numLeftI_ = 0.0f;
 
 	u32 frac_ = 0;
@@ -70,6 +79,11 @@ private:
 	int overrunCountTotal_ = 0;
 
 	int droppedSamples_ = 0;
+
+	// Lowest buffer level seen this window, see Mix.
+	int windowMin_ = INT32_MAX;
+	u32 windowSamples_ = 0;
+	int droppedExcess_ = 0;
 
 	int64_t inputSampleCount_ = 0;
 	int64_t outputSampleCount_ = 0;

@@ -15,9 +15,12 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <algorithm>
+#include <iterator>
 #include <thread>
 
 #include "Core/Core.h"
+#include "Common/Thread/ThreadUtil.h"
 #include "Common/System/Request.h"
 
 #include "Common/File/AndroidContentURI.h"
@@ -26,10 +29,13 @@
 #ifdef _WIN32
 #include "Common/CommonWindows.h"
 #endif
+#include "Common/Data/Text/I18n.h"
 #include "Common/System/OSD.h"
 
 #include "Core/ELF/ParamSFO.h"
 #include "Core/ELF/PBPReader.h"
+#include "Core/ELF/PrxDecrypter.h"
+#include "Core/FileLoaders/PS1EbootFileLoader.h"
 
 #include "Core/FileSystems/BlockDevices.h"
 #include "Core/FileSystems/BlobFileSystem.h"
@@ -48,7 +54,16 @@
 #include "Core/ConfigValues.h"
 #include "Core/System.h"
 #include "Core/PSPLoaders.h"
+#include "Core/SaveState.h"
 #include "Core/HLE/sceKernelModule.h"
+#include "Core/HLE/PopsBoot.h"
+#include "Core/Util/PSARUnpack.h"
+#include "Core/HLE/sceKernelMemory.h"
+
+#if PPSSPP_PLATFORM(SWITCH)
+// Defined in FileUtil.cpp
+extern char *realpath(const char *name, char *resolved);
+#endif
 
 static void UseLargeMem(int memsize) {
 	if (memsize != 1) {
@@ -64,11 +79,23 @@ static void UseLargeMem(int memsize) {
 	}
 }
 
-void DumpBlockDeviceAsync(std::shared_ptr<BlockDevice> bd, Path destPath, std::string title) {
-	NPDRMDemoBlockDevice *npdrmDemoBD = dynamic_cast<NPDRMDemoBlockDevice *>(bd.get());
+void DumpBlockDeviceAsync(const std::shared_ptr<BlockDevice> &mountedBD, const Path &sourcePath, Path destPath, std::string title) {
+	NPDRMDemoBlockDevice *npdrmDemoBD = dynamic_cast<NPDRMDemoBlockDevice *>(mountedBD.get());
 	if (npdrmDemoBD) {
 		INFO_LOG(Log::System, "Dumping NPDRM demo ISO... (%s)", destPath.c_str());
-		std::thread dumpThread([bd, title, destPath]() {
+		std::thread dumpThread([sourcePath, title, destPath]() {
+			SetCurrentThreadName("DumpBlockDevice");
+			AndroidJNIThreadContext jniContext;  // destPath can be a content URI.
+			// The dump opens the file itself: the mounted block device reads through the game's file loader,
+			// which is deleted when the game shuts down, and the dump may still be running then.
+			IdentifiedFileType type;
+			std::string errorString;
+			std::unique_ptr<FileLoader> loader(ResolveFileLoaderTarget(ConstructFileLoader(sourcePath), &type, &errorString));
+			std::unique_ptr<BlockDevice> bd(loader ? ConstructBlockDevice(loader.get(), &errorString) : nullptr);
+			if (!bd) {
+				ERROR_LOG(Log::System, "Failed to open %s for NPDRM demo ISO dump: %s", sourcePath.c_str(), errorString.c_str());
+				return;
+			}
 			File::CreateFullPath(destPath.NavigateUp());
 			if (File::Exists(destPath)) {
 				INFO_LOG(Log::System, "Dump file already exists, skipping: %s", destPath.c_str());
@@ -101,6 +128,29 @@ void DumpBlockDeviceAsync(std::shared_ptr<BlockDevice> bd, Path destPath, std::s
 	}
 }
 
+static bool HasUmdPlaylist(const std::shared_ptr<BlockDevice> &bd) {
+	SequentialHandleAllocator handles;
+	ISOFileSystem iso(&handles, bd);
+	return iso.GetFileInfo("/UMD_VIDEO/PLAYLIST.UMD").exists || iso.GetFileInfo("/UMD_AUDIO/PLAYLIST.UMD").exists;
+}
+
+// Detect and choose the correct media volume for multi-volume disc images
+static std::shared_ptr<BlockDevice> ChooseMediaVolume(FileLoader *fileLoader, const std::shared_ptr<BlockDevice> &bd) {
+	u32 secondStart, secondBlocks;
+	// Use the 1st volume if there's no 2nd one (the cheaper check, and the usual case), or if it
+	// already has the UMD-Video playlist.
+	if (!FindMediaVolume(bd.get(), &secondStart, &secondBlocks) || HasUmdPlaylist(bd)) {
+		return bd;
+	}
+	auto second = std::make_shared<PartitionBlockDevice>(fileLoader, bd, secondStart, secondBlocks);
+	// Validate that found 2nd volume has valid UMD-Video content
+	if (!HasUmdPlaylist(second)) {
+		return bd;
+	}
+	INFO_LOG(Log::Loader, "Using the media volume at block %u of %s", secondStart, fileLoader->GetPath().c_str());
+	return second;
+}
+
 bool MountGameISO(FileLoader *fileLoader, std::string *errorString) {
 	std::shared_ptr<IFileSystem> fileSystem;
 	std::shared_ptr<IFileSystem> blockSystem;
@@ -113,6 +163,11 @@ bool MountGameISO(FileLoader *fileLoader, std::string *errorString) {
 		if (!bd) {
 			// Can only fail if the ISO is bad.
 			return false;
+		}
+
+		// If launching via XMB and the disc has no bootable game, mount the media volume instead.
+		if (PSP_CoreParameter().fileToStart.GetFilename() == "vshmain.prx" && !UmdHasBootableGame(bd)) {
+			bd = ChooseMediaVolume(fileLoader, bd);
 		}
 
 		auto iso = std::make_shared<ISOFileSystem>(&pspFileSystem, bd);
@@ -132,7 +187,8 @@ bool LoadParamSFOFromDisc() {
 	PSPFileInfo fileInfo = pspFileSystem.GetFileInfo(sfoPath.c_str());
 	if (fileInfo.exists) {
 		std::vector<u8> paramsfo;
-		pspFileSystem.ReadEntireFile(sfoPath, paramsfo);
+		// A real PARAM.SFO is a KB or two.
+		pspFileSystem.ReadEntireFile(sfoPath, paramsfo, false, 1024 * 1024);
 		if (g_paramSFO.ReadSFO(paramsfo)) {
 			g_paramSFORaw = g_paramSFO;
 			return true;
@@ -185,6 +241,7 @@ void InitMemorySizeForGame() {
 		g_RemasterMode = true;
 		Memory::g_MemorySize = entry.memorySize;
 		g_DoubleTextureCoordinates = entry.doubleTextureCoordinates;
+		g_RemasterHLEFonts = entry.hleFonts;
 		break;
 	}
 	if (g_RemasterMode) {
@@ -324,13 +381,118 @@ static std::string FindGameUpdatePBOOT(const std::string &discId, const std::str
 			path.c_str(), updateDiscVersion.c_str(), discVersion.c_str());
 	}
 
+	// An update that isn't newer than the disc has nothing to add. A modified disc can have the
+	// update built in, and booting the stock update would replace its executable.
+	const std::string updateAppVer = sfo.GetValueString("APP_VER");
+	const std::string discAppVer = g_paramSFO.GetValueString("APP_VER");
+	int updateMajor, updateMinor, discMajor, discMinor;
+	if (sscanf(updateAppVer.c_str(), "%d.%d", &updateMajor, &updateMinor) == 2 &&
+		sscanf(discAppVer.c_str(), "%d.%d", &discMajor, &discMinor) == 2 &&
+		(updateMajor < discMajor || (updateMajor == discMajor && updateMinor <= discMinor))) {
+		NOTICE_LOG(Log::Loader, "Ignoring '%s': its app version %s isn't newer than the disc's %s",
+			path.c_str(), updateAppVer.c_str(), discAppVer.c_str());
+		return std::string();
+	}
+
 	NOTICE_LOG(Log::Loader, "Booting game update '%s' (app version %s) instead of the disc's executable",
-		path.c_str(), sfo.GetValueString("APP_VER").c_str());
+		path.c_str(), updateAppVer.c_str());
 	return path;
+}
+
+// A game patch download that was meant to be installed by the PSP's install utility (a DRM BB install
+// package, see pspReadDrmBBPackage) sits in PSP/GAME/<DISC_ID>/ as an EBOOT.PBP the XMB won't start.
+// The game's boot program installs it, but only when started with -i, which the game did itself after
+// its online download and nothing does any more. So install it here, the way psheet does: the files
+// it holds go next to it, and its own EBOOT.PBP replaces it. The .PRX modules are written as the
+// package has them rather than tied to a console, so this only happens when we can decrypt them.
+// Only a few games had such downloads. These are the ones whose modules g_kirk2Results in
+// PrxDecrypter.cpp covers; add a game here along with its entries there.
+static const char * const drmBBPackageGames[] = {
+	"UCES00279",  // Killzone: Liberation (EU)
+	"UCUS98646",  // Killzone: Liberation (US)
+};
+
+static void InstallDrmBBPackage(const std::string &discId) {
+	if (std::find(std::begin(drmBBPackageGames), std::end(drmBBPackageGames), discId) == std::end(drmBBPackageGames)) {
+		return;
+	}
+	const std::string dir = "ms0:/PSP/GAME/" + discId + "/";
+	// The boot program's check: anything smaller is the EBOOT.PBP an install leaves behind.
+	const PSPFileInfo info = pspFileSystem.GetFileInfo(dir + "EBOOT.PBP");
+	if (!info.exists || info.size <= 0x100000) {
+		return;
+	}
+
+	const char *osdId = "drmbbinstall";
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	g_OSD.SetProgressBar(osdId, di->T("Installing..."), 0.0f, 0.0f, 0.0f, 0.0f);
+
+	std::vector<u8> pbp;
+	std::vector<DrmBBFile> files;
+	u8 secureId[16];
+	if (pspFileSystem.ReadEntireFile(dir + "EBOOT.PBP", pbp) < 0 || !pspReadDrmBBPackage(pbp, nullptr, files, secureId)) {
+		g_OSD.RemoveProgressBar(osdId, false, 0.0f);
+		return;
+	}
+
+	bool hasEboot = false;
+	for (const DrmBBFile &file : files) {
+		// The names come from the package and are written into the game's folder.
+		if (!IsSafePathComponent(file.name)) {
+			WARN_LOG(Log::Loader, "Not installing %sEBOOT.PBP: bad file name '%s'", dir.c_str(), file.name.c_str());
+			g_OSD.RemoveProgressBar(osdId, false, 0.0f);
+			return;
+		}
+		if (file.name == "EBOOT.PBP") {
+			hasEboot = true;
+		} else if (endsWith(file.name, ".PRX")) {
+			std::vector<u8> out(file.data.size());
+			if (file.data.size() < 0x150 || pspDecryptPRX(file.data.data(), out.data(), (u32)file.data.size(), secureId) <= 0) {
+				WARN_LOG(Log::Loader, "Not installing %sEBOOT.PBP: can't decrypt its %s without installing it on a PSP", dir.c_str(), file.name.c_str());
+				g_OSD.RemoveProgressBar(osdId, false, 0.0f);
+				return;
+			}
+		} else {
+			// The install re-encrypts other files for the console as PGDs. Nothing we know of has any.
+			WARN_LOG(Log::Loader, "Not installing %sEBOOT.PBP: don't know what to do with its %s", dir.c_str(), file.name.c_str());
+			g_OSD.RemoveProgressBar(osdId, false, 0.0f);
+			return;
+		}
+	}
+	// psheet fails the install without one.
+	if (!hasEboot) {
+		g_OSD.RemoveProgressBar(osdId, false, 0.0f);
+		return;
+	}
+
+	auto writeFile = [](const std::string &path, const std::vector<u8> &data) {
+		const int fd = pspFileSystem.OpenFile(path, (FileAccess)(FILEACCESS_WRITE | FILEACCESS_CREATE | FILEACCESS_TRUNCATE));
+		if (fd < 0) {
+			return false;
+		}
+		const bool ok = pspFileSystem.WriteFile(fd, data.data(), data.size()) == data.size();
+		pspFileSystem.CloseFile(fd);
+		return ok;
+	};
+	// Like psheet, the new EBOOT.PBP goes in as _TEMP.PBP and is renamed last.
+	for (const DrmBBFile &file : files) {
+		const std::string path = dir + (file.name == "EBOOT.PBP" ? "_TEMP.PBP" : file.name);
+		if (!writeFile(path, file.data)) {
+			ERROR_LOG(Log::Loader, "Couldn't write %s while installing %sEBOOT.PBP", path.c_str(), dir.c_str());
+			g_OSD.RemoveProgressBar(osdId, false, 0.0f);
+			return;
+		}
+	}
+	pspFileSystem.RemoveFile(dir + "EBOOT.PBP");
+	pspFileSystem.RenameFile(dir + "_TEMP.PBP", dir + "EBOOT.PBP");
+	g_OSD.RemoveProgressBar(osdId, true, 0.0f);
+	NOTICE_LOG(Log::Loader, "Installed the game patch in %s", dir.c_str());
 }
 
 bool Load_PSP_ISO(FileLoader *fileLoader, std::string *error_string) {
 	const std::string id = g_paramSFO.GetValueString("DISC_ID");
+
+	InstallDrmBBPackage(id);
 
 	// An installed game update replaces the disc's executable - see FindGameUpdatePBOOT above.
 	std::string bootpath = FindGameUpdatePBOOT(id, g_paramSFO.GetValueString("DISC_VERSION"));
@@ -380,7 +542,7 @@ bool Load_PSP_ISO(FileLoader *fileLoader, std::string *error_string) {
 		if (pspFileSystem.GetFileInfo("disc0:/SYSTEM.CNF;1").exists || pspFileSystem.GetFileInfo("disc0:/PSX.EXE;1").exists) {
 			*error_string = "PPSSPP plays PSP games, not PlayStation 1 or 2 games.";
 		} else if (pspFileSystem.GetFileInfo("disc0:/UMD_VIDEO/PLAYLIST.UMD").exists) {
-			*error_string = "PPSSPP doesn't support UMD Video.";
+			*error_string = std::string("UMD Video plays in the XMB, which needs PSP firmware ") + UMD_VIDEO_MIN_FIRMWARE + " or later.";
 		} else if (pspFileSystem.GetFileInfo("disc0:/UMD_AUDIO/PLAYLIST.UMD").exists) {
 			*error_string = "PPSSPP doesn't support UMD Music.";
 		} else if (pspFileSystem.GetDirListing("disc0:/").empty()) {
@@ -435,10 +597,15 @@ static Path NormalizePath(const Path &path) {
 }
 
 bool Load_PSP_ELF_PBP(FileLoader *fileLoader, std::string_view discId, bool loadGameConfigs, std::string *error_string) {
-	// This is really just for headless, might need tweaking later.
+	// Set by --mount, which also lets the VSH boot with a disc in the drive.
 	if (PSP_CoreParameter().mountIsoLoader != nullptr) {
 		std::shared_ptr<BlockDevice> bd(ConstructBlockDevice(PSP_CoreParameter().mountIsoLoader, error_string));
 		if (bd) {
+			// If launching via XMB, mount the media volume if the disc has one.
+			if (fileLoader->GetPath().GetFilename() == "vshmain.prx") {
+				bd = ChooseMediaVolume(PSP_CoreParameter().mountIsoLoader, bd);
+			}
+
 			auto umd2 = std::make_shared<ISOFileSystem>(&pspFileSystem, bd);
 			auto blockSystem = std::make_shared<ISOBlockSystem>(umd2);
 
@@ -562,7 +729,104 @@ bool Load_PSP_ELF_PBP(FileLoader *fileLoader, std::string_view discId, bool load
 		g_Config.LoadGameConfig(discID);
 	}
 
-	return __KernelLoadExec(currentMIPS, finalName.c_str(), 0, error_string);
+	// The XMB coming back from a game it launched gets the args it launched it with.
+	const std::vector<u8> &vshmainArgs = PSP_CoreParameter().vshmainArgs;
+	return __KernelLoadExec(currentMIPS, finalName.c_str(), 0, error_string, vshmainArgs.empty() ? nullptr : &vshmainArgs);
+}
+
+// A PS1 EBOOT, run by the firmware's POPS manager, which loads its PS1 emulator for the game.
+bool Load_PSP_POPS(FileLoader *fileLoader, std::string *error_string) {
+	static const char *const popsmanPath = "flash0:/kd/popsman.prx";
+	if (!pspFileSystem.GetFileInfo(popsmanPath).exists) {
+		auto er = GetI18NCategory(I18NCat::ERRORS);
+		*error_string = er->T("PS1NoFirmware", "PS1 games need the PS1 emulator in the PSP's firmware, and no firmware is installed. Install firmware 6.00 to 6.61 from an official PSP update file in Settings > System > PSP firmware (XMB). Starting a PSP game whose disc has an updater on it also installs its firmware.");
+		return false;
+	}
+
+	// Its directory as host0:, as for a homebrew EBOOT. An EBOOT made from a disc image is the only file there.
+	const Path fullPath = fileLoader->GetPath();
+	std::string gamePath;
+	if (dynamic_cast<PS1EbootFileLoader *>(fileLoader)) {
+		pspFileSystem.Mount("host0:", std::make_shared<BlobFileSystem>(&pspFileSystem, fileLoader, "EBOOT.PBP"));
+		gamePath = "host0:/EBOOT.PBP";
+	} else {
+		auto fs = std::make_shared<DirectoryFileSystem>(&pspFileSystem, fullPath.NavigateUp(), FileSystemFlags::SIMULATE_FAT32 | FileSystemFlags::CARD);
+		pspFileSystem.Mount("host0:", fs);
+		gamePath = "host0:/" + fullPath.GetFilename();
+	}
+	pspFileSystem.SetStartingDirectory("host0:/");
+
+	__PopsBootInit();
+	INFO_LOG(Log::Loader, "POPS: booting %s through %s", gamePath.c_str(), popsmanPath);
+	if (!__KernelLoadExec(currentMIPS, popsmanPath, 0, error_string)) {
+		return false;
+	}
+	__PopsBootLoadModules();
+	if (!__PopsBootStartInit(fileLoader, gamePath, error_string)) {
+		return false;
+	}
+	auto sy = GetI18NCategory(I18NCat::SYSTEM);
+	g_OSD.Show(OSDType::MESSAGE_WARNING, sy->T("PS1 support is still experimental. The game might not work, or there may be glitches."), 6.0f);
+	return true;
+}
+
+// A disc with nothing on it. Every block reads as zeros, so the ISO filesystem finds no volume
+// descriptor and no files.
+class EmptyDiscBlockDevice : public BlockDevice {
+public:
+	EmptyDiscBlockDevice() : BlockDevice(nullptr) {}
+	bool ReadBlock(int blockNumber, u8 *outPtr, bool uncached) override {
+		memset(outPtr, 0, GetBlockSize());
+		return true;
+	}
+	u32 GetNumBlocks() const override { return 0; }
+	bool IsDisc() const override { return true; }
+};
+
+bool MountStateBoot(const Path &statePath, std::string *errorString) {
+	SaveState::BootInfo info;
+	if (!SaveState::PeekBootInfo(statePath, &info, errorString)) {
+		return false;
+	}
+	if (info.discID.empty()) {
+		*errorString = "The state doesn't say which game it's from";
+		return false;
+	}
+	switch (info.bootType) {
+	case SaveState::BootType::ISO:
+	{
+		// The game's open files on the disc are dropped as the state loads, and opening any
+		// file fails, so the game only gets so far.
+		auto iso = std::make_shared<ISOFileSystem>(&pspFileSystem, std::make_shared<EmptyDiscBlockDevice>());
+		auto blockSystem = std::make_shared<ISOBlockSystem>(iso);
+		pspFileSystem.Mount("umd0:", blockSystem);
+		pspFileSystem.Mount("umd1:", blockSystem);
+		pspFileSystem.Mount("umd:", blockSystem);
+		pspFileSystem.Mount("disc0:", iso);
+		break;
+	}
+	case SaveState::BootType::PBP:
+	case SaveState::BootType::ELF:
+		break;
+	default:
+		*errorString = "Can only boot states of games run from an ISO, PBP or ELF without the game";
+		return false;
+	}
+
+	g_paramSFO.SetValue("DISC_ID", info.discID, 16);
+	g_paramSFO.SetValue("DISC_VERSION", info.discVersion, 8);
+	g_paramSFO.SetValue("TITLE", SaveState::GetTitle(statePath), 128);
+	INFO_LOG(Log::Loader, "Booting state %s of %s %s without the game", statePath.c_str(), info.discID.c_str(), info.discVersion.c_str());
+	return true;
+}
+
+bool Load_PSP_StateBoot(std::string *error_string) {
+	if (PSP_CoreParameter().loadGameConfigs) {
+		g_Config.LoadGameConfig(g_paramSFO.GetDiscID());
+		System_PostUIMessage(UIMessage::CONFIG_LOADED);
+	}
+	__KernelLoadStateBootStub(currentMIPS);
+	return true;
 }
 
 bool Load_PSP_GE_Dump(FileLoader *fileLoader, std::string *error_string) {

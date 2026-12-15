@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <string_view>
 #ifndef _MSC_VER
@@ -32,12 +33,28 @@ struct ConfigBlock {
 	virtual bool CanResetToDefault() const { return false; }
 	// If a block returns false here (like Config itself does), resetting to default will happen by the old per-setting mechanism.
 	virtual bool ResetToDefault(std::string_view blockName) { return false; }
+	// For blocks that can reset themselves: a new block with the defaults of the named one, to read defaults from.
+	virtual std::unique_ptr<ConfigBlock> NewDefault(std::string_view blockName) const { return nullptr; }
 	virtual size_t Size() const { return sizeof(ConfigBlock); }  // For sanity checks
 };
 
 constexpr int PSP_MODEL_FAT = 0;
 constexpr int PSP_MODEL_SLIM = 1;
 constexpr int PSP_DEFAULT_FIRMWARE = 660;
+// Where the UI's sounds come from. The firmware ones need an installed firmware dump; without one,
+// PPSSPP's are used.
+// (Not "PPSSPP": libretro builds define that as a macro.)
+enum class UISoundStyle {
+	BUILTIN = 0,   // PPSSPP's own.
+	FIRMWARE = 1,  // The XMB's, in our menus and in the system dialogs in games, as on a PSP.
+};
+
+// How the HOME button's quit screen looks. The firmware look needs an installed firmware dump.
+enum class HomeScreenStyle {
+	BUILTIN = 0,  // PPSSPP's own.
+	FIRMWARE = 1,
+};
+
 constexpr int VOLUME_OFF = 0;
 constexpr int VOLUME_FULL = 10;
 constexpr int VOLUMEHI_FULL = 100;  // for newer volume params. will convert them all later
@@ -132,6 +149,13 @@ enum class GPUBackend {
 	OPENGL = 0,
 	DIRECT3D11 = 2,
 	VULKAN = 3,
+	METAL = 4,
+};
+
+// What an external display (a TV) shows, where the platform lets us choose. See docs/multi-swapchain.md.
+enum class ExternalDisplayMode {
+	SHOW_GAME = 0,  // The game, with the controls and the menus on the device. Needs Metal or Vulkan.
+	MIRROR = 1,  // We leave the display alone, so it shows whatever the system puts there (the phone's screen, mostly).
 };
 
 enum class DepthRasterMode {
@@ -144,6 +168,11 @@ enum class DepthRasterMode {
 enum class AudioSyncMode {
 	GRANULAR = 0,
 	CLASSIC_PITCH = 1,
+};
+
+enum class AndroidAudioApi {
+	AAUDIO = 0,
+	OPENSLES = 1,
 };
 
 // TODO: We can make this more fine-grained.
@@ -176,7 +205,11 @@ enum class DisableHLEFlags : int {
 	sceSfmt19937 = (1 << 14),
 	sceHeap = (1 << 15),
 	sceParseUri = (1 << 16),
-	Count = 17,
+	// Runs flash0:/kd/pspnet_adhoc_discover.prx on top of our adhocctl. For checking our HLE against.
+	sceNetAdhocDiscover = (1 << 17),
+	// libaac.prx, which decodes through our sceAudiocodec like libmp3.prx.
+	sceAac = (1 << 18),
+	Count = 19,
 	// TODO: Some of the networking libraries may be interesting candidates, like HTTP.
 };
 ENUM_CLASS_BITOPS(DisableHLEFlags);
@@ -233,12 +266,6 @@ enum class ShowStatusFlags {
 	BATTERY_PERCENT = 1 << 3,
 };
 
-enum class SplineQuality {
-	LOW_QUALITY = 0,
-	MEDIUM_QUALITY = 1,
-	HIGH_QUALITY = 2,
-};
-
 enum class DumpFileType {
 	EBOOT = (1 << 0),
 	PRX = (1 << 1),
@@ -254,7 +281,12 @@ enum TiltTypes {
 	TILT_DPAD,
 	TILT_ACTION_BUTTON,
 	TILT_TRIGGER_BUTTONS,
+	TILT_ANALOG_RIGHT,
 };
+
+inline bool TiltTypeIsAnalog(int type) {
+	return type == TILT_ANALOG || type == TILT_ANALOG_RIGHT;
+}
 
 enum class ScreenEdgePosition {
 	BOTTOM_LEFT = 0,
@@ -274,14 +306,19 @@ enum class DebugOverlay : int {
 	DEBUG_STATS,
 	FRAME_GRAPH,
 	FRAME_TIMING,
-#ifdef USE_PROFILER
-	FRAME_PROFILE,
-#endif
+	FRAME_PROFILE,  // Draws nothing in builds without USE_PROFILER.
 	CONTROL,
 	Audio,
 	GPU_PROFILE,
 	GPU_ALLOCATOR,
 	FRAMEBUFFER_LIST,
+	JIT_STATS,
+};
+
+enum class FrameRateLimit30 : int {
+	AUTO = 0,  // Games with the LimitFrameRateTo30 compat flag.
+	ALWAYS = 1,
+	OFF = 2,
 };
 
 // Android-only for now
@@ -301,4 +338,23 @@ enum class SkipGPUReadbackMode : int {
 enum class RemoteISOShareType : int {
 	RECENT,
 	LOCAL_FOLDER,
+};
+
+// Where the disc images in the XMB's game list come from.
+enum class XmbDiscImageSource : int {
+	OFF = 0,
+	CURRENT_FOLDER = 1,  // Config::currentDirectory
+	MEMSTICK_ISO = 2,  // ms0:/ISO, like custom firmware
+};
+
+enum class GameBrowserViewMode : int {
+	GRID = 0,
+	LIST = 1,  // XMB-style, with full size icons and the ICON1.PMF video. Old configs may have 2 (the large list) here.
+};
+
+// Which stick a gesture zone's analog stick gesture drives.
+enum class AnalogGestureStick : int {
+	OFF = 0,
+	LEFT = 1,
+	RIGHT = 2,
 };

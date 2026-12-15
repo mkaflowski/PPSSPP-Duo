@@ -172,6 +172,7 @@ bool Connection::Connect(int maxTries, double timeout, bool *cancelConnect) {
 			continue;
 		}
 		// There is at least 1 socket candidate.
+		const fd_set allFds = fds;
 
 		int selectResult = 0;
 		long timeoutHalfSeconds = floor(2 * timeout);
@@ -187,6 +188,8 @@ bool Connection::Connect(int maxTries, double timeout, bool *cancelConnect) {
 			}
 			--timeoutHalfSeconds;
 
+			// select() clears the sockets that aren't ready, so each wait needs a fresh copy.
+			fds = allFds;
 			selectResult = select(maxfd, nullptr, &fds, nullptr, &tv);
 			if (cancelConnect && *cancelConnect) {
 				WARN_LOG(Log::HTTP, "connect: cancelled (1): %s:%d", host_.c_str(), port_);
@@ -196,15 +199,21 @@ bool Connection::Connect(int maxTries, double timeout, bool *cancelConnect) {
 		if (selectResult > 0) {
 			// Something connected.  Pick the first one that did (if multiple.)
 			for (int sock : sockets) {
-				if ((intptr_t)sock_ == -1 && FD_ISSET(sock, &fds)) {
+				// Writable can also mean the attempt failed (refused, say).
+				int soError = 0;
+				socklen_t soErrorLen = sizeof(soError);
+				bool connected = FD_ISSET(sock, &fds) && getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&soError, &soErrorLen) == 0 && soError == 0;
+				if ((intptr_t)sock_ == -1 && connected) {
 					sock_ = sock;
 				} else {
 					closesocket(sock);
 				}
 			}
 
-			// Great, now we're good to go.
-			return true;
+			if ((intptr_t)sock_ != -1) {
+				// Great, now we're good to go.
+				return true;
+			}
 		} else {
 			// Fail. Close all the sockets.
 			for (int sock : sockets) {
@@ -490,8 +499,13 @@ int Client::ReadResponseEntity(net::Buffer *readbuf, const std::vector<std::stri
 		// Just sanity checking...
 		contentLength = 0;
 	}
+	if ((size_t)contentLength > maxResponseSize_) {
+		ERROR_LOG(Log::HTTP, "Response too large: %d bytes", contentLength);
+		return -1;
+	}
 
-	if (!readbuf->ReadAllWithProgress(sock(), contentLength, progress))
+	// readbuf may already hold the start of the body, read along with the headers.
+	if (readbuf->size() > maxResponseSize_ || !readbuf->ReadAllWithProgress(sock(), contentLength, progress, maxResponseSize_ - readbuf->size()))
 		return -1;
 
 	// output now contains the rest of the reply. Dechunk it.
@@ -512,7 +526,7 @@ int Client::ReadResponseEntity(net::Buffer *readbuf, const std::vector<std::stri
 		if (gzip) {
 			std::string compressed, decompressed;
 			output->TakeAll(&compressed);
-			bool result = decompress_string(compressed, &decompressed);
+			bool result = decompress_string(compressed, &decompressed, maxResponseSize_);
 			if (!result) {
 				ERROR_LOG(Log::HTTP, "Error decompressing using zlib");
 				if (progress) {
@@ -554,6 +568,15 @@ void HTTPRequest::Join() {
 	thread_.join();
 }
 
+bool HTTPRequest::Detach() {
+	if (completed_ || !thread_.joinable()) {
+		return false;
+	}
+	// Once the cancelled flag is seen, only this object is touched (Perform and SetFailed).
+	thread_.detach();
+	return true;
+}
+
 void HTTPRequest::SetFailed(int code) {
 	// TODO: Why are we not using code here?
 
@@ -572,6 +595,7 @@ int HTTPRequest::Perform(const std::string &url) {
 	if (!userAgent_.empty()) {
 		client.SetUserAgent(userAgent_);
 	}
+	client.SetMaxResponseSize(outfile_.empty() ? MAX_RESPONSE_IN_MEMORY : MAX_RESPONSE_TO_FILE);
 
 	if (!client.Resolve(fileUrl.Host().c_str(), fileUrl.Port())) {
 		ERROR_LOG(Log::HTTP, "Failed resolving %s", url.c_str());
@@ -616,6 +640,7 @@ void HTTPRequest::Do() {
 	resultCode_ = 0;
 
 	std::string downloadURL = url_;
+	int redirects = 0;
 	while (resultCode_ == 0) {
 		// This is where the new request is performed.
 		int resultCode = Perform(downloadURL);
@@ -631,6 +656,9 @@ void HTTPRequest::Do() {
 				resultCode_ = resultCode;
 			} else if (redirectURL == downloadURL || redirectURL == url_) {
 				// Simple loop detected, bail out.
+				resultCode_ = resultCode;
+			} else if (++redirects > MAX_REDIRECTS) {
+				ERROR_LOG(Log::HTTP, "Too many redirects requesting %s", url_.c_str());
 				resultCode_ = resultCode;
 			}
 

@@ -51,17 +51,20 @@ void GenerateDepalShader300(ShaderWriter &writer, const DepalConfig &config) {
 
 	// Implement the swizzle we need to simulate, if a game uses 8888 framebuffers and any other mode than "6" to access depth textures.
 	// This implements the "2" mode swizzle (it fixes up the Y direction but not X. See comments on issue #15898, Tantalus games)
-	// NOTE: This swizzle can be made to work with any power-of-2 resolution scaleFactor by shifting
-	// the bits around, but not sure how to handle 3x scaling. For now this is 1x-only (rough edges at higher resolutions).
-	if (config.bufferFormat == GE_FORMAT_DEPTH16) {
+	// The swizzle moves whole PSP pixels; at a higher render scale, a render pixel keeps its position within its PSP pixel.
+	// With depthIntoHalves, the output is twice as wide and each PSP pixel's render pixels repeat twice (see compat.ini).
+	if (config.bufferFormat == GE_FORMAT_DEPTH16 && (config.depthUpperBits == 0x2 || config.depthIntoHalves)) {
+		const float halves = config.depthIntoHalves ? 2.0f : 1.0f;
+		writer.F("  float renderX = floor(texcoord.x * texSize.x * %0.1f);\n", halves);
+		writer.F("  int x = int(floor(renderX / (scaleFactor * %0.1f)));\n", halves);
+		writer.C("  float subX = mod(renderX, scaleFactor);\n");
 		if (config.depthUpperBits == 0x2) {
 			writer.C(R"(
-  int x = int((texcoord.x / scaleFactor) * texSize.x);
   int xclear = x & 0x01F0;
-  int temp = (x - xclear) | ((x >> 1) & 0xF0) | ((x << 4) & 0x100);
-  texcoord.x = (float(temp) / texSize.x) * scaleFactor;
+  x = (x - xclear) | ((x >> 1) & 0xF0) | ((x << 4) & 0x100);
 )");
 		}
+		writer.C("  texcoord.x = (float(x) * scaleFactor + subX + 0.5) / texSize.x;\n");
 	}
 
 	// Sampling turns our texture into floating point. To avoid this, might be able
@@ -175,6 +178,7 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 		if (shift == 0 && mask == 0xFF) {
 			// Easy peasy.
 			snprintf(lookupMethod, sizeof(lookupMethod), "index.r");
+			index_multiplier = 255.0f / 256.0f;
 			formatOK = true;
 		} else {
 			// Deal with this if we find it.
@@ -188,6 +192,7 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 			const u8 rgba_shift = shift & 7;
 			if (rgba_shift == 0 && mask == 0xFF) {
 				snprintf(lookupMethod, sizeof(lookupMethod), "index.%c", rgba[shift]);
+				index_multiplier = 255.0f / 256.0f;
 			} else {
 				snprintf(lookupMethod, sizeof(lookupMethod), "mod(index.%c * %f, %d.0)", rgba[shift], 255.99f / (1 << rgba_shift), mask + 1);
 				index_multiplier = 1.0f / 256.0f;
@@ -237,10 +242,9 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 		break;
 	case GE_FORMAT_5551:
 		if (config.textureFormat == GE_TFMT_CLUT8 && mask == 0xFF && shift == 0) {
-			// Follow the intent here, and ignore g (and let's not round unnecessarily).
-			snprintf(lookupMethod, sizeof(lookupMethod), "floor(floor(index.a) * 128.0 + index.b * 64.0)");
+			// SOCOM case. #16210. The index is the pixel's high byte: a << 7 | b << 2 | g >> 3.
+			snprintf(lookupMethod, sizeof(lookupMethod), "(floor(index.a) * 128.0 + floor(index.b * 31.99) * 4.0 + floor(index.g * 3.999))");
 			index_multiplier = 1.0f / 256.0f;
-			// SOCOM case. #16210
 		} else if ((mask & (mask + 1)) == 0 && shift < 16) {
 			const char *rgba = "rrrrrgggggbbbbba";
 			const u8 rgba_shift = shift % 5;
@@ -275,13 +279,17 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 		}
 
 		if (shift < 16) {
-			index_multiplier = 1.0f / (float)(1 << shift);
-			truncate_cpy(lookupMethod, "(index.x * 65535.0)");
-
-			if ((mask & (mask + 1)) != 0) {
-				// But we'll try with the above anyway.
-				formatOK = false;
+			// (int(depth) >> shift) & mask, like the ES 3 shader. The mask goes one bit at a time, since
+			// a game can leave out the low bits (The Simpsons Game uses 0xFE).
+			writer.F("  float depthIndex = floor(floor(clamp(index.x * 65535.0, 0.0, 65535.0)) / %0.1f);\n", (float)(1 << shift));
+			writer.C("  float maskedIndex = 0.0;\n");
+			for (int bit = 0; bit < 8; bit++) {
+				if (mask & (1 << bit)) {
+					writer.F("  maskedIndex += mod(floor(depthIndex / %0.1f), 2.0) * %0.1f;\n", (float)(1 << bit), (float)(1 << bit));
+				}
 			}
+			truncate_cpy(lookupMethod, "maskedIndex");
+			index_multiplier = 1.0f / 256.0f;
 		} else {
 			formatOK = false;
 		}
@@ -299,7 +307,7 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 	// index_multiplier -= 0.01f / texturePixels;
 
 	if (!formatOK) {
-		ERROR_LOG_REPORT_ONCE(depal, Log::G3D, "%s depal unsupported: shift=%d mask=%02x offset=%d", GeBufferFormatToString(config.bufferFormat), shift, mask, config.startPos);
+		ERROR_LOG_ONCE(depal, Log::G3D, "%s depal unsupported: shift=%d mask=%02x offset=%d", GeBufferFormatToString(config.bufferFormat), shift, mask, config.startPos);
 	}
 
 	// Offset by half a texel (plus clutBase) to turn NEAREST filtering into FLOOR.
@@ -335,7 +343,8 @@ void GenerateDepalSmoothed(ShaderWriter &writer, const DepalConfig &config) {
 
 	writer.C("  float index = ").SampleTexture2D("tex", "v_texcoord").F(".%s * %0.1f;\n", sourceChannel, indexMultiplier);
 	float texturePixels = 512.f;
-	writer.F("  float coord = (index + 0.5) * %f;\n", 1.0 / texturePixels);
+	// CanUseSmoothDepal only picks this for a ramp that starts at startPos, so adding it is the same as the '|'.
+	writer.F("  float coord = (index + %0.1f) * %f;\n", config.startPos + 0.5f, 1.0 / texturePixels);
 	writer.C("  vec4 outColor = ").SampleTexture2D("pal", "vec2(coord, 0.0)").C(";\n");
 }
 
@@ -350,13 +359,11 @@ void GenerateDepalFs(ShaderWriter &writer, const DepalConfig &config) {
 	} else {
 		switch (writer.Lang().shaderLanguage) {
 		case GLSL_1xx:
-			GenerateDepalShaderFloat(writer, config);
-			break;
 		case GLSL_VULKAN:
 		case GLSL_3xx:
 		case HLSL_D3D11:
-			// Use the float shader for the SOCOM special.
-			if (config.bufferFormat == GE_FORMAT_5551 && config.textureFormat == GE_TFMT_CLUT8) {
+			// Use the float shader for GLSL 1.20 and GLES 2, and for the SOCOM special.
+			if (!writer.Lang().glslES30 || (config.bufferFormat == GE_FORMAT_5551 && config.textureFormat == GE_TFMT_CLUT8)) {
 				GenerateDepalShaderFloat(writer, config);
 			} else {
 				GenerateDepalShader300(writer, config);

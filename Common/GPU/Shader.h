@@ -60,6 +60,7 @@ struct ShaderLanguageDesc {
 	bool vertexIndex = false;
 	bool glslES30 = false;  // really glslES30Features. TODO: Clean this up.
 	bool bitwiseOps = false;
+	bool floatBitCasts = false;  // floatBitsToInt, uintBitsToFloat etc. Desktop GL got them later than bitwiseOps.
 	bool forceMatrix4x4 = false;
 	bool coefsFromBuffers = false;
 	char driverInfo[256];  // Really only GL uses this.
@@ -97,6 +98,7 @@ struct UniformDef {
 
 enum class SamplerFlags {
 	ARRAY_ON_VULKAN = 1,
+	MULTISAMPLE = 2,  // Only supported on Vulkan, read with texelFetch.
 };
 ENUM_CLASS_BITOPS(SamplerFlags);
 

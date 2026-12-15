@@ -26,6 +26,7 @@
 #include "Core/System.h"
 #include "Core/CoreTiming.h"
 #include "Core/Dialog/PSPDialog.h"
+#include "Core/HLE/PopsBoot.h"
 #include "Core/HLE/sceCtrl.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/scePower.h"
@@ -170,8 +171,10 @@ void PSPDialog::FinishVolatile() {
 
 	if (KernelVolatileMemUnlock(0) == 0) {
 		volatileLocked_ = false;
-		// Simulate modifications to volatile memory.
-		Memory::Memset(PSP_GetVolatileMemoryStart(), 0, PSP_GetVolatileMemoryEnd() - PSP_GetVolatileMemoryStart());
+		// Simulate modifications to volatile memory. Not under the PS1 emulator, which keeps its heap there.
+		if (!PopsBootActive()) {
+			Memory::Memset(PSP_GetVolatileMemoryStart(), 0, PSP_GetVolatileMemoryEnd() - PSP_GetVolatileMemoryStart());
+		}
 	}
 }
 
@@ -319,10 +322,28 @@ void PSPDialog::DoState(PointerWrap &p) {
 	}
 }
 
+static void (*g_utilityDialogSoundCallback)(UtilityDialogSound sound);
+
+void SetUtilityDialogSoundCallback(void (*callback)(UtilityDialogSound sound)) {
+	g_utilityDialogSoundCallback = callback;
+}
+
 void PSPDialog::UpdateButtons()
 {
 	lastButtons = __CtrlPeekButtons();
 	buttons = __CtrlReadLatch();
+
+	// As on a PSP, the dialogs tick when moving around and click when choosing. Once a frame, for
+	// what was just pressed.
+	if (g_utilityDialogSoundCallback && buttons && !IsFadingOut()) {
+		if (buttons & okButtonFlag) {
+			g_utilityDialogSoundCallback(UtilityDialogSound::CONFIRM);
+		} else if (buttons & cancelButtonFlag) {
+			g_utilityDialogSoundCallback(UtilityDialogSound::CANCEL);
+		} else if (buttons & (CTRL_UP | CTRL_DOWN | CTRL_LEFT | CTRL_RIGHT)) {
+			g_utilityDialogSoundCallback(UtilityDialogSound::CURSOR);
+		}
+	}
 }
 
 // Input is fine while fading in, but not while fading out: the choice has already been made.
@@ -394,12 +415,12 @@ void PSPDialog::DisplayButtons(int flags, std::string_view caption) {
 	}
 	if (flags & DS_BUTTON_OK) {
 		std::string_view text = useCaption ? safeCaption : di->T("Enter");
-		PPGeDrawImage(okButtonImg, x2, 256, 11.5f, 11.5f, textStyle);
+		PPGeDrawImage(okButtonImg, x2, 254, 11.5f, 11.5f, textStyle);
 		PPGeDrawText(text, x2 + 14.5f, 252, textStyle);
 	}
 	if (flags & DS_BUTTON_CANCEL) {
 		std::string_view text = useCaption ? safeCaption : di->T("Back");
-		PPGeDrawImage(cancelButtonImg, x1, 256, 11.5f, 11.5f, textStyle);
+		PPGeDrawImage(cancelButtonImg, x1, 254, 11.5f, 11.5f, textStyle);
 		PPGeDrawText(text, x1 + 14.5f, 252, textStyle);
 	}
 }

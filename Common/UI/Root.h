@@ -18,6 +18,9 @@ void EnableFocusMovement(bool enable);
 bool IsFocusMovementEnabled();
 View *GetFocusedView();
 void SetFocusedView(View *view, FocusFlags cause, bool force = false);
+// Scrolls the focused view into sight at the start of the next update, once it's been laid out.
+// For focusing a view that was just created, since SetFocus doesn't scroll by itself.
+void ScrollFocusedViewIntoView();
 void RemoveQueuedEventsByEvent(Event *e);
 void RemoveQueuedEventsByView(View * v);
 
@@ -32,6 +35,7 @@ class ViewGroup;
 View *FindTabOrderNeighbor(ViewGroup *root, View *focusedView, FocusMove direction);
 
 void LayoutViewHierarchy(const UIContext &dc, const UI::Margins &rootMargins, UI::ViewGroup *root, ViewLayoutMode layoutMode, bool immersiveMode);
+void LayoutViewHierarchy(const UIContext &dc, const Bounds &rootBounds, UI::ViewGroup *root);
 DialogResult UpdateViewHierarchy(ViewGroup *root, bool canEnableFocusMovement = true);
 
 enum class KeyEventResult {
@@ -54,10 +58,16 @@ enum class UISound {
 	TOGGLE_OFF,
 	ACHIEVEMENT_UNLOCKED,
 	LEADERBOARD_SUBMITTED,
+	GAME_BOOT,  // The PSP's game start intro's audio, set while it plays (GameBootAnimation).
 	COUNT,
 };
 
 void SetSoundCallback(std::function<void(UISound)> func);
+
+// Called when the user tries to activate a disabled view (tapping it, or pressing accept
+// while it's focused), so the app can say why it's disabled.
+void SetDisabledActivationCallback(std::function<void(View *)> func);
+void NotifyDisabledActivation(View *view);
 
 // This is only meant for actual UI navigation sound, not achievements.
 // Call directly into the player for other UI effects.

@@ -13,10 +13,10 @@
 #include "UI/PopupScreens.h"
 
 JitCompareScreen::JitCompareScreen() : UITabbedBaseDialogScreen(Path()) {
-	if (!MIPSComp::jit) {
+	if (!mipsr4k.jit) {
 		return;
 	}
-	JitBlockCacheDebugInterface *blockCacheDebug = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCacheDebug = mipsr4k.jit->GetBlockCacheDebugInterface();
 	// The only defaults that make sense.
 	if (blockCacheDebug->SupportsProfiling()) {
 		listSort_ = ListSort::TIME_SPENT;
@@ -43,14 +43,15 @@ void JitCompareScreen::CreateTabs() {
 			{ "Executions", "I_ARROW_DOWN" },
 		};
 		int sortCount = ARRAY_SIZE(sortMenu);
-		if (MIPSComp::jit) {
-			JitBlockCacheDebugInterface *blockCacheDebug = MIPSComp::jit->GetBlockCacheDebugInterface();
+		if (mipsr4k.jit) {
+			JitBlockCacheDebugInterface *blockCacheDebug = mipsr4k.jit->GetBlockCacheDebugInterface();
 			if (!blockCacheDebug->SupportsProfiling()) {
 				sortCount -= 2;
 			}
 		}
 
-		LinearLayout *listTopBar = tabContent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+		LinearLayout *listTopBar = tabContent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(0, 0, 0, 12))));
+		listTopBar->SetSpacing(12);
 		Choice *sortButton = new Choice(dev->T("Sort..."), new LinearLayoutParams());
 		listTopBar->Add(sortButton)->OnClick.Add([this, sortButton, sortCount](UI::EventParams &e) {
 			PopupContextMenuScreen *contextMenu = new UI::PopupContextMenuScreen(sortMenu, sortCount, I18NCat::DEVELOPER, sortButton);
@@ -75,6 +76,7 @@ void JitCompareScreen::CreateTabs() {
 			listType_ = ListType::VFPU_BLOCKS;
 			UpdateDisasm();
 		});
+		listTopBar->SetRoundCorners();
 
 		blockListContainer_ = tabContent->Add(new LinearLayout(ORIENT_VERTICAL));
 	});
@@ -107,8 +109,6 @@ void JitCompareScreen::CreateTabs() {
 		blockName_ = blockTopBar->Add(new TextView(dev->T("No block")));
 		blockStats_ = blockTopBar->Add(new TextView(""));
 
-		tabContent->Add(new Button("test"));
-
 		LinearLayout *columns = tabContent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(1.0f)));
 
 		ScrollView *midColumnScroll = columns->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(1.0f)));
@@ -133,7 +133,7 @@ void JitCompareScreen::CreateTabs() {
 }
 
 void JitCompareScreen::FillBlockList() {
-	JitBlockCacheDebugInterface *blockCacheDebug = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCacheDebug = mipsr4k.jit->GetBlockCacheDebugInterface();
 	blockList_.clear();
 	int64_t sumTotalNanos = 0;
 	int64_t sumExecutions = 0;
@@ -226,11 +226,11 @@ void JitCompareScreen::UpdateDisasm() {
 
 	using namespace UI;
 
-	if (!MIPSComp::jit) {
+	if (!mipsr4k.jit) {
 		return;
 	}
 
-	JitBlockCacheDebugInterface *blockCacheDebug = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCacheDebug = mipsr4k.jit->GetBlockCacheDebugInterface();
 
 	FillBlockList();
 
@@ -291,7 +291,7 @@ void JitCompareScreen::UpdateDisasm() {
 		for (int i = 0; i < std::min(200, (int)blockList_.size()); i++) {
 			int blockNum = blockList_[i];
 			JitBlockMeta meta = blockCacheDebug->GetBlockMeta(blockNum);
-			char temp[512], small[512];
+			char temp[512];
 			if (profiling) {
 				JitBlockProfileStats stats = blockCacheDebug->GetBlockProfileStats(blockNum);
 				int execs = (int)stats.executions;
@@ -301,8 +301,7 @@ void JitCompareScreen::UpdateDisasm() {
 			} else {
 				snprintf(temp, sizeof(temp), "%08x: %d instrs", meta.addr, meta.sizeInBytes / 4);
 			}
-			snprintf(small, sizeof(small), "Small text");
-			Choice *blockChoice = blockListContainer_->Add(new Choice(temp, small));
+			Choice *blockChoice = blockListContainer_->Add(new Choice(temp));
 			blockChoice->OnClick.Handle(this, &JitCompareScreen::OnBlockClick);
 		}
 	}
@@ -337,10 +336,10 @@ void JitCompareScreen::OnBlockClick(UI::EventParams &e) {
 }
 
 void JitCompareScreen::OnAddressChange(UI::EventParams &e) {
-	if (!MIPSComp::jit) {
+	if (!mipsr4k.jit) {
 		return;
 	}
-	JitBlockCacheDebugInterface *blockCache = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCache = mipsr4k.jit->GetBlockCacheDebugInterface();
 	if (!blockCache)
 		return;
 	u32 addr;
@@ -348,10 +347,23 @@ void JitCompareScreen::OnAddressChange(UI::EventParams &e) {
 		return;
 	if (1 == sscanf(blockAddr_->GetText().c_str(), "%08x", &addr)) {
 		if (Memory::IsValidAddress(addr)) {
-			currentBlock_ = blockCache->GetBlockNumberFromStartAddress(addr);
+			SelectBlockNum(blockCache->GetBlockNumberFromStartAddress(addr));
 			UpdateDisasm();
 		}
 	}
+}
+
+// currentBlock_ indexes the filtered and sorted list, not the block cache.
+void JitCompareScreen::SelectBlockNum(int blockNum) {
+	FillBlockList();
+	auto iter = std::find(blockList_.begin(), blockList_.end(), blockNum);
+	if (iter == blockList_.end() && blockNum >= 0 && listType_ != ListType::ALL_BLOCKS) {
+		// Filtered out, so show them all.
+		listType_ = ListType::ALL_BLOCKS;
+		FillBlockList();
+		iter = std::find(blockList_.begin(), blockList_.end(), blockNum);
+	}
+	currentBlock_ = iter != blockList_.end() ? (int)(iter - blockList_.begin()) : -1;
 }
 
 void JitCompareScreen::OnSelectBlock(UI::EventParams &e) {
@@ -363,16 +375,16 @@ void JitCompareScreen::OnSelectBlock(UI::EventParams &e) {
 }
 
 void JitCompareScreen::OnBlockAddress(UI::EventParams &e) {
-	if (!MIPSComp::jit) {
+	if (!mipsr4k.jit) {
 		return;
 	}
 
-	JitBlockCacheDebugInterface *blockCache = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCache = mipsr4k.jit->GetBlockCacheDebugInterface();
 	if (!blockCache)
 		return;
 
 	if (Memory::IsValidAddress(e.a)) {
-		currentBlock_ = blockCache->GetBlockNumberFromStartAddress(e.a);
+		SelectBlockNum(blockCache->GetBlockNumberFromStartAddress(e.a));
 	} else {
 		currentBlock_ = -1;
 	}
@@ -381,11 +393,11 @@ void JitCompareScreen::OnBlockAddress(UI::EventParams &e) {
 
 /*
 void JitCompareScreen::OnRandomBlock(int flag) {
-	std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
-	if (!MIPSComp::jit) {
+	std::lock_guard<std::recursive_mutex> guard(mipsr4k.jitLock);
+	if (!mipsr4k.jit) {
 		return;
 	}
-	JitBlockCacheDebugInterface *blockCache = MIPSComp::jit->GetBlockCacheDebugInterface();
+	JitBlockCacheDebugInterface *blockCache = mipsr4k.jit->GetBlockCacheDebugInterface();
 	if (!blockCache)
 		return;
 
@@ -423,11 +435,15 @@ void AddressPromptScreen::CreatePopupContents(UI::ViewGroup *parent) {
 
 	auto dev = GetI18NCategory(I18NCat::DEVELOPER);
 
+	ScrollView *scroll = parent->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f)));
+	LinearLayout *content = scroll->Add(new LinearLayout(ORIENT_VERTICAL));
+	content->SetSpacing(12.0f);
+
 	addrView_ = new TextView(dev->T("Enter address"), ALIGN_HCENTER, false);
-	parent->Add(addrView_);
+	content->Add(addrView_);
 
 	ViewGroup *grid = new GridLayout(GridLayoutSettings(60, 40));
-	parent->Add(grid);
+	content->Add(grid);
 
 	for (int i = 0; i < 16; ++i) {
 		char temp[16];
@@ -436,7 +452,7 @@ void AddressPromptScreen::CreatePopupContents(UI::ViewGroup *parent) {
 		grid->Add(buttons_[i])->OnClick.Handle(this, &AddressPromptScreen::OnDigitButton);
 	}
 
-	parent->Add(new Button(dev->T("Backspace")))->OnClick.Handle(this, &AddressPromptScreen::OnBackspace);
+	content->Add(new Button(dev->T("Backspace")))->OnClick.Handle(this, &AddressPromptScreen::OnBackspace);
 }
 
 void AddressPromptScreen::OnCompleted(DialogResult result) {
@@ -495,10 +511,10 @@ bool AddressPromptScreen::key(const KeyInput &key) {
 		} else if (key.keyCode == NKCODE_ENTER) {
 			TriggerFinish(DR_OK);
 		} else {
-			return UIDialogScreen::key(key);
+			return PopupScreen::key(key);
 		}
 	} else {
-		return UIDialogScreen::key(key);
+		return PopupScreen::key(key);
 	}
 	return true;
 }

@@ -10,11 +10,17 @@
 #include <GLES2/gl2ext.h>
 #define GL_BGRA_EXT 0x80E1
 #else // OpenGL
+#if PPSSPP_PLATFORM(SWITCH)
+// libnx has no GLEW. GLSwitch.h declares the same entry points and they get
+// resolved through eglGetProcAddress instead - see LibretroGLContext.
+#include "Common/GPU/OpenGL/GLSwitch.h"
+#else
 #include "GL/glew.h"
 #if defined(__APPLE__)
 #include <OpenGL/gl.h>
 #else
 #include <GL/gl.h>
+#endif
 #endif
 #endif
 
@@ -33,6 +39,24 @@
 
 #ifndef GL_MAX_EXT
 #define GL_MAX_EXT 0x8008
+#endif
+
+#ifndef GL_DEPTH_CLAMP
+// GL_DEPTH_CLAMP_EXT, from GL_EXT_depth_clamp. Not in every platform header.
+#define GL_DEPTH_CLAMP 0x864F
+#endif
+
+// From GL_EXT_texture_compression_s3tc. Not in every platform header.
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
+#endif
+
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
+#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2
+#endif
+
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
+#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3
 #endif
 
 #if defined(__ANDROID__)
@@ -57,6 +81,14 @@ typedef void (EGLAPIENTRYP PFNGLBLITFRAMEBUFFERNVPROC) (
 	GLbitfield mask, GLenum filter);
 #endif
 extern PFNGLBLITFRAMEBUFFERNVPROC glBlitFramebufferNV;
+
+#ifndef GL_ZERO_TO_ONE_EXT
+#define GL_LOWER_LEFT_EXT 0x8CA1
+#define GL_ZERO_TO_ONE_EXT 0x935F
+#endif
+// Our own name for the type and the pointer, since not every NDK header declares GL_EXT_clip_control.
+typedef void (GL_APIENTRYP PPSSPP_PFNGLCLIPCONTROLEXTPROC) (GLenum origin, GLenum depth);
+extern PPSSPP_PFNGLCLIPCONTROLEXTPROC glClipControlEXTFunc;
 
 #if PPSSPP_PLATFORM(IOS)
 extern PFNGLDISCARDFRAMEBUFFEREXTPROC glDiscardFramebufferEXT;

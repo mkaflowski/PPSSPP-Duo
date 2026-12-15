@@ -20,6 +20,7 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <cstdlib>
 
 #include "Core/Config.h"
 #include "Common/Data/Format/JSONReader.h"
@@ -28,6 +29,7 @@
 #include "Common/StringUtils.h"
 #include "Common/System/System.h"
 #include "Common/VR/PPSSPPVR.h"
+#include "Common/VR/VRVulkan.h"
 #include "Common/File/FileUtil.h"
 
 #if !PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(SWITCH)
@@ -41,7 +43,6 @@
 #endif
 
 namespace PPSSPP_VK {
-#if !PPSSPP_PLATFORM(IOS_APP_STORE)
 PFN_vkCreateInstance vkCreateInstance;
 PFN_vkDestroyInstance vkDestroyInstance;
 PFN_vkEnumeratePhysicalDevices vkEnumeratePhysicalDevices;
@@ -243,14 +244,11 @@ PFN_vkCreateRenderPass2 vkCreateRenderPass2;
 PFN_vkWaitForPresentKHR vkWaitForPresentKHR;
 PFN_vkGetPastPresentationTimingGOOGLE vkGetPastPresentationTimingGOOGLE;
 PFN_vkGetRefreshCycleDurationGOOGLE vkGetRefreshCycleDurationGOOGLE;
-#endif
 } // namespace PPSSPP_VK
 
 using namespace PPSSPP_VK;
 
-#if PPSSPP_PLATFORM(IOS_APP_STORE)
-// Statically linked MoltenVK
-#elif PPSSPP_PLATFORM(SWITCH)
+#if PPSSPP_PLATFORM(SWITCH)
 typedef void *VulkanLibraryHandle;
 static VulkanLibraryHandle vulkanLibrary;
 #define dlsym(x, y) nullptr
@@ -267,6 +265,7 @@ bool g_vulkanAvailabilityChecked = false;
 bool g_vulkanMayBeAvailable = false;
 static std::string g_nativeLibDir;
 
+#if !PPSSPP_PLATFORM(SWITCH)
 static PFN_vkVoidFunction LoadInstanceFunc(VkInstance instance, const char *name) {
 	PFN_vkVoidFunction funcPtr = vkGetInstanceProcAddr(instance, name);
 	if (!funcPtr) {
@@ -315,6 +314,21 @@ static PFN_vkVoidFunction LoadDeviceFuncCore(VkDevice device, const char *name, 
 #define LOAD_GLOBAL_FUNC(x) x = (PFN_ ## x)dlsym(vulkanLibrary, #x); if (!x) {INFO_LOG(Log::G3D,"Missing (global): %s", #x);}
 #define LOAD_GLOBAL_FUNC_LOCAL(lib, x) (PFN_ ## x)dlsym(lib, #x);
 
+#else // !PPSSPP_PLATFORM(SWITCH)
+// Just random stubs
+#define RTLD_NOW 0
+#define RTLD_LOCAL 1
+#define dlopen(...) NULL
+#define dlclose(...)
+#define LOAD_INSTANCE_FUNC(instance, x) x = (PFN_ ## x)NULL;
+#define LOAD_INSTANCE_FUNC_CORE(instance, x, ext_x, min_core) 
+#define LOAD_DEVICE_FUNC(instance, x) x = (PFN_ ## x)NULL;
+#define LOAD_DEVICE_FUNC_CORE(instance, x, ext_x, min_core)
+#define LOAD_GLOBAL_FUNC(x) x = (PFN_ ## x)NULL;
+
+#define LOAD_GLOBAL_FUNC_LOCAL(lib, x)  (PFN_ ## x)NULL;
+#endif // PPSSPP_PLATFORM(SWITCH)
+
 static const char * const g_deviceNameBlacklist[] = {
 	"NVIDIA:SHIELD Tablet K1",
 	"SDL:Horizon",
@@ -326,20 +340,19 @@ struct DriverBlackListEntry {
 	uint32_t minOkDriverVersion;
 };
 
-static constexpr DriverBlackListEntry g_gpuNameBlacklist[] = {
-	{"motorola:moto g", "PowerVR BXM-8-256", 0x005d9576},  // avoid an empty array
 #if PPSSPP_PLATFORM(MAC)
+static constexpr DriverBlackListEntry g_gpuNameBlacklist[] = {
 	{"", "Intel(R) Iris(TM) Graphics 6000"},
 	{"", "Intel(R) Iris(TM) Graphics 6100"},
 	{"", "Intel(R) Iris(TM) Pro Graphics 6200"},
 	{"", "Intel Iris Pro Graphics"},
-#endif
 };
+#endif
 
-#ifndef _WIN32
+#if !defined(_WIN32)
 static const char * const so_names[] = {
-#if PPSSPP_PLATFORM(IOS_APP_STORE)
-#elif PPSSPP_PLATFORM(IOS)
+#if PPSSPP_PLATFORM(IOS)
+	// Only reached by the libretro core. The app has no MoltenVK.
 	"@executable_path/Frameworks/libMoltenVK.dylib",
 	"MoltenVK",
 #elif PPSSPP_PLATFORM(MAC)
@@ -359,7 +372,24 @@ static const char * const so_names[] = {
 };
 #endif
 
-#if !PPSSPP_PLATFORM(IOS_APP_STORE)
+// The custom driver that didn't work, for VulkanTakeFailedCustomDriver.
+static std::string g_failedCustomDriver;
+
+static bool CustomDriverInUse() {
+#if PPSSPP_PLATFORM(ANDROID) && PPSSPP_ARCH(ARM64)
+	return !g_Config.sCustomDriver.empty() && g_Config.sCustomDriver != "Default";
+#else
+	return false;
+#endif
+}
+
+// Forgets the custom driver, so that the next try (and the next run) uses the system's.
+static void ForgetCustomDriver() {
+	ERROR_LOG(Log::G3D, "Custom driver '%s' failed, switching to the system driver", g_Config.sCustomDriver.c_str());
+	g_failedCustomDriver = g_Config.sCustomDriver;
+	g_Config.sCustomDriver.clear();
+}
+
 static VulkanLibraryHandle VulkanLoadLibrary(std::string *errorString) {
 #if PPSSPP_PLATFORM(SWITCH)
 	// Always unavailable, for now.
@@ -372,7 +402,7 @@ static VulkanLibraryHandle VulkanLoadLibrary(std::string *errorString) {
 	void *lib = nullptr;
 
 #if PPSSPP_PLATFORM(ANDROID) && PPSSPP_ARCH(ARM64)
-	if (!g_Config.sCustomDriver.empty() && g_Config.sCustomDriver != "Default") {
+	if (CustomDriverInUse()) {
 		const Path driverPath = g_Config.internalDataDirectory / "drivers" / g_Config.sCustomDriver;
 
 		json::JsonReader meta = json::JsonReader((driverPath / "meta.json").c_str());
@@ -385,6 +415,8 @@ static VulkanLibraryHandle VulkanLoadLibrary(std::string *errorString) {
 			File::CreateDir(tempDir);
 			File::CreateDir(fileRedirectDir);
 
+			// Driver workaround through environment variables must have been applied before this (AdrenoEnvVar).
+
 			lib = adrenotools_open_libvulkan(
 				RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_FILE_REDIRECT | ADRENOTOOLS_DRIVER_CUSTOM,
 				(std::string(tempDir.c_str()) + "/").c_str(), g_nativeLibDir.c_str(),
@@ -396,6 +428,12 @@ static VulkanLibraryHandle VulkanLoadLibrary(std::string *errorString) {
 			} else {
 				INFO_LOG(Log::G3D, "Vulkan library loaded with AdrenoTools ('%s')", g_Config.sCustomDriver.c_str());
 			}
+		} else {
+			ERROR_LOG(Log::G3D, "Custom driver '%s' has no readable meta.json", g_Config.sCustomDriver.c_str());
+		}
+		if (!lib) {
+			// The system's driver is loaded below instead.
+			ForgetCustomDriver();
 		}
 	}
 #endif
@@ -415,9 +453,7 @@ static VulkanLibraryHandle VulkanLoadLibrary(std::string *errorString) {
 	return lib;
 #endif
 }
-#endif
 
-#if !PPSSPP_PLATFORM(IOS_APP_STORE)
 static void VulkanFreeLibrary(VulkanLibraryHandle &h) {
 	if (h) {
 #if PPSSPP_PLATFORM(SWITCH)
@@ -430,7 +466,22 @@ static void VulkanFreeLibrary(VulkanLibraryHandle &h) {
 		h = nullptr;
 	}
 }
-#endif
+
+bool VulkanDisableCustomDriver() {
+	if (!CustomDriverInUse()) {
+		return false;
+	}
+	ForgetCustomDriver();
+	VulkanFreeLibrary(vulkanLibrary);
+	g_vulkanAvailabilityChecked = false;
+	return true;
+}
+
+std::string VulkanTakeFailedCustomDriver() {
+	std::string driver = std::move(g_failedCustomDriver);
+	g_failedCustomDriver.clear();
+	return driver;
+}
 
 void VulkanSetAvailable(bool available) {
 	INFO_LOG(Log::G3D, "Setting Vulkan availability to true");
@@ -443,14 +494,18 @@ void VulkanSetNativeLibDir(std::string_view nativeLibDir) {
 }
 
 bool VulkanMayBeAvailable() {
-#if PPSSPP_PLATFORM(IOS)
+#if PPSSPP_PLATFORM(IOS) && !defined(__LIBRETRO__)
+	// The app renders with Metal, and has no MoltenVK.
+	return false;
+#elif PPSSPP_PLATFORM(IOS) && !PPSSPP_PLATFORM(IOS_SIMULATOR)
+	// The deployment target (15.0) is above anything MoltenVK doesn't support.
 	g_vulkanAvailabilityChecked = true;
-	// MoltenVK does no longer seem to support iOS <= 12, despite what the docs say.
-	g_vulkanMayBeAvailable = System_GetPropertyInt(SYSPROP_SYSTEMVERSION) >= 13;
-	return g_vulkanMayBeAvailable;
+	g_vulkanMayBeAvailable = true;
+	return true;
 #else
-	// Unsupported in VR at the moment
-	if (IsVREnabled()) {
+	// VR needs a runtime that takes a Vulkan session. Not cached: the config is checked before OpenXR is
+	// up, when only the driver can say no, and app-android checks again after.
+	if (IsVREnabled() && VR_VulkanUnsupported()) {
 		return false;
 	}
 
@@ -473,6 +528,8 @@ bool VulkanMayBeAvailable() {
 
 	std::string errorStr;
 	VulkanLibraryHandle lib = VulkanLoadLibrary(&errorStr);
+	// After the load, which forgets a custom driver that didn't load at all.
+	const bool usedCustomDriver = CustomDriverInUse();
 	if (!lib) {
 		INFO_LOG(Log::G3D, "Vulkan loader: Library not available: %s", errorStr.c_str());
 		g_vulkanAvailabilityChecked = true;
@@ -494,6 +551,7 @@ bool VulkanMayBeAvailable() {
 	std::vector<VkPhysicalDevice> devices;
 	bool anyGood = false;
 	const char *instanceExtensions[10]{};
+	bool portabilityFound = false;
 	VkInstance instance = VK_NULL_HANDLE;
 	VkResult res = VK_SUCCESS;
 	uint32_t physicalDeviceCount = 0;
@@ -544,6 +602,11 @@ bool VulkanMayBeAvailable() {
 			platformSurfaceExtensionFound = true;
 			// Note: Can't stop here - the enumeration order isn't specified anywhere, so VK_KHR_surface
 			// may well come after the platform one, and we need both.
+#if PPSSPP_PLATFORM(MAC)
+		} else if (!strcmp(iter.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+			// See VulkanContext::CreateInstance.
+			portabilityFound = true;
+#endif
 		} else if (!strcmp(iter.extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) {
 			instanceExtensions[ci.enabledExtensionCount++] = VK_KHR_SURFACE_EXTENSION_NAME;
 			surfaceExtensionFound = true;
@@ -576,6 +639,10 @@ bool VulkanMayBeAvailable() {
 	info.pEngineName = "VulkanCheckerEngine";
 	ci.pApplicationInfo = &info;
 	ci.flags = 0;
+	if (portabilityFound) {
+		instanceExtensions[ci.enabledExtensionCount++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+		ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+	}
 	INFO_LOG(Log::G3D, "VulkanMayBeAvailable: Calling vkCreateInstance");
 	res = localCreateInstance(&ci, nullptr, &instance);
 	if (res != VK_SUCCESS) {
@@ -611,6 +678,7 @@ bool VulkanMayBeAvailable() {
 		{
 			// Check with the device blacklist.
 			bool blacklisted = false;
+#if PPSSPP_PLATFORM(MAC)
 			for (size_t i = 0; i < ARRAY_SIZE(g_gpuNameBlacklist); i++) {
 				if (startsWith(hwDeviceName, g_gpuNameBlacklist[i].deviceNamePrefix)) {
 					if (equals(props.deviceName, g_gpuNameBlacklist[i].gpuDeviceName)) {
@@ -624,6 +692,7 @@ bool VulkanMayBeAvailable() {
 					}
 				}
 			}
+#endif
 			// Note: Must not overwrite the verdict from a previously seen device, one good one is enough.
 			anyGood = anyGood || !blacklisted;
 			if (!blacklisted) {
@@ -659,17 +728,16 @@ bail:
 	}
 	if (!g_vulkanMayBeAvailable) {
 		WARN_LOG(Log::G3D, "Vulkan with working device not detected.");
+		// Try the system's driver before giving up on Vulkan.
+		if (usedCustomDriver && VulkanDisableCustomDriver()) {
+			return VulkanMayBeAvailable();
+		}
 	}
 	return g_vulkanMayBeAvailable;
 #endif
 }
 
 bool VulkanLoad(std::string *errorStr) {
-#if PPSSPP_PLATFORM(IOS_APP_STORE)
-	INFO_LOG(Log::G3D, "iOS: Vulkan doesn't need loading");
-	return true;
-#else
-
 	if (!vulkanLibrary) {
 		vulkanLibrary = VulkanLoadLibrary(errorStr);
 		if (!vulkanLibrary) {
@@ -695,15 +763,9 @@ bool VulkanLoad(std::string *errorStr) {
 		VulkanFreeLibrary(vulkanLibrary);
 		return false;
 	}
-#endif
 }
 
 bool VulkanLoadFromGetInstanceProcAddr(VkInstance instance, PFN_vkGetInstanceProcAddr getInstanceProcAddr) {
-#if PPSSPP_PLATFORM(IOS_APP_STORE)
-	// MoltenVK is linked statically, the functions are already there - there are no function pointers to fill in.
-	INFO_LOG(Log::G3D, "iOS: Vulkan doesn't need loading");
-	return true;
-#else
 	vkGetInstanceProcAddr = getInstanceProcAddr;
 	vkCreateInstance = (PFN_vkCreateInstance)getInstanceProcAddr(nullptr, "vkCreateInstance");
 	// Per the Vulkan spec, vkGetDeviceProcAddr is not one of the handful of commands queryable with a
@@ -721,11 +783,9 @@ bool VulkanLoadFromGetInstanceProcAddr(VkInstance instance, PFN_vkGetInstancePro
 		ERROR_LOG(Log::G3D, "VulkanLoadFromGetInstanceProcAddr: Failed to load Vulkan base functions");
 		return false;
 	}
-#endif
 }
 
 void VulkanLoadInstanceFunctions(VkInstance instance, const VulkanExtensions &enabledExtensions, uint32_t vulkanInstanceApiVersion) {
-#if !PPSSPP_PLATFORM(IOS_APP_STORE)
 	INFO_LOG(Log::G3D, "Loading Vulkan instance functions. Instance API version: %08x (%d.%d.%d)", vulkanInstanceApiVersion, VK_API_VERSION_MAJOR(vulkanInstanceApiVersion), VK_API_VERSION_MINOR(vulkanInstanceApiVersion), VK_API_VERSION_PATCH(vulkanInstanceApiVersion));
 	// OK, let's use the above functions to get the rest.
 	LOAD_INSTANCE_FUNC(instance, vkDestroyInstance);
@@ -794,14 +854,12 @@ void VulkanLoadInstanceFunctions(VkInstance instance, const VulkanExtensions &en
 	}
 
 	INFO_LOG(Log::G3D, "Vulkan instance functions loaded.");
-#endif
 }
 
 // On some implementations, loading functions (that have Device as their first parameter) via vkGetDeviceProcAddr may
 // increase performance - but then these function pointers will only work on that specific device. Thus, this loader is not very
 // good for multi-device - not likely we'll ever try that anyway though.
 void VulkanLoadDeviceFunctions(VkDevice device, const VulkanExtensions &enabledExtensions, uint32_t vulkanDeviceApiVersion) {
-#if !PPSSPP_PLATFORM(IOS_APP_STORE)
 	INFO_LOG(Log::G3D, "Loading Vulkan device functions. Device API version: %08x (%d.%d.%d)", vulkanDeviceApiVersion, VK_API_VERSION_MAJOR(vulkanDeviceApiVersion), VK_API_VERSION_MINOR(vulkanDeviceApiVersion), VK_API_VERSION_PATCH(vulkanDeviceApiVersion));
 
 	LOAD_DEVICE_FUNC(device, vkQueueSubmit);
@@ -942,13 +1000,10 @@ void VulkanLoadDeviceFunctions(VkDevice device, const VulkanExtensions &enabledE
 		LOAD_DEVICE_FUNC_CORE(device, vkGetDeviceBufferMemoryRequirements, vkGetDeviceBufferMemoryRequirementsKHR, VK_API_VERSION_1_3);
 		LOAD_DEVICE_FUNC_CORE(device, vkGetDeviceImageMemoryRequirements, vkGetDeviceImageMemoryRequirementsKHR, VK_API_VERSION_1_3);
 	}
-#endif
 }
 
 void VulkanFree() {
-#if !PPSSPP_PLATFORM(IOS_APP_STORE)
 	VulkanFreeLibrary(vulkanLibrary);
-#endif
 }
 
 const char *VulkanResultToString(VkResult res) {
@@ -997,3 +1052,35 @@ const char *VulkanResultToString(VkResult res) {
 		return temp;
 	}
 }
+
+static const AdrenoEnvVarDef adrenoEnvVarDefs[] = {
+	{"enable_tp_ubwc_flag_hint", AdrenoEnvVar::enable_tp_ubwc_flag_hint},
+	{"storage_8bit", AdrenoEnvVar::storage_8bit},
+};
+
+const AdrenoEnvVarDef *GetAdrenoEnvVarDefs(int *count) {
+	*count = ARRAY_SIZE(adrenoEnvVarDefs);
+	return adrenoEnvVarDefs;
+}
+
+void VulkanApplyCustomDriverEnvVars(AdrenoEnvVar envVars) {
+	std::string FD_DEV_FEATURES;
+	for (int i = 0; i < ARRAY_SIZE(adrenoEnvVarDefs); i++) {
+		const char *value = (envVars & adrenoEnvVarDefs[i].var) ? "1" : "0";
+		if (!FD_DEV_FEATURES.empty()) {
+			FD_DEV_FEATURES += ",";
+		}
+		FD_DEV_FEATURES += adrenoEnvVarDefs[i].name;
+		FD_DEV_FEATURES += "=";
+		FD_DEV_FEATURES += value;
+	}
+
+	// Simply set the environment variable, AdrenoTools will pick it up.
+#if PPSSPP_PLATFORM(ANDROID) || PPSSPP_PLATFORM(LINUX)
+	setenv("FD_DEV_FEATURES", FD_DEV_FEATURES.c_str(), 1);  // 1 = overwrite existing value
+#else
+	WARN_LOG(Log::G3D, "VulkanApplyCustomDriverEnvVars: Not supported on this platform. (%s)", FD_DEV_FEATURES.c_str());
+#endif
+}
+
+const AdrenoEnvVarDef *GetAdrenoEnvVarDefs(int *count);

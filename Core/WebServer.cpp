@@ -62,6 +62,15 @@ static WebServerFlags serverFlags;
 // See WebServerSetRequireExactPort(). Atomic because it's set from whichever thread parsed the
 // command line, and read from the server thread.
 static std::atomic<bool> serverRequireExactPort;
+// See WebServerSetLoopbackOnly().
+static std::atomic<bool> serverLoopbackOnly;
+// Set when the server is asked to stop, so a registration in progress gives up instead of making
+// shutdown wait for its timeouts. A plain bool, since that's what the HTTP client polls.
+static bool registerCancelled;
+// Registration runs on its own thread, since its DNS lookup can't be cancelled and can take
+// many seconds on a bad network. The server thread mustn't wait for it, or shutdown does too.
+static std::thread registerThread;
+static std::atomic<bool> registerRunning;
 
 std::mutex g_webServerLock;
 static Path g_uploadPath;  // TODO: Supply this through registration instead.
@@ -106,15 +115,14 @@ static ServerStatus RetrieveStatus() {
 static bool RegisterServer(int port) {
 	bool success = false;
 	http::Client http(nullptr);
-	bool cancelled = false;
-	net::RequestProgress progress(&cancelled);
+	net::RequestProgress progress(&registerCancelled);
 	Buffer theVoid = Buffer::Void();
 
 	http.SetUserAgent(StringFromFormat("PPSSPP/%s", PPSSPP_GIT_VERSION));
 
 	char resource4[1024]{};
 	if (http.Resolve(REPORT_HOSTNAME, REPORT_PORT, net::DNSType::IPV4)) {
-		if (http.Connect()) {
+		if (http.Connect(2, 20.0, &registerCancelled)) {
 			std::string ip = http.GetLocalIpAsString();
 			snprintf(resource4, sizeof(resource4) - 1, "/match/update?local=%s&port=%d", ip.c_str(), port);
 
@@ -125,12 +133,16 @@ static bool RegisterServer(int port) {
 		}
 	}
 
+	if (registerCancelled) {
+		return success;
+	}
+
 	if (http.Resolve(REPORT_HOSTNAME, REPORT_PORT, net::DNSType::IPV6)) {
 		// If IPv4 was successful, don't give this as much time (it blocks and sometimes IPv6 is broken.)
 		double timeout = success ? 2.0 : 10.0;
 
 		// We register both IPv4 and IPv6 in case the other client is using a different one.
-		if (resource4[0] != 0 && http.Connect(/*maxTries=*/ 2, timeout)) {
+		if (resource4[0] != 0 && http.Connect(/*maxTries=*/ 2, timeout, &registerCancelled)) {
 			if (http.GET(http::RequestParams(resource4), &theVoid, &progress) > 0)
 				success = true;
 			theVoid.Skip(theVoid.size());
@@ -138,7 +150,7 @@ static bool RegisterServer(int port) {
 		}
 
 		// Currently, we're not using keepalive, so gotta reconnect...
-		if (http.Connect(/*maxTries=*/ 2, timeout)) {
+		if (http.Connect(/*maxTries=*/ 2, timeout, &registerCancelled)) {
 			char resource6[1024] = {};
 			std::string ip = http.GetLocalIpAsString();
 			snprintf(resource6, sizeof(resource6) - 1, "/match/update?local=%s&port=%d", ip.c_str(), port);
@@ -300,7 +312,10 @@ static void DiscHandler(const http::ServerRequest &request, const Path &filename
 			s64 chunklen = std::min(len - pos, (s64)CHUNK_SIZE);
 			if (fread(buf, chunklen, 1, fp) != 1)
 				break;
-			request.Out()->Push(buf, chunklen);
+			if (!request.Out()->Push(buf, chunklen)) {
+				// The client stopped reading or went away. Each failed Push already waited a while.
+				break;
+			}
 		}
 		fclose(fp);
 		delete[] buf;
@@ -580,11 +595,6 @@ enum class MultiPartResult {
 	Done,
 };
 
-static bool IsSafeUploadFilename(std::string_view filename) {
-	return !filename.empty() && filename != "." && filename != ".." &&
-		filename.find_first_of("/\\") == std::string_view::npos;
-}
-
 static MultiPartResult HandleMultipartPart(const http::ServerRequest &request, std::string boundary, const Path &uploadPath, ProgressTracker &progress) {
 	std::string firstBoundary = request.In()->ReadLine();
 	if (firstBoundary != "--" + boundary) {
@@ -625,7 +635,7 @@ static MultiPartResult HandleMultipartPart(const http::ServerRequest &request, s
 		}
 	}
 
-	if (!IsSafeUploadFilename(filename)) {
+	if (!IsSafePathComponent(filename)) {
 		ERROR_LOG(Log::HTTP, "Invalid upload filename");
 		return MultiPartResult::RequestError;
 	}
@@ -674,10 +684,11 @@ static MultiPartResult HandleMultipartPart(const http::ServerRequest &request, s
 		}
 		progress.AddBytes(readBytes);
 		bytesTransferred += readBytes;
-		if (readBytes == 0 && !terminatorFound && (request.In()->AtEnd() || request.In()->HasError())) {
-			// Peer went away mid-upload (a cancelled browser upload, say). Without this the loop
-			// spins forever, which also blocks web server shutdown since it joins its threads.
-			ERROR_LOG(Log::HTTP, "Connection closed during upload of '%s'", filename.c_str());
+		// ReadBinaryUntilTerminator doesn't wait, so wait here for more data when there was none.
+		if (readBytes == 0 && !terminatorFound && !request.In()->Block()) {
+			// Peer went away mid-upload (a cancelled browser upload, say), or stopped sending. Without
+			// this the loop spins forever, which also blocks web server shutdown since it joins its threads.
+			ERROR_LOG(Log::HTTP, "Connection closed or timed out during upload of '%s'", filename.c_str());
 			if (fp) {
 				fclose(fp);
 				File::Delete(destPath);
@@ -821,6 +832,43 @@ void OpenWebDebugger() {
 	System_LaunchUrl(LaunchUrlType::BROWSER_URL, "http://localhost:" + std::to_string(g_Config.iRemoteISOPort) + "/debugger/index.html");
 }
 
+// Called from the server thread.
+static void StartRegisterServer(int port) {
+	if (registerRunning) {
+		// The previous attempt is still stuck. Try again next time.
+		return;
+	}
+	if (registerThread.joinable()) {
+		registerThread.join();
+	}
+	registerRunning = true;
+	registerThread = std::thread([port]() {
+		SetCurrentThreadName("RegisterServer");
+		AndroidJNIThreadContext context;
+		RegisterServer(port);
+		registerRunning = false;
+	});
+}
+
+// Called from the server thread on its way out. Cancelling makes connecting and the request give
+// up, but not a DNS lookup in progress, so leave a thread that's still in one to finish alone.
+//
+// Detaching is safe because the thread only uses its own http::Client, the two statics above and
+// the log (which drops messages after LogManager::Shutdown(), and is never freed while the app
+// runs). If the server is restarted before it finishes, it may still register the old port, and
+// StartRegisterServer() skips registering until it's done. Only a process exit during the lookup
+// can catch it, the same as the download threads.
+static void FinishRegisterServer() {
+	if (!registerThread.joinable()) {
+		return;
+	}
+	if (registerRunning) {
+		registerThread.detach();
+	} else {
+		registerThread.join();
+	}
+}
+
 static void WebServerThread() {
 	SetCurrentThreadName("HTTPServer");
 
@@ -833,7 +881,10 @@ static void WebServerThread() {
 	http->RegisterHandler("/debugger", &ForwardDebuggerRequest);
 	http->RegisterHandler("/upload_file", &HandleUploadPost);
 
-	if (!http->Listen(g_Config.iRemoteISOPort, "debugger-webserver")) {
+	auto listen = [http](int port) {
+		return serverLoopbackOnly ? http->ListenLoopback(port, "debugger-webserver") : http->Listen(port, "debugger-webserver");
+	};
+	if (!listen(g_Config.iRemoteISOPort)) {
 		if (serverRequireExactPort) {
 			// Someone asked for this specific port (--debugger=PORT) - see
 			// WebServerSetRequireExactPort(). Coming up on a different one would just look like
@@ -847,24 +898,37 @@ static void WebServerThread() {
 			UpdateStatus(ServerStatus::FINISHED);
 			return;
 		}
-		if (!http->Listen(0, "debugger-webserver")) {
+		if (!listen(0)) {
 			ERROR_LOG(Log::FileSystem, "Unable to listen on any port (debugger - webserver)");
 			UpdateStatus(ServerStatus::FINISHED);
 			return;
 		}
 	}
 
-	UpdateStatus(ServerStatus::RUNNING);
-
+	// Before RUNNING, so WebServerWaitForStartup() callers can read the port.
 	g_Config.iRemoteISOPort = http->Port();
-	RegisterServer(http->Port());
+	// We may have been asked to stop while starting up. Then we skip straight to finishing.
+	bool running = false;
+	{
+		std::lock_guard<std::mutex> guard(serverStatusLock);
+		if (serverStatus == ServerStatus::STARTING) {
+			serverStatus = ServerStatus::RUNNING;
+			running = true;
+		}
+	}
+	serverStatusCond.notify_all();
+
 	double lastRegister = time_now_d();
+	if (running) {
+		StartRegisterServer(http->Port());
+		lastRegister = time_now_d();
 
-	// NOTICE rather than INFO on purpose: with --debugger=0 the port is picked for us, and this
-	// line is the only way a client can find out which one it got.
-	NOTICE_LOG(Log::HTTP, "Entering web server loop. Listening on port %d", g_Config.iRemoteISOPort);
+		// NOTICE rather than INFO on purpose: with --debugger=0 the port is picked for us, and this
+		// line is the only way a client can find out which one it got.
+		NOTICE_LOG(Log::HTTP, "Entering web server loop. Listening on port %d", g_Config.iRemoteISOPort);
+	}
 
-	if (serverFlags & WebServerFlags::DEBUGGER) {
+	if (running && (serverFlags & WebServerFlags::DEBUGGER)) {
 		g_OSD.Show(OSDType::MESSAGE_SUCCESS, "Debugger web server running on port " + std::to_string(g_Config.iRemoteISOPort), 5.0f, "debugger");
 		g_OSD.SetClickCallback("debugger", []() {
 			OpenWebDebugger();
@@ -876,7 +940,7 @@ static void WebServerThread() {
 		http->RunSlice(webServerSliceSeconds);
 		double now = time_now_d();
 		if (now > lastRegister + 540.0) {
-			RegisterServer(http->Port());
+			StartRegisterServer(http->Port());
 			lastRegister = now;
 		}
 	}
@@ -885,6 +949,7 @@ static void WebServerThread() {
 	http->Stop();
 	StopAllDebuggers();
 	delete http;
+	FinishRegisterServer();
 
 	UpdateStatus(ServerStatus::FINISHED);
 	INFO_LOG(Log::HTTP, "Left web server loop.");
@@ -915,6 +980,7 @@ bool StartWebServer(WebServerFlags flags) {
 	case ServerStatus::STOPPED:
 		serverStatus = ServerStatus::STARTING;
 		serverFlags = flags;
+		registerCancelled = false;
 		serverThread = std::thread(&WebServerThread);
 		return true;
 
@@ -925,15 +991,20 @@ bool StartWebServer(WebServerFlags flags) {
 
 // Only removes flags.
 bool StopWebServer(WebServerFlags flags) {
-	std::lock_guard<std::mutex> guard(serverStatusLock);
-	if (serverStatus != ServerStatus::RUNNING) {
-		return false;
-	}
+	{
+		std::lock_guard<std::mutex> guard(serverStatusLock);
+		// While STARTING too, or the server thread is never told to stop.
+		if (serverStatus != ServerStatus::RUNNING && serverStatus != ServerStatus::STARTING) {
+			return false;
+		}
 
-	serverFlags &= ~flags;
-	if (serverFlags == WebServerFlags::NONE) {
-		serverStatus = ServerStatus::STOPPING;
+		serverFlags &= ~flags;
+		if (serverFlags == WebServerFlags::NONE) {
+			serverStatus = ServerStatus::STOPPING;
+			registerCancelled = true;
+		}
 	}
+	serverStatusCond.notify_all();
 	return true;
 }
 
@@ -953,8 +1024,16 @@ bool WebServerStopped(WebServerFlags flags) {
 void ShutdownWebServer() {
 	StopWebServer(WebServerFlags::ALL);
 
-	if (serverStatus != ServerStatus::STOPPED)
+	// Join outside the lock, which the server thread takes on its way out.
+	bool started;
+	{
+		std::lock_guard<std::mutex> guard(serverStatusLock);
+		started = serverStatus != ServerStatus::STOPPED;
+	}
+	if (started) {
 		serverThread.join();
+	}
+	std::lock_guard<std::mutex> guard(serverStatusLock);
 	serverStatus = ServerStatus::STOPPED;
 }
 
@@ -968,6 +1047,10 @@ int WebServerPort() {
 
 void WebServerSetRequireExactPort(bool require) {
 	serverRequireExactPort = require;
+}
+
+void WebServerSetLoopbackOnly(bool loopbackOnly) {
+	serverLoopbackOnly = loopbackOnly;
 }
 
 bool WebServerWaitForStartup() {

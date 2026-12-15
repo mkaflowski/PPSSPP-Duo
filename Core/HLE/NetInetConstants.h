@@ -9,6 +9,7 @@ enum {
 	ERROR_NET_INTERNAL = 0x80410002,
 	ERROR_NET_INVALID_ARG = 0x80410003,
 	ERROR_NET_NO_ENTRY = 0x80410004,
+	ERROR_NET_NOT_ENOUGH_STACK = 0x80410005,
 
 	// pspnet_core
 	ERROR_NET_CORE_NOT_TERMINATED = 0x80410101,
@@ -72,7 +73,7 @@ enum {
 #define	PSP_NET_INET_SOCK_SEQPACKET		5			// sequenced packet stream 
 #define	PSP_NET_INET_SOCK_CONN_DGRAM	6			// connection-orientated datagram
 #define PSP_NET_INET_SOCK_DCCP			PSP_NET_INET_SOCK_CONN_DGRAM	// Datagram Congestion Control Protocol
-#define PSP_NET_INET_SOCK_PACKET		10			// Linux specific way of getting packets at the dev level. For writing rarp and other similar things on the user level // SOCK_PACKET is an obsolete socket type to receive raw packets directly from the device driver
+#define PSP_NET_INET_SOCK_PACKET		10			// Not Linux's SOCK_PACKET: TCP underneath, but each recv returns at most what one send sent, and it doesn't connect to a SOCK_STREAM socket (pspautotests net/inet/socktypes)
 #define	PSP_NET_INET_SOCK_TYPE_MASK		0x000F		// mask that covers the above
 // Flags to be ORed into the type parameter of socket and socketpair and used for the flags parameter of paccept.
 #define	PSP_NET_INET_SOCK_CLOEXEC		0x10000000	// set close on exec on socket 
@@ -214,13 +215,15 @@ enum {
 #define	PSP_NET_INET_AF_MAX			31
 
 // Infrastructure ERRNO Values (similar to this https://github.com/eblot/newlib/blob/master/newlib/libc/include/sys/errno.h ?)
-#define	ERROR_INET_EINTR			4	// Interrupted system call 
+#define	ERROR_INET_EPERM			1	// Operation not permitted
+#define	ERROR_INET_EINTR			4	// Interrupted system call
 #define ERROR_INET_EBADF			9	//0x09  // Or was it 0x80010009 (SCE_ERROR_ERRNO_EBADF/SCE_KERNEL_ERROR_ERRNO_INVALID_FILE_DESCRIPTOR) ?
 #define ERROR_INET_EAGAIN			11	//0x0B  // Or was it 0x8001000B (SCE_ERROR_ERRNO_EAGAIN) ?
 #define ERROR_INET_EWOULDBLOCK		ERROR_INET_EAGAIN // Operation would block
 #define	ERROR_INET_EACCES			13	// Permission denied 
 #define	ERROR_INET_EFAULT			14	// Bad address 
 #define	ERROR_INET_EINVAL			22	// Invalid argument 
+#define	ERROR_INET_EMFILE			24	// Too many open files (pspautotests net/inet/errors)
 #define	ERROR_INET_ENOSPC			28	// No space left on device
 #define	ERROR_INET_EPIPE			32	// Broken pipe
 #define	ERROR_INET_ENOMSG			35	// No message of desired type
@@ -324,6 +327,5 @@ int convertSockoptNamePSP2Host(int optname, int level);
 int convertSockoptNameHost2PSP(int optname, int level);
 std::string inetSockoptName2str(int optname, int level);
 int convertInetErrnoHost2PSP(int error);
-int convertInetErrno2PSPError(int error);
 const char *convertInetErrno2str(int error);
 std::string convertNetError2str(uint32_t errorCode);

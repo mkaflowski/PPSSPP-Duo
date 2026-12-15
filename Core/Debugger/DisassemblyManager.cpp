@@ -691,6 +691,18 @@ bool DisassemblyOpcode::disassemble(u32 address, DisassemblyLineInfo &dest, bool
 	return true;
 }
 
+void DisassembleOpcodeLine(u32 address, MIPSOpcode op, bool insertSymbols, DisassemblyLineInfo &dest, DebugInterface *cpuDebug) {
+	char opcode[64], arguments[256];
+	char dizz[512];
+	MIPSDisAsm(op, address, dizz, sizeof(dizz));
+	parseDisasm(dizz, opcode, sizeof(opcode), arguments, sizeof(arguments), insertSymbols);
+	dest.type = DISTYPE_OPCODE;
+	dest.name = opcode;
+	dest.params = arguments;
+	dest.totalSize = 4;
+	dest.info = MIPSAnalyst::GetOpcodeInfo(cpuDebug, address);
+}
+
 void DisassemblyOpcode::getBranchLines(u32 start, u32 size, std::vector<BranchLine>& dest)
 {
 	if (start < address)
@@ -986,7 +998,7 @@ bool GetDisasmAddressText(u32 address, char *dest, size_t bufSize, bool abbrevia
 		}
 	} else {
 		if (showData) {
-			const u32 encoding = Memory::Read_Instruction(address, true).encoding;
+			const u32 encoding = Memory::Read_Instruction(address).encoding;
 			snprintf(dest, bufSize, "%08X %08X", address, encoding);
 		} else {
 			snprintf(dest, bufSize, "%08X", address);

@@ -5,8 +5,10 @@
 #include "Common/CPUDetect.h"
 #include "Common/StringUtils.h"
 #include "Common/Data/Text/StringWriter.h"
+#include "Common/Data/Text/Parsers.h"
 
 #include "Core/MIPS/MIPS.h"
+#include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/HW/Display.h"
 #include "Core/FrameTiming.h"
 #include "Core/HLE/sceSas.h"
@@ -19,6 +21,9 @@
 #include "Core/Reporting.h"
 #include "Core/CwCheat.h"
 #include "Core/Core.h"
+#include "Core/CoreTiming.h"
+#include "Core/MemMap.h"
+#include "Core/SaveState.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/System.h"
 #include "Core/Util/GameDB.h"
@@ -61,6 +66,53 @@ static void DrawDebugStats(UIContext *ctx, const Bounds &bounds) {
 	ctx->Draw()->DrawTextRect(ubuntu24, w.as_view(), bounds.x + 11, bounds.y + 31, left, bounds.h - 30, 0xc0000000, FLAG_DYNAMIC_ASCII);
 	ctx->Draw()->DrawTextRect(ubuntu24, w.as_view(), bounds.x + 10, bounds.y + 30, left, bounds.h - 30, 0xFFFFFFFF, FLAG_DYNAMIC_ASCII);
 
+	ctx->Draw()->SetFontScale(1.0f, 1.0f);
+	ctx->Flush();
+	ctx->RebindTexture();
+}
+
+static void DrawJitStats(UIContext *ctx, const Bounds &bounds) {
+	FontID ubuntu24("UBUNTU24");
+
+	char statbuf[1024];
+	StringWriter w(statbuf, sizeof(statbuf));
+	if (mipsr4k.jit) {
+		MIPSComp::JitStats stats;
+		mipsr4k.jit->GetStats(&stats);
+		const double irPercent = stats.irArenaSize ? 100.0 * stats.irArenaUsed / stats.irArenaSize : 0.0;
+		w.F("Blocks: %d (%d valid)\n", stats.numBlocks, stats.numValidBlocks);
+		if (stats.codeSize) {
+			w.F("Native code: %0.2f / %0.2f MB (%0.1f%%)\n", stats.codeUsed / (1024.0 * 1024.0), stats.codeSize / (1024.0 * 1024.0),
+				100.0 * stats.codeUsed / stats.codeSize);
+			w.F("Cleared because full: %d\n", stats.codeFullClears);
+		} else {
+			w.F("IR arena: %d / %d instructions (%0.1f%%)\n", (int)stats.irArenaUsed, (int)stats.irArenaSize, irPercent);
+			w.F("Cleared because full: %d\n", stats.irArenaFullClears);
+		}
+		w.F("Invalidations: %d (%d blocks)\n", stats.invalidations, stats.invalidatedBlocks);
+		w.F("Large invalidations checking all blocks: %d (%d blocks changed)\n", stats.changedCodeChecks, stats.changedCodeBlocks);
+
+		const MIPSComp::JitCompileTimes &t = MIPSComp::g_jitCompileTimes;
+		if (t.blocks > 0) {
+			w.F("Compiled %lld blocks, %lld MIPS -> %lld IR instructions, %0.1f ms\n",
+				(long long)t.blocks, (long long)t.mipsInstructions, (long long)t.irInstructions, t.CompileNanos() * 1e-6);
+			// Phases are only timed while this shows.
+			const double perBlock = 1e-3 / std::max<int64_t>(1, t.phaseBlocks);  // ns -> us per block
+			w.F("Per block (us), of the %lld compiled while this shows: frontend %0.1f, passes %0.1f, backend %0.1f, finalize %0.1f. Slowest %0.1f\n",
+				(long long)t.phaseBlocks, t.frontendNanos * perBlock, t.passNanos * perBlock, t.backendNanos * perBlock, t.finalizeNanos * perBlock,
+				t.maxBlockNanos * 1e-3);
+			w.F("Per MIPS instruction: %0.2f us\n", t.TotalNanos() * 1e-3 / std::max<int64_t>(1, t.mipsInstructions));
+			w.F("Invalidation: %0.1f ms, full clears: %d, %0.1f ms\n", t.invalidateNanos * 1e-6, t.clears, t.clearNanos * 1e-6);
+		}
+	} else {
+		w.W("No JIT (interpreter)\n");
+	}
+
+	ctx->Flush();
+	ctx->BindFontTexture();
+	ctx->Draw()->SetFontScale(.7f, .7f);
+	ctx->Draw()->DrawTextRect(ubuntu24, w.as_view(), bounds.x + 11, bounds.y + 31, bounds.w - 20, bounds.h - 30, 0xc0000000, FLAG_DYNAMIC_ASCII);
+	ctx->Draw()->DrawTextRect(ubuntu24, w.as_view(), bounds.x + 10, bounds.y + 30, bounds.w - 20, bounds.h - 30, 0xFFFFFFFF, FLAG_DYNAMIC_ASCII);
 	ctx->Draw()->SetFontScale(1.0f, 1.0f);
 	ctx->Flush();
 	ctx->RebindTexture();
@@ -112,6 +164,7 @@ static void DrawFrameTimes(UIContext *ctx, const Bounds &bounds) {
 	float *sleepHistory;
 	int valid, pos;
 	float *history = __DisplayGetFrameTimes(&valid, &pos, &sleepHistory);
+	const float *jitHistory = __DisplayGetFrameJitTimes();
 	int scale = 7000;
 	int width = 600;
 
@@ -120,7 +173,10 @@ static void DrawFrameTimes(UIContext *ctx, const Bounds &bounds) {
 	int bottom = bounds.y2();
 	for (int i = 0; i < valid; ++i) {
 		double activeTime = history[i] - sleepHistory[i];
-		ctx->Draw()->vLine(bounds.x + i, bottom, bottom - activeTime * scale, 0xFF3FFF3F);
+		// JIT compile time at the bottom, in orange.
+		double jitTime = std::min((double)jitHistory[i], activeTime);
+		ctx->Draw()->vLine(bounds.x + i, bottom, bottom - jitTime * scale, 0xFF3F9FFF);
+		ctx->Draw()->vLine(bounds.x + i, bottom - jitTime * scale, bottom - activeTime * scale, 0xFF3FFF3F);
 		ctx->Draw()->vLine(bounds.x + i, bottom - activeTime * scale, bottom - history[i] * scale, 0x7F3FFF3F);
 	}
 	ctx->Draw()->vLine(bounds.x + pos, bottom, bottom - 512, 0xFFff3F3f);
@@ -258,18 +314,22 @@ void DrawDebugOverlay(UIContext *ctx, const Bounds &bounds, DebugOverlay overlay
 #if !PPSSPP_PLATFORM(UWP) && !PPSSPP_PLATFORM(SWITCH)
 	case DebugOverlay::GPU_PROFILE:
 		if (inGame && (g_Config.iGPUBackend == (int)GPUBackend::VULKAN || g_Config.iGPUBackend == (int)GPUBackend::OPENGL)) {
-			DrawGPUProfilerVis(ctx, gpu);
+			DrawGPUProfilerVis(ctx, ctx->GetTheme().uiFont, gpu);
 		}
 		break;
 	case DebugOverlay::GPU_ALLOCATOR:
 		if (inGame && (g_Config.iGPUBackend == (int)GPUBackend::VULKAN || g_Config.iGPUBackend == (int)GPUBackend::OPENGL)) {
-			DrawGPUMemoryVis(ctx, gpu);
+			DrawGPUMemoryVis(ctx, ctx->GetTheme().uiFont, gpu);
 		}
 		break;
 #endif
 	case DebugOverlay::FRAMEBUFFER_LIST:
 		if (inGame)
 			DrawFramebufferList(ctx, gpu, layoutBounds);
+		break;
+	case DebugOverlay::JIT_STATS:
+		if (inGame)
+			DrawJitStats(ctx, layoutBounds);
 		break;
 	default:
 		break;
@@ -286,12 +346,42 @@ static const char *CPUCoreAsString(int core) {
 	}
 }
 
+// The GPU driver version, where the backend has one.
+static std::string CrashDriverString(Draw::DrawContext *draw) {
+	switch (GetGPUBackend()) {
+	case GPUBackend::VULKAN:
+		return draw->GetInfoString(Draw::InfoField::DRIVER);
+	case GPUBackend::OPENGL:
+		// GL_RENDERER (the GPU model, where VENDORSTRING is GL_VENDOR), then GL_VERSION, which carries the driver version.
+		return draw->GetInfoString(Draw::InfoField::DRIVER) + ", " + draw->GetInfoString(Draw::InfoField::APIVERSION);
+	default:
+#ifdef _WIN32
+		return System_GetProperty(SYSPROP_GPUDRIVER_VERSION);
+#else
+		return "";
+#endif
+	}
+}
+
+// Draws a block of lines, and returns where the next block goes.
+static int DrawCrashTextBlock(UIContext *ctx, FontID font, std::string_view text, int x, int y) {
+	text = StripSpaces(text);
+	ctx->Draw()->DrawTextShadow(font, text, x, y, 0xFFFFFFFF);
+	float w, h;
+	ctx->Draw()->MeasureText(font, text, &w, &h);
+	return y + (int)h + 15;
+}
+
 void DrawCrashDump(UIContext *ctx, const Path &gamePath) {
 	const MIPSExceptionInfo &info = Core_GetExceptionInfo();
 
 	auto sy = GetI18NCategory(I18NCat::SYSTEM);
 	FontID ubuntu24("UBUNTU24");
 	std::string discID = g_paramSFO.GetDiscID();
+	const std::string discVersion = g_paramSFO.GetValueString("DISC_VERSION");
+	if (!discVersion.empty()) {
+		discID += " v" + discVersion;
+	}
 
 	std::string activeFlags = PSP_CoreParameter().compat.GetActiveFlagsString();
 	if (activeFlags.empty()) {
@@ -354,6 +444,18 @@ void DrawCrashDump(UIContext *ctx, const Path &gamePath) {
 
 	std::string sysName = System_GetProperty(SYSPROP_NAME);
 	int sysVersion = System_GetPropertyInt(SYSPROP_SYSTEMVERSION);
+	Draw::DrawContext *draw = ctx->GetDrawContext();
+	// On most APIs the vendor string is the GPU model.
+	std::string gpuName = draw->GetInfoString(Draw::InfoField::VENDORSTRING);
+	std::string apiName = draw->GetInfoString(Draw::InfoField::APINAME);
+	// Off the CPU thread, so peek.
+	std::string emulatedTime = NiceTimeFormat((int)(CoreTiming::PeekGlobalTimeUs() / 1000000));
+	std::string driver = CrashDriverString(draw);
+	if (!driver.empty()) {
+		driver = "Driver: " + driver + "\n";
+	}
+	const char *model = g_Config.iPSPModel == PSP_MODEL_FAT ? "PSP-1000" : "PSP-2000/3000";
+	const bool loadedState = SaveState::HasLoadedState();
 
 	// First column
 	y += 65;
@@ -369,18 +471,25 @@ void DrawCrashDump(UIContext *ctx, const Path &gamePath) {
 %s (%s)
 %s (%s)
 %s v%d (%s)
+%s (%s)
+%s%s, %d MB RAM
+Emulated time: %s
+Savestate loaded: %s
 %s
 )",
 ExceptionTypeAsString(info.type),
 discID.c_str(), g_paramSFO.GetValueString("TITLE").c_str(),
 versionString, build,
 sysName.c_str(), sysVersion, GetCompilerABI(),
+gpuName.c_str(), apiName.c_str(),
+driver.c_str(), model, (int)(Memory::g_MemorySize >> 20),
+emulatedTime.c_str(),
+loadedState ? "Yes" : "No",
 crcStr
 );
 
 	ctx->Draw()->SetFontScale(.7f, .7f);
-	ctx->Draw()->DrawTextShadow(ubuntu24, statbuf, x, y, 0xFFFFFFFF);
-	y += 160;
+	y = DrawCrashTextBlock(ctx, ubuntu24, statbuf, x, y);
 
 	if (info.type == MIPSExceptionType::MEMORY) {
 		snprintf(statbuf, sizeof(statbuf), R"(
@@ -392,8 +501,6 @@ info.address,
 info.accessSize,
 info.pc,
 info.info.c_str());
-		ctx->Draw()->DrawTextShadow(ubuntu24, statbuf, x, y, 0xFFFFFFFF);
-		y += 180;
 	} else if (info.type == MIPSExceptionType::BAD_EXEC_ADDR) {
 		snprintf(statbuf, sizeof(statbuf), R"(
 Destination: %s to %08x
@@ -403,29 +510,27 @@ ExecExceptionTypeAsString(info.exec_type),
 info.address,
 info.pc,
 info.ra);
-		ctx->Draw()->DrawTextShadow(ubuntu24, statbuf, x, y, 0xFFFFFFFF);
-		y += 180;
 	} else if (info.type == MIPSExceptionType::FPU) {
 		snprintf(statbuf, sizeof(statbuf), R"(
 FPU: %s
 PC: %08x
 )", FPUExceptionTypeAsString(info.fpu_type), info.pc);
-		ctx->Draw()->DrawTextShadow(ubuntu24, statbuf, x, y, 0xFFFFFFFF);
-		y += 180;
 	} else if (info.type == MIPSExceptionType::BREAK) {
 		snprintf(statbuf, sizeof(statbuf), R"(
 BREAK
 PC: %08x
 )", info.pc);
-		ctx->Draw()->DrawTextShadow(ubuntu24, statbuf, x, y, 0xFFFFFFFF);
-		y += 180;
+	} else if (info.type == MIPSExceptionType::HLE) {
+		snprintf(statbuf, sizeof(statbuf), R"(
+%s
+PC: %08x
+RA: %08x)", info.info.c_str(), info.pc, info.ra);
 	} else {
 		snprintf(statbuf, sizeof(statbuf), R"(
 Invalid / Unknown (%d)
 )", (int)info.type);
-		ctx->Draw()->DrawTextShadow(ubuntu24, statbuf, x, y, 0xFFFFFFFF);
-		y += 180;
 	}
+	y = DrawCrashTextBlock(ctx, ubuntu24, statbuf, x, y);
 
 	std::string kernelState = __KernelStateSummary();
 
@@ -457,6 +562,9 @@ Invalid / Unknown (%d)
 	if (GetLockedCPUSpeedMhz()) {
 		tips += "* Set CPU clock to default (0)\n";
 	}
+	if (loadedState) {
+		tips += "* Try from a fresh boot, without\n  loading a savestate\n";
+	}
 	if (checkingISO) {
 		tips += "* (waiting for CRC...)\n";
 	} else if (!isoOK) {
@@ -469,15 +577,22 @@ Invalid / Unknown (%d)
 		tips = "Things to try:\n" + tips;
 	}
 
+	std::string plugins = HLEPlugins::HasEnabled() ? HLEPlugins::EnabledNames() : "N";
+	if (plugins.empty()) {
+		plugins = "Y";
+	}
+
 	x += columnWidth + 10;
 	y = 85;
 	snprintf(statbuf, sizeof(statbuf),
 		"CPU Core: %s (flags: %08x)\n"
 		"Locked CPU freq: %d MHz\n"
+		"Fast memory: %s, Ignore bad memory accesses: %s\n"
 		"Cheats: %s, Plugins: %s\n%s\n\n%s",
 		CPUCoreAsString(g_Config.iCpuCore), g_Config.uJitDisableFlags,
 		GetLockedCPUSpeedMhz(),
-		CheatsInEffect() ? "Y" : "N", HLEPlugins::HasEnabled() ? "Y" : "N", activeFlags.c_str(), tips.c_str());
+		g_Config.bFastMemory ? "Y" : "N", g_Config.bIgnoreBadMemAccess ? "Y" : "N",
+		CheatsInEffect() ? "Y" : "N", plugins.c_str(), activeFlags.c_str(), tips.c_str());
 
 	ctx->Draw()->DrawTextShadow(ubuntu24, statbuf, x, y, 0xFFFFFFFF);
 	ctx->Flush();
@@ -500,14 +615,16 @@ void DrawFPS(UIContext *ctx, const Bounds &bounds) {
 		if (g_Config.iShowStatusFlags & (int)ShowStatusFlags::FPS_COUNTER) {
 			w.F("FPS: %0.1f", actual_fps);
 		} else if (g_Config.iShowStatusFlags & (int)ShowStatusFlags::SPEED_COUNTER) {
-			w.F("Speed: %0.1f%%", vps / (59.94f / 100.0f));
+			w.F("Speed: %0.1f%%", vps / ((g_Config.iDisplayRefreshRate / 60.0f * 59.94f) / 100.0f));
 		}
 	}
 	if (System_GetPropertyBool(SYSPROP_CAN_READ_BATTERY_PERCENTAGE)) {
 		if (g_Config.iShowStatusFlags & (int)ShowStatusFlags::BATTERY_PERCENT) {
 			const int percentage = System_GetPropertyInt(SYSPROP_BATTERY_PERCENTAGE);
-			// Just plain append battery. Add linebreak?
-			w.F(" Battery: %d%%", percentage);
+			// Just plain append battery. Add linebreak? Nothing without a battery.
+			if (percentage >= 0) {
+				w.F(" Battery: %d%%", percentage);
+			}
 		}
 	}
 

@@ -17,6 +17,7 @@
 
 #include "ppsspp_config.h"
 
+#include "Common/CommonWindows.h"
 #include <d3d11.h>
 #include <D3Dcompiler.h>
 
@@ -148,6 +149,7 @@ void ShaderManagerD3D11::ClearShaders() {
 }
 
 uint64_t ShaderManagerD3D11::UpdateUniforms(bool useBufferedRendering, bool pixelMapped) {
+	DirtyDepalForDraw(pixelMapped);
 	uint64_t dirty = gstate_c.GetDirtyUniforms();
 	if (dirty != 0) {
 		D3D11_MAPPED_SUBRESOURCE map;

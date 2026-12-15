@@ -99,7 +99,7 @@ static bool ParseUDFFileEntryExtent(FileLoader *fileLoader, u32 sector, UDFShort
 
 	u32 extAttrLen = ReadLE32(block.data() + 0xA8);
 	u32 allocDescLen = ReadLE32(block.data() + 0xAC);
-	u32 allocDescOffset = 0xB0 + extAttrLen;
+	const u64 allocDescOffset = 0xB0 + (u64)extAttrLen;
 	if (allocDescLen < 8 || allocDescOffset + 8 > block.size())
 		return false;
 
@@ -110,11 +110,14 @@ static bool ParseUDFRootDirectory(FileLoader *fileLoader, u32 sector, u32 partit
 	UDFShortAd extent{};
 	if (!ParseUDFFileEntryExtent(fileLoader, sector, &extent))
 		return false;
-	if (extent.length == 0)
+	// A root directory is a few KB, so this cap is very generous.
+	if (extent.length == 0 || extent.length > 1024 * 1024)
 		return false;
 
+	const u64 offset = ((u64)partitionStart + extent.position) * 2048;
+	if (offset + extent.length > fileLoader->FileSize())
+		return false;
 	dirData->resize(extent.length);
-	const u64 offset = (u64)(partitionStart + extent.position) * 2048;
 	return fileLoader->ReadAt(offset, 1, dirData->size(), dirData->data()) == dirData->size();
 }
 
@@ -191,7 +194,8 @@ static bool FindUDFLayerFileEntrySectors(FileLoader *fileLoader, u32 rootSector,
 		if (entryLen == 0 || offset + entryLen > dirData.size())
 			break;
 
-		if (tag == 0x0101 && crcLen >= 20) {
+		// The fixed part of a File Identifier Descriptor is 38 bytes.
+		if (tag == 0x0101 && crcLen >= 22) {
 			u8 fileIdLen = dirData[offset + 19];
 			u16 implUseLen = ReadLE16(&dirData[offset + 36]);
 			size_t nameOffset = offset + 38 + implUseLen;
@@ -286,10 +290,70 @@ BlockDevice *ConstructBlockDevice(FileLoader *fileLoader, std::string *errorStri
 	return device;
 }
 
-void BlockDevice::NotifyReadError() {
+bool PartitionBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached) {
+	if (blockNumber < 0 || (u32)blockNumber >= numBlocks_) {
+		memset(outPtr, 0, GetBlockSize());
+		return false;
+	}
+	if (!parent_->ReadBlock((int)(startBlock_ + blockNumber), outPtr, uncached)) {
+		memset(outPtr, 0, GetBlockSize());
+		return false;
+	}
+	return true;
+}
+
+bool PartitionBlockDevice::ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
+	if (count < 0 || minBlock > numBlocks_ || (u32)count > numBlocks_ - minBlock) {
+		return false;
+	}
+	return parent_->ReadBlocks(startBlock_ + minBlock, count, outPtr);
+}
+
+static bool ReadVolumeSize(BlockDevice *bd, u32 startBlock, u32 *volumeSize) {
+	const u32 minVolumeBlocks = 18;
+	const u32 totalBlocks = bd->GetNumBlocks();
+	if (startBlock >= totalBlocks || totalBlocks - startBlock < minVolumeBlocks) {
+		return false;
+	}
+	u8 sector[2048];
+	if (!bd->ReadBlock((int)(startBlock + 16), sector)) {
+		return false;
+	}
+	if (sector[0] != 1 || memcmp(sector + 1, "CD001", 5) != 0) {
+		return false;
+	}
+	const u32 size = ReadLE32(sector + 80);
+	if (size < minVolumeBlocks || size > totalBlocks - startBlock) {
+		return false;
+	}
+	*volumeSize = size;
+	return true;
+}
+
+bool FindMediaVolume(BlockDevice *bd, u32 *startBlock, u32 *numBlocks) {
+	// Get the size of first volume.
+	u32 firstSize;
+	if (!ReadVolumeSize(bd, 0, &firstSize)) {
+		return false;
+	}
+	// Check for media volume directly after first volume.
+	if (ReadVolumeSize(bd, firstSize, numBlocks)) {
+		*startBlock = firstSize;
+		return true;
+	}
+	// Check for a media volume at the fixed UMD-Video location.
+	const u32 umdVideoVolumeBlock = 0x5400;
+	if (firstSize < umdVideoVolumeBlock && ReadVolumeSize(bd, umdVideoVolumeBlock, numBlocks)) {
+		*startBlock = umdVideoVolumeBlock;
+		return true;
+	}
+	return false;
+}
+
+void BlockDevice::NotifyReadError(std::string_view reason) {
 	if (!reportedError_) {
 		auto err = GetI18NCategory(I18NCat::ERRORS);
-		g_OSD.Show(OSDType::MESSAGE_WARNING, err->T("Game disc read error - ISO corrupt"), GetFriendlyPath(fileLoader_->GetPath()), 6.0f);
+		g_OSD.Show(OSDType::MESSAGE_WARNING, err->T("Game disc read error - ISO corrupt"), StringFromFormat("%.*s: %s", STR_VIEW(reason), GetFriendlyPath(fileLoader_->GetPath()).c_str()), 6.0f);
 		reportedError_ = true;
 	}
 }
@@ -567,6 +631,10 @@ CISOFileBlockDevice::CISOFileBlockDevice(FileLoader *fileLoader)
 		return;
 	}
 	const u64 totalSize = hdr.total_bytes;
+	if (totalSize > MAX_CSO_IMAGE_SIZE) {
+		errorString_ = "Invalid CSO header (image is too large)";
+		return;
+	}
 	// Compute the counts without overflowing the 64-bit total size, then
 	// validate them before truncating to the 32-bit fields used by the CSO
 	// block reader. In particular, numFrames + 1 must remain representable.
@@ -615,7 +683,7 @@ CISOFileBlockDevice::CISOFileBlockDevice(FileLoader *fileLoader)
 #if COMMON_LITTLE_ENDIAN
 	index = new u32[indexSize];
 	if (fileLoader->ReadAt(headerEnd, sizeof(u32), indexSize, index) != indexSize) {
-		NotifyReadError();
+		NotifyReadError("CSO index read failed");
 		memset(index, 0, indexSize * sizeof(u32));
 	}
 #else
@@ -623,7 +691,7 @@ CISOFileBlockDevice::CISOFileBlockDevice(FileLoader *fileLoader)
 	u32_le *indexTemp = new u32_le[indexSize];
 
 	if (fileLoader->ReadAt(headerEnd, sizeof(u32), indexSize, indexTemp) != indexSize) {
-		NotifyReadError();
+		NotifyReadError("CSO index read failed");
 		memset(indexTemp, 0, indexSize * sizeof(u32_le));
 	}
 
@@ -643,13 +711,12 @@ CISOFileBlockDevice::CISOFileBlockDevice(FileLoader *fileLoader)
 		return;
 	}
 
-	// Index entries must be monotonically non-decreasing, otherwise ReadBlock()
-	// would compute a negative (underflowed) compressed read size from two
-	// adjacent entries.  Reject such files rather than reading into a fixed buffer.
+	// Some modded CSOs have index entries that go backwards, in frames the game never reads (#22921).
+	// So don't reject the file: the read functions return zeroes for such frames.
 	for (u32 i = 0; i < indexSize - 1; i++) {
 		if ((index[i] & 0x7FFFFFFF) > (index[i + 1] & 0x7FFFFFFF)) {
-			errorString_ = StringFromFormat("CSO index is not monotonic at entry %d", i);
-			return;
+			WARN_LOG(Log::Loader, "CSO index is not monotonic at entry %d, that frame is unreadable", i);
+			break;
 		}
 	}
 
@@ -678,6 +745,13 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 	const u32 nextIndexPos = index[frameNumber + 1] & 0x7FFFFFFF;
 	z_stream z{};
 
+	if (nextIndexPos < indexPos) {
+		ERROR_LOG(Log::Loader, "CSO frame %d has a negative size in the index", frameNumber);
+		NotifyReadError("CSO index is corrupt");
+		memset(outPtr, 0, GetBlockSize());
+		return false;
+	}
+
 	const u64 compressedReadPos = (u64)indexPos << indexShift;
 	const u64 compressedReadEnd = (u64)nextIndexPos << indexShift;
 	// A single frame's compressed data must fit in readBuffer.  Guard against
@@ -705,25 +779,29 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 		z.opaque = Z_NULL;
 		if (inflateInit2(&z, -15) != Z_OK) {
 			ERROR_LOG(Log::Loader, "GetBlockSize() ERROR: %s\n", (z.msg) ? z.msg : "?");
-			NotifyReadError();
+			NotifyReadError("CSO decompression failed");
 			return false;
 		}
 		z.avail_in = readSize;
 		z.next_out = frameSize == (u32)GetBlockSize() ? outPtr : zlibBuffer;
 		z.avail_out = frameSize;
 		z.next_in = readBuffer;
+		if (z.next_out == zlibBuffer) {
+			// A failed inflate leaves it half overwritten.
+			zlibBufferFrame = numFrames;
+		}
 
 		int status = inflate(&z, Z_FINISH);
 		if (status != Z_STREAM_END) {
 			ERROR_LOG(Log::Loader, "block %d: inflate : %s[%d]\n", blockNumber, (z.msg) ? z.msg : "error", status);
-			NotifyReadError();
+			NotifyReadError("CSO decompression failed");
 			inflateEnd(&z);
 			memset(outPtr, 0, GetBlockSize());
 			return false;
 		}
 		if (z.total_out != frameSize) {
 			ERROR_LOG(Log::Loader, "block %d: block size error %d != %d\n", blockNumber, (u32)z.total_out, frameSize);
-			NotifyReadError();
+			NotifyReadError("CSO block size mismatch");
 			inflateEnd(&z);
 			memset(outPtr, 0, GetBlockSize());
 			return false;
@@ -739,6 +817,9 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 }
 
 bool CISOFileBlockDevice::ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
+	if (count <= 0) {
+		return true;
+	}
 	if (count == 1) {
 		return ReadBlock(minBlock, outPtr);
 	}
@@ -780,9 +861,19 @@ bool CISOFileBlockDevice::ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
 		const u32 frameBlockOffset = block & ((1 << blockShift) - 1);
 		const u32 frameBlocks = std::min(lastBlock - block + 1, blocksPerFrame - frameBlockOffset);
 
-		if (frameReadEnd > readBufferEnd) {
-			const s64 maxNeeded = totalReadEnd - frameReadPos;
-			const size_t chunkSize = (size_t)std::min<s64>(std::min(maxNeeded, (s64)std::max(frameReadSize, CSO_READ_BUFFER_SIZE)), (s64)readBufferSize);
+		if (nextIndexPos < indexPos) {
+			ERROR_LOG(Log::Loader, "CSO frame %d has a negative size in the index", frame);
+			NotifyReadError("CSO index is corrupt");
+			memset(outPtr, 0, frameBlocks * GetBlockSize());
+			block += frameBlocks;
+			outPtr += frameBlocks * GetBlockSize();
+			continue;
+		}
+
+		// After a corrupt entry, a frame can start before what's buffered.
+		if (frameReadPos < readBufferStart || frameReadEnd > readBufferEnd) {
+			const u64 maxNeeded = std::max<u64>(totalReadEnd > frameReadPos ? totalReadEnd - frameReadPos : 0, frameReadSize);
+			const size_t chunkSize = (size_t)std::min<u64>(std::min<u64>(maxNeeded, std::max(frameReadSize, CSO_READ_BUFFER_SIZE)), readBufferSize);
 
 			const u32 readSize = (u32)fileLoader_->ReadAt(frameReadPos, 1, chunkSize, readBuffer);
 			if (readSize < chunkSize) {
@@ -801,21 +892,36 @@ bool CISOFileBlockDevice::ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
 		}
 
 		if (plain) {
-			memcpy(outPtr, rawBuffer + frameBlockOffset * GetBlockSize(), frameBlocks * GetBlockSize());
+			// The frame's data may be shorter than a full frame (or the read came up short),
+			// so only copy what's actually in the buffer.
+			const u64 available = std::min(frameReadEnd, readBufferEnd) - frameReadPos;
+			const u64 copyStart = (u64)frameBlockOffset * GetBlockSize();
+			const u64 copyBytes = (u64)frameBlocks * GetBlockSize();
+			const u64 copied = available > copyStart ? std::min(available - copyStart, copyBytes) : 0;
+			if (copied) {
+				memcpy(outPtr, rawBuffer + copyStart, (size_t)copied);
+			}
+			if (copied < copyBytes) {
+				memset(outPtr + copied, 0, (size_t)(copyBytes - copied));
+			}
 		} else {
 			z.avail_in = frameReadSize;
 			z.next_out = frameBlocks == blocksPerFrame ? outPtr : zlibBuffer;
 			z.avail_out = frameSize;
 			z.next_in = rawBuffer;
+			if (z.next_out == zlibBuffer) {
+				// A failed inflate leaves it half overwritten.
+				zlibBufferFrame = numFrames;
+			}
 
 			int status = inflate(&z, Z_FINISH);
 			if (status != Z_STREAM_END) {
 				ERROR_LOG(Log::Loader, "Inflate frame %d: failed - %s[%d]\n", frame, (z.msg) ? z.msg : "error", status);
-				NotifyReadError();
+				NotifyReadError("CSO decompression failed");
 				memset(outPtr, 0, frameBlocks * GetBlockSize());
 			} else if (z.total_out != frameSize) {
 				ERROR_LOG(Log::Loader, "Inflate frame %d: block size error %d != %d\n", frame, (u32)z.total_out, frameSize);
-				NotifyReadError();
+				NotifyReadError("CSO block size mismatch");
 				memset(outPtr, 0, frameBlocks * GetBlockSize());
 			} else if (frameBlocks != blocksPerFrame) {
 				memcpy(outPtr, zlibBuffer + frameBlockOffset * GetBlockSize(), frameBlocks * GetBlockSize());
@@ -980,14 +1086,15 @@ bool NPDRMDemoBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 	}
 
 	int lba = blockNumber - currentBlock_;
-	if (lba >= 0 && lba < blockLBAs_){
+	if (currentBlock_ >= 0 && lba >= 0 && lba < blockLBAs_){
 		memcpy(outPtr, blockBuf_ + lba*2048, 2048);
 		return true;
 	}
 
 	int block = blockNumber / blockLBAs_;
 	lba = blockNumber % blockLBAs_;
-	currentBlock_ = block * blockLBAs_;
+	// Only marked valid once blockBuf_ has been filled successfully.
+	currentBlock_ = -1;
 
 	// blockNumber comes from the caller (ultimately from guest-controlled reads, e.g.
 	// via /sce_lbn.../_size... on a raw sector open) and isn't otherwise guaranteed to be
@@ -997,6 +1104,7 @@ bool NPDRMDemoBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 	}
 
 	if (table_[block].unk_1c != 0) {
+		memset(outPtr, 0, 2048);
 		if((u32)block == (numBlocks_ - 1))
 			return true; // demos make by fake_np
 		else
@@ -1019,6 +1127,7 @@ bool NPDRMDemoBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 
 	size_t readSize = fileLoader_->ReadAt(psarOffset+table_[block].offset, 1, table_[block].size, readBuf, flags);
 	if (readSize != (size_t)table_[block].size){
+		memset(outPtr, 0, 2048);
 		if((u32)block==(numBlocks_-1))
 			return true;
 		else
@@ -1042,11 +1151,12 @@ bool NPDRMDemoBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 		int lzsize = lzrc_decompress(blockBuf_, blockSize_, readBuf, table_[block].size);
 		if(lzsize != blockSize_){
 			ERROR_LOG(Log::Loader, "LZRC decompress error! lzsize=%d\n", lzsize);
-			NotifyReadError();
+			NotifyReadError("PBP decompression failed");
 			return false;
 		}
 	}
 
+	currentBlock_ = block * blockLBAs_;
 	memcpy(outPtr, blockBuf_+lba*2048, 2048);
 	return true;
 }
@@ -1061,19 +1171,14 @@ struct ExtendedCoreFile {
 	uint64_t seekPos;
 };
 
-CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
-	: BlockDevice(fileLoader), impl_(new CHDImpl()) {
-	Path paths[8];
-	paths[0] = fileLoader->GetPath();
-	int depth = 0;
-
-	core_file_ = new ExtendedCoreFile();
-	core_file_->core.argp = fileLoader;
-	core_file_->core.fsize = [](core_file *file) -> uint64_t {
+chd_file *OpenCHDThroughLoader(FileLoader *fileLoader, std::string *error) {
+	ExtendedCoreFile *coreFile = new ExtendedCoreFile();
+	coreFile->core.argp = fileLoader;
+	coreFile->core.fsize = [](core_file *file) -> uint64_t {
 		FileLoader *loader = (FileLoader *)file->argp;
 		return loader->FileSize();
 	};
-	core_file_->core.fseek = [](core_file *file, int64_t offset, int seekType) -> int {
+	coreFile->core.fseek = [](core_file *file, int64_t offset, int seekType) -> int {
 		ExtendedCoreFile *coreFile = (ExtendedCoreFile *)file;
 		switch (seekType) {
 		case SEEK_SET:
@@ -1093,19 +1198,34 @@ CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
 		}
 		return 0;
 	};
-	core_file_->core.fread = [](void *out_data, size_t size, size_t count, core_file *file) {
+	coreFile->core.fread = [](void *out_data, size_t size, size_t count, core_file *file) {
 		ExtendedCoreFile *coreFile = (ExtendedCoreFile *)file;
 		FileLoader *loader = (FileLoader *)file->argp;
+		if (size == 0) {
+			return (size_t)0;
+		}
 		uint64_t totalSize = size * count;
-		loader->ReadAt(coreFile->seekPos, totalSize, out_data);
-		coreFile->seekPos += totalSize;
-		return size * count;
+		size_t bytesRead = loader->ReadAt(coreFile->seekPos, totalSize, out_data);
+		coreFile->seekPos += bytesRead;
+		return bytesRead / size;
 	};
-	core_file_->core.fclose = [](core_file *file) {
+	coreFile->core.fclose = [](core_file *file) {
 		ExtendedCoreFile *coreFile = (ExtendedCoreFile *)file;
 		delete coreFile;
 		return 0;
 	};
+
+	chd_file *chd = nullptr;
+	chd_error err = chd_open_core_file(&coreFile->core, CHD_OPEN_READ, NULL, &chd);
+	if (err != CHDERR_NONE) {
+		*error = StringFromFormat("CHD error: %s: %s", fileLoader->GetPath().c_str(), chd_error_string(err));
+		return nullptr;
+	}
+	return chd;
+}
+
+CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
+	: BlockDevice(fileLoader), impl_(new CHDImpl()) {
 
 	/*
 	// TODO: Support parent/child CHD files.
@@ -1118,7 +1238,7 @@ CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
 	chd_error err = chd_read_header(paths[0].c_str(), &childHeader);
 	if (err != CHDERR_NONE) {
 		ERROR_LOG(Log::Loader, "Error loading CHD header for '%s': %s", paths[0].c_str(), chd_error_string(err));
-		NotifyReadError();
+		NotifyReadError("Bad CHD header");
 		return;
 	}
 
@@ -1150,7 +1270,7 @@ CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
 			// Check if parentHeader was opened
 			if (parentHeader.length == 0) {
 				ERROR_LOG(Log::Loader, "Error loading CHD '%s': parents not found", fileLoader->GetPath().c_str());
-				NotifyReadError();
+				NotifyReadError("CHD parent not found");
 				return;
 			}
 			memcpy(childHeader.parentsha1, parentHeader.parentsha1, sizeof(childHeader.parentsha1));
@@ -1158,15 +1278,22 @@ CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
 	}
 	*/
 
-	chd_file *file = nullptr;
-	chd_error err = chd_open_core_file(&core_file_->core, CHD_OPEN_READ, NULL, &file);
-	if (err != CHDERR_NONE) {
-		errorString_ = StringFromFormat("CHD error: %s: %s", paths[depth].c_str(), chd_error_string(err));
+	chd_file *file = OpenCHDThroughLoader(fileLoader, &errorString_);
+	if (!file) {
 		return;
 	}
 
 	impl_->chd = file;
 	impl_->header = chd_get_header(impl_->chd);
+
+	// We copy 2048 bytes out of each unit, and need at least one unit per hunk
+	// (otherwise the block math below divides by zero or reads outside the hunk).
+	if (impl_->header->unitbytes < 2048 || impl_->header->hunkbytes < impl_->header->unitbytes) {
+		errorString_ = StringFromFormat("CHD has unsupported unit size %d (hunk size %d)", impl_->header->unitbytes, impl_->header->hunkbytes);
+		chd_close(file);
+		impl_->chd = nullptr;
+		return;
+	}
 
 	readBuffer = new u8[impl_->header->hunkbytes];
 	currentHunk = -1;
@@ -1199,7 +1326,10 @@ bool CHDFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached) {
 		chd_error err = chd_read(impl_->chd, hunk, readBuffer);
 		if (err != CHDERR_NONE) {
 			ERROR_LOG(Log::Loader, "CHD read failed: %d %d %s", blockNumber, hunk, chd_error_string(err));
-			NotifyReadError();
+			NotifyReadError("CHD read failed");
+			currentHunk = -1;
+			memset(outPtr, 0, GetBlockSize());
+			return false;
 		}
 		currentHunk = hunk;
 	}

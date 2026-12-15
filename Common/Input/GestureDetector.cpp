@@ -9,6 +9,18 @@
 #include "Common/System/Display.h"
 
 const float estimatedInertiaDamping = 0.75f;
+// A VR controller's pointer jitters, so a press needs to move further before it becomes a drag.
+const float vrDragThresholdScale = 4.0f;
+
+// A VR pointer's distance is how far it is from where it was pressed, so jitter doesn't add up.
+// Elsewhere it's the length of the path, so a drag that comes back still counts.
+static void AddDistance(float &distance, float pos, float lastPos, float downPos, bool vrPointer) {
+	if (vrPointer) {
+		distance = fabsf(pos - downPos);
+	} else {
+		distance += fabsf(pos - lastPos);
+	}
+}
 
 GestureDetector::GestureDetector() {
 	memset(pointers, 0, sizeof(pointers));
@@ -20,7 +32,13 @@ TouchInput GestureDetector::Update(const TouchInput &touch, const Bounds &bounds
 	}
 	// Mouse / 1-finger-touch control.
 	Pointer &p = pointers[touch.id];
-	if ((touch.flags & TouchInputFlags::DOWN) && bounds.Contains(touch.x, touch.y)) {
+	const bool pressed = (touch.flags & TouchInputFlags::DOWN) && bounds.Contains(touch.x, touch.y);
+	if (pressed) {
+		p.vrPointer = (touch.flags & TouchInputFlags::VR_POINTER) != 0;
+	}
+	const float dragThreshold = (p.vrPointer ? vrDragThresholdScale : 1.0f) * 5.0f / g_display.dpi_scale_y;
+	bool cancelUp = false;
+	if (pressed) {
 		p.down = true;
 		p.downTime = time_now_d();
 		p.downX = touch.x;
@@ -32,10 +50,24 @@ TouchInput GestureDetector::Update(const TouchInput &touch, const Bounds &bounds
 		p.estimatedInertiaX = 0.0f;
 		p.estimatedInertiaY = 0.0f;
 	} else if (touch.flags & TouchInputFlags::UP) {
+		// The finger can move between the last MOVE and the UP (a quick flick may not have a MOVE at all),
+		// so a drag can first show up here. It's too late to scroll, but the press mustn't become a click.
+		if (p.down && !p.active) {
+			AddDistance(p.distanceX, touch.x, p.lastX, p.downX, p.vrPointer);
+			AddDistance(p.distanceY, touch.y, p.lastY, p.downY, p.vrPointer);
+			p.lastX = touch.x;
+			p.lastY = touch.y;
+			if ((gestureMask_ & GESTURE_DRAG_VERTICAL) && p.distanceY > p.distanceX && p.distanceY > dragThreshold) {
+				cancelUp = true;
+			}
+			if ((gestureMask_ & GESTURE_DRAG_HORIZONTAL) && p.distanceX > p.distanceY && p.distanceX > dragThreshold) {
+				cancelUp = true;
+			}
+		}
 		p.down = false;
 	} else {
-		p.distanceX += fabsf(touch.x - p.lastX);
-		p.distanceY += fabsf(touch.y - p.lastY);
+		AddDistance(p.distanceX, touch.x, p.lastX, p.downX, p.vrPointer);
+		AddDistance(p.distanceY, touch.y, p.lastY, p.downY, p.vrPointer);
 
 		p.estimatedInertiaX += touch.x - p.lastX;
 		p.estimatedInertiaY += touch.y - p.lastY;
@@ -45,8 +77,6 @@ TouchInput GestureDetector::Update(const TouchInput &touch, const Bounds &bounds
 		p.lastX = touch.x;
 		p.lastY = touch.y;
 	}
-
-	const float dragThreshold = 5.0f / g_display.dpi_scale_y;
 
 	if ((gestureMask_ & GESTURE_DRAG_VERTICAL) && p.distanceY > p.distanceX) {
 		if (p.down) {
@@ -78,6 +108,11 @@ TouchInput GestureDetector::Update(const TouchInput &touch, const Bounds &bounds
 		}
 	}
 
+	if (cancelUp) {
+		TouchInput inp2 = touch;
+		inp2.flags |= TouchInputFlags::CANCEL;
+		return inp2;
+	}
 	return touch;
 }
 

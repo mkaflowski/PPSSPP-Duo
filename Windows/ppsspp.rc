@@ -402,7 +402,6 @@ BEGIN
     CONTROL         "VRAM",IDC_DUMP_VRAM,"Button",BS_AUTORADIOBUTTON,152,22,35,10
     CONTROL         "Scratchpad",IDC_DUMP_SCRATCHPAD,"Button",BS_AUTORADIOBUTTON,152,34,52,10
     CONTROL         "Custom range",IDC_DUMP_CUSTOMRANGE,"Button",BS_AUTORADIOBUTTON,152,46,61,10
-    CONTROL         "Include jit checks and replacements",IDC_DUMP_INCLUDEHACKS,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,41,58,120,14
     DEFPUSHBUTTON   "OK",IDOK,117,79,50,14
     PUSHBUTTON      "Cancel",IDCANCEL,173,79,50,14
 END
@@ -512,7 +511,7 @@ BEGIN
         MENUITEM "", 0, MFT_SEPARATOR
         MENUITEM "Open New Instance",                       ID_FILE_OPEN_NEW_INSTANCE
         MENUITEM "", 0, MFT_SEPARATOR
-        MENUITEM "Load XMB (VSH)",                          ID_FILE_LOAD_VSH
+        MENUITEM "Launch XMB",                              ID_FILE_LOAD_VSH
         MENUITEM "", 0, MFT_SEPARATOR
 
         POPUP "Savestate Slot",                             ID_FILE_SAVESTATE_SLOT_MENU
@@ -527,7 +526,6 @@ BEGIN
         POPUP "Record",                                     ID_FILE_RECORD_MENU
         BEGIN
             MENUITEM "Record Display",                      ID_FILE_DUMPFRAMES
-            MENUITEM "Use Lossless Video Codec (FFV1)",     ID_FILE_USEFFV1
             MENUITEM "Use output buffer for video",         ID_FILE_DUMP_VIDEO_OUTPUT
             MENUITEM "", 0, MFT_SEPARATOR
             MENUITEM "Record Audio",                        ID_FILE_DUMPAUDIO
@@ -563,10 +561,12 @@ BEGIN
         MENUITEM "Save .sym File...",                       ID_DEBUG_SAVESYMFILE
         MENUITEM "Reset Symbol Table",                      ID_DEBUG_RESETSYMBOLTABLE
         MENUITEM "", 0, MFT_SEPARATOR
-        MENUITEM "Take Screenshot",                         ID_DEBUG_TAKESCREENSHOT
+        MENUITEM "Take screenshot",                         ID_DEBUG_TAKESCREENSHOT
         MENUITEM "Save frame dump",                         ID_DEBUG_SAVEFRAMEDUMP
         MENUITEM "Show Debug Statistics",                   ID_DEBUG_SHOWDEBUGSTATISTICS
         MENUITEM "Restart Graphics",                        ID_DEBUG_RESTARTGRAPHICS
+        MENUITEM "", 0, MFT_SEPARATOR
+        MENUITEM "ImDebugger",                              ID_DEBUG_IMDEBUGGER
         MENUITEM "", 0, MFT_SEPARATOR
         MENUITEM "Disassembly",                             ID_DEBUG_DISASSEMBLY
         MENUITEM "GE Debugger...",                          ID_DEBUG_GEDEBUGGER
@@ -669,8 +669,6 @@ BEGIN
             MENUITEM "", 0, MFT_SEPARATOR
             MENUITEM "Deposterize",                     ID_TEXTURESCALING_DEPOSTERIZE
         END
-        MENUITEM "Hardware Transform",                  ID_OPTIONS_HARDWARETRANSFORM
-        MENUITEM "", 0, MFT_SEPARATOR
         MENUITEM "Enable Sound",                        ID_EMULATION_SOUND
         MENUITEM "", 0, MFT_SEPARATOR
         MENUITEM "Enable Cheats",                       ID_EMULATION_CHEATS

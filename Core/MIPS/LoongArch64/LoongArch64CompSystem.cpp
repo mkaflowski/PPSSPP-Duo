@@ -177,31 +177,28 @@ void LoongArch64JitBackend::CompIR_System(IRInst inst) {
 		SaveStaticRegisters();
 
 		WriteDebugProfilerStatus(IRProfilerStatus::SYSCALL);
-#ifdef USE_PROFILER
-		// When profiling, we can't skip CallSyscall, since it times syscalls.
-		LI(R4, (int32_t)inst.constant);
-		QuickCallFunction(&CallSyscall, SCRATCH2);
-#else
-		// Skip the CallSyscall where possible.
+		// Skip the CallSyscall where possible (GetQuickSyscallFunc says when not).
 		{
 			MIPSOpcode op(inst.constant);
 			const HLEFunction *func = GetSyscallFunctionData(op, 0);
 			if (func) {
 				void *quickFunc = GetQuickSyscallFunc(func, op);
 				if (quickFunc) {
-					LI(R4, func);
+					LI(R4, (uintptr_t)mips_);
+					LI(R5, func);
 					QuickCallFunction((const u8 *)quickFunc, SCRATCH2);
 				} else {
-					LI(R4, (int32_t)inst.constant);
+					LI(R4, (uintptr_t)mips_);
+					LI(R5, (int32_t)inst.constant);
 					QuickCallFunction(&CallSyscall, SCRATCH2);
 				}
 			} else {
 				// Shouldn't get here.
-				LI(R4, 0);
+				LI(R4, (uintptr_t)mips_);
+				LI(R5, 0);
 				QuickCallFunction(&CallSyscallUnresolvedAtPC, SCRATCH2);
 			}
 		}
-#endif
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
 		// This is always followed by an ExitToPC, where we check coreState.
@@ -211,7 +208,8 @@ void LoongArch64JitBackend::CompIR_System(IRInst inst) {
 		FlushAll();
 		SaveStaticRegisters();
 		WriteDebugProfilerStatus(IRProfilerStatus::SYSCALL);
-		LI(R4, inst.constant);
+		LI(R4, (uintptr_t)mips_);
+		LI(R5, inst.constant);
 		QuickCallFunction(&CallSyscallUnresolvedAtPC, SCRATCH2);
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
@@ -221,6 +219,7 @@ void LoongArch64JitBackend::CompIR_System(IRInst inst) {
 		FlushAll();
 		SaveStaticRegisters();
 		WriteDebugProfilerStatus(IRProfilerStatus::REPLACEMENT);
+		LI(R4, (uintptr_t)mips_);
 		QuickCallFunction(GetReplacementFunc(inst.constant)->replaceFunc, SCRATCH2);
 		WriteDebugProfilerStatus(IRProfilerStatus::IN_JIT);
 		LoadStaticRegisters();
@@ -250,7 +249,9 @@ void LoongArch64JitBackend::CompIR_System(IRInst inst) {
 		ApplyRoundingMode(true);
 		MovFromPC(SCRATCH1);
 		ADDI_D(SCRATCH1, SCRATCH1, 4);
-		QuickJ(R_RA, dispatcherPCInSCRATCH1_);
+		MovToPC(SCRATCH1);
+		// The break may have stopped the core.
+		QuickJ(R_RA, dispatcherCheckCoreState_);
 		break;
 
 	default:

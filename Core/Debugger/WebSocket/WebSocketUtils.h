@@ -131,16 +131,29 @@ struct DebuggerRequest {
 	bool ParamF64(const char *name, double *out, DebuggerParamType type = DebuggerParamType::REQUIRED);
 	bool ParamBool(const char *name, bool *out, DebuggerParamType type = DebuggerParamType::REQUIRED);
 	bool ParamString(const char *name, std::string *out, DebuggerParamType type = DebuggerParamType::REQUIRED);
+	// The optional 'cpu' parameter: "main" (the default) or "me" (the Media Engine).
+	bool ParamCPU(bool *mediaEngine);
 
 	JsonWriter &Respond();
 	void Flush();
 	bool Finish();
+
+	// For a handler that answers later with a message carrying the request's ticket, rather than
+	// a ticketless broadcast. That message is then the request's one reply, so no deferred event
+	// is sent for it.
+	void ReplyLater() {
+		replyLater_ = true;
+	}
+	bool RepliesLater() const {
+		return replyLater_;
+	}
 
 private:
 	JsonWriter writer_;
 	bool responseBegun_ = false;
 	bool responseSent_ = false;
 	bool responsePartial_ = false;
+	bool replyLater_ = false;
 };
 
 class DebuggerSubscriber {
@@ -153,5 +166,11 @@ public:
 
 typedef std::function<void(DebuggerRequest &req)> DebuggerEventHandler;
 typedef std::unordered_map<std::string_view, DebuggerEventHandler> DebuggerEventHandlerMap;
+
+class MIPSDebugInterface;
+// The CPU the 'cpu' parameter picks. Fails the request and returns null if it's invalid, or picks
+// the Media Engine when it isn't emulated. Only on the CPU thread (Core_RunOnCPUThread), since the
+// Media Engine comes and goes with savestates.
+MIPSDebugInterface *DebuggerCPUFromRequest(DebuggerRequest &req);
 
 uint32_t RoundMemAddressUp(uint32_t addr);

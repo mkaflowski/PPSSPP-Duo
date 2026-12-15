@@ -12,6 +12,7 @@
 #include "Common/Data/Text/Parsers.h"
 
 #include "libretro/LibretroVulkanContext.h"
+#include "libretro/LibretroVR.h"
 #include "libretro/LibretroVulkanPresentation.h"
 #include <libretro_vulkan.h>
 #include <GPU/Vulkan/VulkanRenderManager.h>
@@ -30,11 +31,41 @@ static retro_hw_render_interface_vulkan *hwRenderInterface;
 LibretroVulkanContext::LibretroVulkanContext()
 	: LibretroHWRenderContext(RETRO_HW_CONTEXT_VULKAN, VK_MAKE_VERSION(1, 0, 18)) {}
 
+void LibretroVulkanContext::DestroyDrawContext() {
+	LibretroHWRenderContext::DestroyDrawContext();
+	Libretro::DestroyVR();
+}
+
+void LibretroVulkanContext::GotBackbuffer() {
+	// Cached resets need no context_destroy, and GPU_Vulkan::DeviceLost restarts
+	// its workers. Stop them before GOT_BACKBUFFER creates the backbuffers again.
+	LostBackbuffer();
+	LibretroHWRenderContext::GotBackbuffer();
+}
+
+void LibretroVulkanContext::SetRenderTarget() {
+	unsigned w = PSP_CoreParameter().pixelWidth;
+	unsigned h = PSP_CoreParameter().pixelHeight;
+	Libretro::GetFrameSize(&w, &h);
+
+	if (presentation) {
+		presentation->RequestExtent({ w, h });
+	}
+}
+
 void LibretroVulkanContext::SwapBuffers() {
 	if (presentation) {
 		presentation->WaitForPresentation();
 	}
-	LibretroHWRenderContext::SwapBuffers();
+
+	unsigned w = PSP_CoreParameter().pixelWidth;
+	unsigned h = PSP_CoreParameter().pixelHeight;
+	Libretro::GetFrameSize(&w, &h);
+
+	if (presentation) {
+		presentation->RequestExtent({ w, h });
+	}
+	video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
 }
 
 static bool create_device(retro_vulkan_context *context, VkInstance instance, VkPhysicalDevice gpu, VkSurfaceKHR surface, PFN_vkGetInstanceProcAddr get_instance_proc_addr, const char **required_device_extensions, unsigned num_required_device_extensions, const char **required_device_layers, unsigned num_required_device_layers, const VkPhysicalDeviceFeatures *required_features) {

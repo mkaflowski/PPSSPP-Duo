@@ -89,6 +89,16 @@ struct PSARUnpackOptions {
 	// Called on the unpacking thread after every entry, with how far through the archive we are
 	// (0.0 to 1.0). Unpacking a full firmware takes a while, so a UI wants this.
 	std::function<void(float)> progress;
+	// outputDir was just created and is empty, so nothing in it can exist yet. Files are then
+	// created without checking for them first, and written on several threads. Through Android's
+	// storage framework every check and create is a slow round trip, so this saves most of the time.
+	bool outputDirIsEmpty = false;
+	// Refuse an archive that's stored decrypted, which skips the hash checks. For installs nobody
+	// asked for, like the automatic one from a game's disc.
+	bool requireEncrypted = false;
+	// InstallFirmware: only replace the installed firmware if the archive's own version is newer
+	// than this (as FirmwareVersionToInt gives it). 0 for any.
+	int mustBeNewerThan = 0;
 };
 
 struct PSARUnpackStats {
@@ -159,12 +169,27 @@ struct InstalledFirmwareInfo {
 	int kernelModuleCount = 0;       // Files in flash0:/kd, which is what --disable-hle wants.
 	int fileCount = 0;
 	u64 totalSize = 0;
+	// Which of the models we emulate the install has files for, from the names of its ipl/ files
+	// ("nandipl_01g.bin", "nandipl_psp2000.ipl"). An install for every model has both, and so does
+	// a firmware from before the PSP-2000, whose one ipl serves every model.
+	bool forPSP1000 = false;
+	bool forPSP2000 = false;
 };
 
 // Walks the NAND directory (the one holding flash0/flash1). Pass countFiles = false when
 // fileCount and totalSize aren't wanted: those are the only fields that need the whole tree read,
 // and a full firmware is a few hundred files, which isn't free on a phone's storage.
 void ReadInstalledFirmwareInfo(const Path &nandRoot, InstalledFirmwareInfo *info, bool countFiles = true);
+
+// A file of the installed firmware (in g_Config.nandRootDirectory), by its path in flash0 like
+// "vsh/resource/gameboot.pmf". Empty if there's no NAND directory set.
+Path InstalledFirmwareFile(std::string_view flash0Path);
+// Whether that file is there.
+bool InstalledFirmwareHasFile(std::string_view flash0Path);
+
+// False if a full firmware is installed and has no files for pspModel (PSP_MODEL_*). Its XMB then
+// looks for the other model's files, which aren't there.
+bool InstalledFirmwareFitsModel(const InstalledFirmwareInfo &info, int pspModel);
 
 // Wipes what's in the NAND directory: flash0, flash1 and ipl. Two firmwares can't be merged -
 // files a newer one dropped would linger and still get loaded - so an install starts from empty.
@@ -177,9 +202,32 @@ bool EraseInstalledFirmware(const Path &nandRoot, std::string *error);
 // makes the result safe to compare with: an unknown version is older than every real one.
 int FirmwareVersionToInt(std::string_view version);
 
+// The /REGISTRY/category_version the shell of this firmware expects. 1 for an unknown version.
+int SceRegCategoryVersionForFirmware(std::string_view version);
+
+// The category_version to store when installing a firmware whose shell expects schemaVersion.
+int SceRegCategoryVersionAfterInstall(int storedVersion, int schemaVersion);
+
 // The firmware versions we can actually boot the VSH (XMB) on. Every other version loads, but
 // the module patches it needs are version-specific, so it won't get anywhere.
 bool FirmwareVersionSupportsVSH(std::string_view version);
+
+// Whether that VSH's own player plays UMD Video discs.
+bool FirmwareVersionPlaysUmdVideo(std::string_view version);
+// The oldest firmware that does.
+extern const char *const UMD_VIDEO_MIN_FIRMWARE;
+// vshmain.prx, if the installed firmware's XMB can play UMD Video discs. Empty otherwise.
+Path GetUmdVideoVSHPath();
+// vshmain.prx, if a firmware with an XMB we can boot is installed. Empty otherwise.
+Path GetVSHBootPath();
+// What the XMB is called in the game list and the window title, like "XMB 6.61" (untranslated), if path is a
+// firmware's vshmain.prx. Empty otherwise. version gets the firmware's version ("6.61"), empty if unknown.
+std::string GetVSHTitle(const Path &path, std::string *version = nullptr);
+// The XMB's game ID. Its version (DISC_VERSION) is the firmware's.
+extern const char *const VSH_DISC_ID;
+
+// Whether the installed firmware's POPS can run a PS1 disc image, as the converted EBOOT made from it.
+bool InstalledFirmwareRunsPS1Discs();
 
 // Installs a firmware into the NAND directory. Two firmwares can't be merged - a file the new one
 // doesn't have would linger and still get loaded - so this replaces rather than overlays.

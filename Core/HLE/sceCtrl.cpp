@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -109,6 +110,14 @@ static u32 emuRapidFireFrames = 0;
 static bool emuRapidFireToggle = true;
 static u32 emuRapidFireInterval = 5;
 
+// Set while a system overlay (the HOME button's quit screen) owns the controls: the game then reads
+// no buttons and centered sticks, as impose does on a PSP. Host-side peeks still see the real state.
+static std::atomic<bool> gameInputBlocked{ false };
+
+// Buttons pressed since the last sample. A press and release that both land between two samples
+// would otherwise never be seen by the game. Guarded by ctrlMutex.
+static u32 ctrlUnsampledPresses = 0;
+
 // These buttons are not affected by rapid fire (neither is analog.)
 const u32 CTRL_EMU_RAPIDFIRE_MASK = CTRL_UP | CTRL_DOWN | CTRL_LEFT | CTRL_RIGHT;
 
@@ -117,7 +126,8 @@ static void __CtrlUpdateLatch()
 	std::lock_guard<std::mutex> guard(ctrlMutex);
 	u64 t = CoreTiming::GetGlobalTimeUs();
 
-	u32 buttons = ctrlCurrent.buttons;
+	u32 buttons = ctrlCurrent.buttons | ctrlUnsampledPresses;
+	ctrlUnsampledPresses = 0;
 	if (emuRapidFire && emuRapidFireToggle)
 		buttons &= CTRL_EMU_RAPIDFIRE_MASK;
 
@@ -137,6 +147,11 @@ static void __CtrlUpdateLatch()
 		float rY = x * sinAngle + y * cosAngle;
 		ctrlBufs[ctrlBuf].analog[0][0] = (u8)Clamp(rX + 128, 0.0f, 255.0f);
 		ctrlBufs[ctrlBuf].analog[0][1] = (u8)Clamp(rY + 128, 0.0f, 255.0f);
+	}
+
+	if (gameInputBlocked) {
+		buttons = 0;
+		memset(ctrlBufs[ctrlBuf].analog, CTRL_ANALOG_CENTER, sizeof(ctrlBufs[ctrlBuf].analog));
 	}
 
 	ctrlBufs[ctrlBuf].buttons = buttons;
@@ -171,6 +186,14 @@ static int __CtrlResetLatch()
 	return oldBufs;
 }
 
+void __CtrlSetGameInputBlocked(bool blocked) {
+	gameInputBlocked = blocked;
+}
+
+bool __CtrlIsGameInputBlocked() {
+	return gameInputBlocked;
+}
+
 u32 __CtrlPeekButtons()
 {
 	std::lock_guard<std::mutex> guard(ctrlMutex);
@@ -180,11 +203,8 @@ u32 __CtrlPeekButtons()
 
 u32 __CtrlPeekButtonsVisual()
 {
-	u32 buttons;
-	{
-		std::lock_guard<std::mutex> guard(ctrlMutex);
-		buttons = ctrlCurrent.buttons;
-	}
+	std::lock_guard<std::mutex> guard(ctrlMutex);
+	u32 buttons = ctrlCurrent.buttons;
 
 	if (emuRapidFire && emuRapidFireToggle)
 		buttons &= CTRL_EMU_RAPIDFIRE_MASK;
@@ -266,7 +286,8 @@ void __CtrlUpdateButtons(u32 bitsToSet, u32 bitsToClear)
 
 	std::lock_guard<std::mutex> guard(ctrlMutex);
 	// There's no atomic operation for this, so mutex it is.
-	ctrlCurrent.buttons = (ctrlCurrent.buttons & ~bitsToClear) | bitsToSet;
+	ctrlUnsampledPresses |= bitsToSet & ~ctrlCurrent.buttons;
+	ctrlCurrent.buttons =(ctrlCurrent.buttons & ~bitsToClear) | bitsToSet;
 }
 
 void __CtrlSetAnalogXY(int stick, float x, float y)
@@ -294,6 +315,7 @@ void __CtrlSetAnalogY(int stick, float y) {
 }
 
 void __CtrlSetRapidFire(bool state, int interval) {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
 	emuRapidFire = state;
 	emuRapidFireToggle = true;
 	emuRapidFireInterval = interval;
@@ -301,6 +323,7 @@ void __CtrlSetRapidFire(bool state, int interval) {
 
 bool __CtrlGetRapidFire()
 {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
 	return emuRapidFire;
 }
 
@@ -384,15 +407,18 @@ retry:
 }
 
 void __CtrlVblank() {
-	emuRapidFireFrames++;
-	if (emuRapidFireFrames >= emuRapidFireInterval) {
-		emuRapidFireFrames = 0;
-		emuRapidFireToggle = !emuRapidFireToggle;
-	}
+	{
+		std::lock_guard<std::mutex> guard(ctrlMutex);
+		emuRapidFireFrames++;
+		if (emuRapidFireFrames >= emuRapidFireInterval) {
+			emuRapidFireFrames = 0;
+			emuRapidFireToggle = !emuRapidFireToggle;
+		}
 
-	// Reduce gamepad Vibration by set % each frame
-	leftVibration *= (float)vibrationLeftDropout / 256.0f;
-	rightVibration *= (float)vibrationRightDropout / 256.0f;
+		// Reduce gamepad Vibration by set % each frame
+		leftVibration *= (float)vibrationLeftDropout / 256.0f;
+		rightVibration *= (float)vibrationRightDropout / 256.0f;
+	}
 
 	// This always runs, so make sure we're in vblank mode.
 	if (ctrlCycle == 0)
@@ -429,6 +455,8 @@ void __CtrlInit() {
 	// Start with everything released.
 	latch.btnRelease = 0xffffffff;
 
+	gameInputBlocked = false;
+	ctrlUnsampledPresses = 0;
 	memset(&ctrlCurrent, 0, sizeof(ctrlCurrent));
 	memset(ctrlCurrent.analog, CTRL_ANALOG_CENTER, sizeof(ctrlCurrent.analog));
 	analogEnabled = false;
@@ -445,6 +473,9 @@ void __CtrlDoState(PointerWrap &p)
 	if (!s)
 		return;
 
+	// Host input from before the load shouldn't show up in the loaded state.
+	ctrlUnsampledPresses = 0;
+
 	Do(p, analogEnabled);
 	Do(p, ctrlLatchBufs);
 	Do(p, ctrlOldButtons);
@@ -456,6 +487,13 @@ void __CtrlDoState(PointerWrap &p)
 	}
 	Do(p, ctrlBuf);
 	Do(p, ctrlBufRead);
+	if (ctrlBuf >= NUM_CTRL_BUFFERS || ctrlBufRead >= NUM_CTRL_BUFFERS) {
+		ERROR_LOG(Log::sceCtrl, "Savestate failure: invalid ctrl buffer index");
+		p.SetError(p.ERROR_FAILURE);
+		ctrlBuf = 0;
+		ctrlBufRead = 0;
+		return;
+	}
 	Do(p, latch);
 	if (s == 1) {
 		dialogBtnMake = 0;
@@ -527,6 +565,12 @@ static int sceCtrlGetSamplingMode(u32 modePtr)
 	return hleLogDebug(Log::sceCtrl, 0);
 }
 
+// Hides buttons from user mode readers, for kernel code that takes them over (Daedalus, for the
+// system buttons, which games don't get here anyway).
+static int sceCtrlSetButtonIntercept(u32 buttons, int intercept) {
+	return hleLogDebug(Log::sceCtrl, 0);
+}
+
 static int sceCtrlSetIdleCancelThreshold(int idleReset, int idleBack)
 {
 	if (idleReset < -1 || idleBack < -1 || idleReset > 128 || idleBack > 128)
@@ -583,16 +627,18 @@ static int sceCtrlReadBufferNegative(u32 ctrlDataPtr, u32 nBufs)
 static int sceCtrlPeekBufferPositive(u32 ctrlDataPtr, u32 nBufs)
 {
 	int done = __CtrlReadBuffer(ctrlDataPtr, nBufs, false, true);
+	// ~0.2us more for each sample copied: 15us for 64 on hardware.
+	hleEatCycles(330 + 45 * std::max(done, 0));
 	// Some homebrew call this in a tight loop - so VERBOSE it is.
-	hleEatCycles(330);
 	return hleLogVerbose(Log::sceCtrl, done);
 }
 
 static int sceCtrlPeekBufferNegative(u32 ctrlDataPtr, u32 nBufs)
 {
 	int done = __CtrlReadBuffer(ctrlDataPtr, nBufs, true, true);
+	// ~0.2us more for each sample copied: 15us for 64 on hardware.
+	hleEatCycles(330 + 45 * std::max(done, 0));
 	// Some homebrew call this in a tight loop - so VERBOSE it is.
-	hleEatCycles(330);
 	return hleLogVerbose(Log::sceCtrl, done);
 }
 
@@ -649,6 +695,15 @@ static const HLEFunction sceCtrl[] =
 	// sceCtrl_driver's NID for sceCtrlPeekBufferPositive in 3.71. Imported by NJEMU's SystemButtons.prx
 	// kernel plugin, which picks it when sceKernelDevkitVersion() is 3.71 or newer (#8925).
 	{0XC4AAD55F, &WrapI_UU<sceCtrlPeekBufferPositive>,     "sceCtrlPeekBufferPositive",        'i', "xx"},
+	// sceCtrl_driver NID for sceCtrlReadBufferPositive (firmware 3.71+, per JPCSP).
+	// Imported by translation-patch loaders like CLANNAD's chfont.prx.
+	{0X454455AC, &WrapI_UU<sceCtrlReadBufferPositive>,     "sceCtrlReadBufferPositive",        'i', "xx"},
+	// Driver only.
+	{0X7CA723DC, &WrapI_UI<sceCtrlSetButtonIntercept>,     "sceCtrlSetButtonIntercept",        'i', "xi"},
+	// sceCtrl_driver NIDs in 3.71-3.73's ctrl.prx (at the same addresses as the user exports), which
+	// LightMP3's support.prx imports.
+	{0X28E71A16, &WrapU_U<sceCtrlSetSamplingMode>,         "sceCtrlSetSamplingMode",           'x', "x" },
+	{0X6D74BF08, &WrapU_U<sceCtrlSetSamplingCycle>,        "sceCtrlSetSamplingCycle",          'x', "x" },
 };
 
 void Register_sceCtrl()
@@ -662,24 +717,30 @@ void Register_sceCtrl_driver()
 }
 
 u16 sceCtrlGetRightVibration() {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
 	return hleNoLog(rightVibration);
 }
 
 u16 sceCtrlGetLeftVibration() {
+	std::lock_guard<std::mutex> guard(ctrlMutex);
 	return hleNoLog(leftVibration);
 }
 
 namespace SceCtrl {
 	void SetRightVibration(u16 rVibration) {
+		std::lock_guard<std::mutex> guard(ctrlMutex);
 		rightVibration = rVibration;
 	}
 	void SetLeftVibration(u16 lVibration) {
+		std::lock_guard<std::mutex> guard(ctrlMutex);
 		leftVibration = lVibration;
 	}
 	void SetVibrationRightDropout(u8 vibrationRDropout) {
+		std::lock_guard<std::mutex> guard(ctrlMutex);
 		vibrationRightDropout = vibrationRDropout;
 	}
 	void SetVibrationLeftDropout(u8 vibrationLDropout) {
+		std::lock_guard<std::mutex> guard(ctrlMutex);
 		vibrationLeftDropout = vibrationLDropout;
 	}
 }

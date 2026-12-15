@@ -24,6 +24,8 @@
 #include "Core/Debugger/WebSocket/WebSocketUtils.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/MIPS/MIPS.h"
+#include "Core/MIPS/JitCommon/JitCommon.h"
+#include "Core/MIPS/MeCore.h"
 #include "Core/MIPS/MIPSDebugInterface.h"
 #include "Core/Reporting.h"
 
@@ -36,6 +38,8 @@ DebuggerSubscriber *WebSocketCPUCoreInit(DebuggerEventHandlerMap &map) {
 	map["cpu.getReg"] = &WebSocketCPUGetReg;
 	map["cpu.setReg"] = &WebSocketCPUSetReg;
 	map["cpu.evaluate"] = &WebSocketCPUEvaluate;
+	map["cpu.jitStats"] = &WebSocketCPUJitStats;
+	map["me.status"] = &WebSocketMEStatus;
 
 	return nullptr;
 }
@@ -50,7 +54,11 @@ static std::string RegValueAsFloat(uint32_t u) {
 
 static DebugInterface *CPUFromRequest(DebuggerRequest &req) {
 	if (!req.HasParam("thread"))
-		return currentDebugMIPS;
+		return DebuggerCPUFromRequest(req);
+	if (req.HasParam("cpu")) {
+		req.Fail("'thread' and 'cpu' can't be combined");
+		return nullptr;
+	}
 
 	u32 uid;
 	if (!req.ParamU32("thread", &uid))
@@ -142,6 +150,7 @@ void WebSocketCPUStatus(DebuggerRequest &req) {
 //
 // Parameters:
 //  - thread: optional number indicating the thread id to get regs for.
+//  - cpu: optional, 'main' (default) or 'me' for the Media Engine. Not with 'thread'.
 //
 // Response (same event name):
 //  - categories: array of objects:
@@ -282,10 +291,12 @@ static DebuggerRegType ValidateCatReg(DebuggerRequest &req, int *cat, int *reg) 
 //
 // Parameters (by name):
 //  - thread: optional number indicating the thread id to get from.
+//  - cpu: optional, 'main' (default) or 'me' for the Media Engine. Not with 'thread'.
 //  - name: string name of register to lookup.
 //
 // Parameters (by category id and index, ignored if name specified):
 //  - thread: optional number indicating the thread id to get from.
+//  - cpu: optional, 'main' (default) or 'me' for the Media Engine. Not with 'thread'.
 //  - category: id of category for the register.
 //  - register: index into array of registers.
 //
@@ -336,12 +347,14 @@ void WebSocketCPUGetReg(DebuggerRequest &req) {
 //
 // Parameters (by name):
 //  - thread: optional number indicating the thread id to update.
+//  - cpu: optional, 'main' (default) or 'me' for the Media Engine. Not with 'thread'.
 //  - name: string name of register to lookup.
 //  - value: number (uint values only) or string to set to.  Values may include
 //    "0x1234", "1.5", "nan", "-inf", etc.  For a float, use a string with decimal e.g. "1.0".
 //
 // Parameters (by category id and index, ignored if name specified):
 //  - thread: optional number indicating the thread id to update.
+//  - cpu: optional, 'main' (default) or 'me' for the Media Engine. Not with 'thread'.
 //  - category: id of category for the register.
 //  - register: index into array of registers.
 //  - value: number (uint values only) or string to set to.  Values may include
@@ -417,6 +430,7 @@ void WebSocketCPUSetReg(DebuggerRequest &req) {
 //
 // Parameters:
 //  - thread: optional number indicating the thread id to update.
+//  - cpu: optional, 'main' (default) or 'me' for the Media Engine. Not with 'thread'.
 //  - expression: string containing labels, operators, regs, etc.
 //
 // Response (same event name):
@@ -454,5 +468,96 @@ void WebSocketCPUEvaluate(DebuggerRequest &req) {
 		JsonWriter &json = req.Respond();
 		json.writeUint("uintValue", val);
 		json.writeString("floatValue", RegValueAsFloat(val));
+	});
+}
+
+// Retrieve JIT block cache stats (cpu.jitStats)
+//
+// No parameters.
+//
+// Response (same event name):
+//  - jit: boolean, false with the interpreter, which has none of the rest.
+//  - blocks, validBlocks: blocks in the cache, and how many haven't been invalidated.
+//  - fullClears: times the cache was cleared because the IR arena or code space filled up.
+//  - invalidations, invalidatedBlocks: invalidations that hit at least one block, and the blocks hit.
+//  - changedCodeChecks, changedCodeBlocks: large icache invalidations (16KB or more), which hash every
+//    block to find code overwritten outside the range, and the blocks they dropped.
+//  - compiledBlocks, compileMs, invalidateMs: totals since startup.
+//
+// The counters run from when the JIT was created and aren't reset by savestate loads, so compare two readings.
+void WebSocketCPUJitStats(DebuggerRequest &req) {
+	Core_RunOnCPUThread([&] {
+		JsonWriter &json = req.Respond();
+		if (!currentMIPS || !currentMIPS->jit) {
+			json.writeBool("jit", false);
+			return;
+		}
+		MIPSComp::JitStats stats;
+		currentMIPS->jit->GetStats(&stats);
+		const MIPSComp::JitCompileTimes &t = MIPSComp::g_jitCompileTimes;
+		json.writeBool("jit", true);
+		json.writeInt("blocks", stats.numBlocks);
+		json.writeInt("validBlocks", stats.numValidBlocks);
+		json.writeInt("fullClears", stats.irArenaFullClears + stats.codeFullClears);
+		json.writeInt("invalidations", stats.invalidations);
+		json.writeInt("invalidatedBlocks", stats.invalidatedBlocks);
+		json.writeInt("changedCodeChecks", stats.changedCodeChecks);
+		json.writeInt("changedCodeBlocks", stats.changedCodeBlocks);
+		json.writeFloat("compiledBlocks", (double)t.blocks);
+		json.writeFloat("compileMs", t.TotalNanos() * 1e-6);
+		json.writeFloat("invalidateMs", t.invalidateNanos * 1e-6);
+	});
+}
+
+// The Media Engine's state (me.status)
+//
+// No parameters. Its registers and memory are reached with cpu:"me" on the cpu.* and memory.* events.
+//
+// Response (same event name):
+//  - pc, ra, sp: number values of those registers (inaccurate unless stepping.)
+//  - ticks: the ME's clock, which starts at the main CPU's ticks when the ME is created.
+//  - inReset: boolean, held in reset by the main CPU (0xBC10004C bit 2).
+//  - halted: boolean, stopped in halt until an interrupt it doesn't mask is raised.
+//  - booting: boolean, Sony's ME firmware hasn't reached its idle halt yet.
+//  - waiting: boolean, spinning in a loop that waits for the main CPU.
+//  - interruptEnable: number, the mfic/mtic interrupt enable.
+//  - intcRaised, intcEnabled: numbers, the raised and enabled sources of its interrupt controller
+//    (0xBC300000 and 0xBC300008).
+//  - mutex: number, the hardware mutex between the CPUs (0xBC100048). Bit 0 is the main CPU's.
+//  - cop0: object with status, cause, epc, errorEpc, compare and exceptionVector (registers 12, 13,
+//    14, 30, 11 and 25). cause includes the interrupts pending now.
+void WebSocketMEStatus(DebuggerRequest &req) {
+	if (!currentDebugMIPS->isAlive()) {
+		return req.Fail("CPU not started");
+	}
+
+	Core_RunOnCPUThread([&] {
+		const MeCore::MEState *me = MeCore::g_meState;
+		if (!me) {
+			req.Fail("The Media Engine isn't emulated");
+			return;
+		}
+
+		JsonWriter &json = req.Respond();
+		json.writeUint("pc", me->cpu.pc);
+		json.writeUint("ra", me->cpu.r[MIPS_REG_RA]);
+		json.writeUint("sp", me->cpu.r[MIPS_REG_SP]);
+		json.writeFloat("ticks", (double)MeCore::GetTicks());
+		json.writeBool("inReset", me->inReset);
+		json.writeBool("halted", me->halted);
+		json.writeBool("booting", me->booting);
+		json.writeBool("waiting", me->waiting);
+		json.writeUint("interruptEnable", me->interruptEnable);
+		json.writeUint("intcRaised", me->intcRaised);
+		json.writeUint("intcEnabled", me->intcEnabled);
+		json.writeUint("mutex", me->mutex);
+		json.pushDict("cop0");
+		json.writeUint("status", me->cpu.cop0[12]);
+		json.writeUint("cause", MeCore::ReadCop0(13));
+		json.writeUint("epc", me->cpu.cop0[14]);
+		json.writeUint("errorEpc", me->cpu.cop0[30]);
+		json.writeUint("compare", me->cpu.cop0[11]);
+		json.writeUint("exceptionVector", me->cpu.cop0[25]);
+		json.pop();
 	});
 }

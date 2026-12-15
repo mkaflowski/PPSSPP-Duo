@@ -115,7 +115,6 @@ bool UnRegisterCMPTMFApis() {
 }
 
 WindowsCaptureDevice *winCamera;
-WindowsCaptureDevice *winMic;
 // TODO: Add more formats, but need some tests.
 VideoFormatTransform g_VideoFormats[] =
 {
@@ -125,18 +124,9 @@ VideoFormatTransform g_VideoFormats[] =
 	{ MFVideoFormat_NV12,  AV_PIX_FMT_NV12    }
 };
 
-AudioFormatTransform g_AudioFormats[] = {
-	{ MFAudioFormat_PCM,    8, AV_SAMPLE_FMT_U8 },
-	{ MFAudioFormat_PCM,   16, AV_SAMPLE_FMT_S16 },
-	{ MFAudioFormat_PCM,   32, AV_SAMPLE_FMT_S32 },
-	{ MFAudioFormat_Float, 32, AV_SAMPLE_FMT_FLT }
-};
-
 const int g_cVideoFormats = ARRAYSIZE(g_VideoFormats);
-const int g_cAudioFormats = ARRAYSIZE(g_AudioFormats);
 
 MediaParam defaultVideoParam = { { 640, 480,  0, MFVideoFormat_RGB24 } };
-MediaParam defaultAudioParam = { { 44100, 2, 16, MFAudioFormat_PCM } };
 
 HRESULT GetDefaultStride(IMFMediaType *pType, LONG *plStride);
 
@@ -146,9 +136,6 @@ ReaderCallback::~ReaderCallback() {
 #ifdef USE_FFMPEG
 	if (img_convert_ctx) {
 		sws_freeContext(img_convert_ctx);
-	}
-	if (resample_ctx) {
-		swr_free(&resample_ctx);
 	}
 #endif
 }
@@ -172,7 +159,9 @@ HRESULT ReaderCallback::OnReadSample(
 	HRESULT hr = S_OK;
 	ComPtr<IMFMediaBuffer> pBuffer;
 	std::lock_guard<std::mutex> lock(device->sdMutex);
-	if (device->isShutDown())
+	// A stop, or a restart that replaced this callback's reader, ends the read loop. A sample can
+	// still arrive after either.
+	if (!device->isStarted() || device->m_pCallback.Get() != this || !device->m_pReader)
 		return hr;
 
 	if (FAILED(hrStatus))
@@ -277,37 +266,6 @@ HRESULT ReaderCallback::OnReadSample(
 			delete videoBuffer;
 			break;
 		}
-		case CAPTUREDEVICE_TYPE::AUDIO: {
-			BYTE *sampleBuf = nullptr;
-			DWORD length = 0;
-			u32 sizeAfterResample = 0;
-			// pSample can be null, in this case ReadSample still should be called to request next frame.
-			if (pSample) {
-				pBuffer->Lock(&sampleBuf, nullptr, &length);
-				if (device->needResample()) {
-					sizeAfterResample = doResample(
-						&device->resampleBuf, device->targetMediaParam.sampleRate, device->targetMediaParam.channels, &device->resampleBufSize,
-						sampleBuf, device->deviceParam.sampleRate, device->deviceParam.channels, device->deviceParam.audioFormat, length, device->deviceParam.bitsPerSample);
-					if (device->resampleBuf)
-						Microphone::addAudioData(device->resampleBuf, sizeAfterResample);	
-				} else {
-					Microphone::addAudioData(sampleBuf, length);
-				}
-				pBuffer->Unlock();
-			}
-			// Request the next frame.
-			if (SUCCEEDED(hr)) {
-				hr = device->m_pReader->ReadSample(
-					(DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-					0,
-					nullptr,
-					nullptr,
-					nullptr,
-					nullptr
-				);
-			}
-			break;
-		}
 		}
 	}
 
@@ -320,14 +278,6 @@ AVPixelFormat ReaderCallback::getAVVideoFormatbyMFVideoFormat(const GUID &MFVide
 			return g_VideoFormats[i].AVVideoFormat;
 	}
 	return AV_PIX_FMT_RGB24;
-}
-
-AVSampleFormat ReaderCallback::getAVAudioFormatbyMFAudioFormat(const GUID &MFAudioFormat, const u32 &bitsPerSample) {
-	for (int i = 0; i < g_cAudioFormats; i++) {
-		if (MFAudioFormat == g_AudioFormats[i].MFAudioFormat && bitsPerSample == g_AudioFormats[i].bitsPerSample)
-			return g_AudioFormats[i].AVAudioFormat;
-	}
-	return AV_SAMPLE_FMT_S16;
 }
 
 void ReaderCallback::imgConvert(
@@ -355,10 +305,40 @@ void ReaderCallback::imgConvert(
 	av_image_fill_pointers(pSrc, srcAVFormat, srcH, src, srcLineSizes);
 	av_image_fill_pointers(pDst, AV_PIX_FMT_RGB24, dstH, dst, dstLineSizes);
 
+	// Crop the middle of the image to the target's aspect ratio rather than stretching it. Even
+	// offsets and sizes keep the crop on whole chroma samples.
+	unsigned int cropW = srcW;
+	unsigned int cropH = srcH;
+	if ((u64)srcW * dstH > (u64)dstW * srcH) {
+		cropW = (unsigned int)((u64)srcH * dstW / dstH) & ~1U;
+	} else {
+		cropH = (unsigned int)((u64)srcW * dstH / dstW) & ~1U;
+	}
+	const unsigned int cropX = ((srcW - cropW) / 2) & ~1U;
+	const unsigned int cropY = ((srcH - cropH) / 2) & ~1U;
+	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(srcAVFormat);
+	for (int plane = 0; plane < 4 && desc; plane++) {
+		if (!pSrc[plane]) {
+			continue;
+		}
+		// The first component in the plane gives the bytes per pixel step (2 for YUYV's Y, 2 for
+		// NV12's interleaved UV).
+		for (int c = 0; c < desc->nb_components; c++) {
+			if (desc->comp[c].plane != plane) {
+				continue;
+			}
+			const bool chroma = (c == 1 || c == 2) && !(desc->flags & AV_PIX_FMT_FLAG_RGB);
+			const unsigned int x = chroma ? cropX >> desc->log2_chroma_w : cropX;
+			const unsigned int y = chroma ? cropY >> desc->log2_chroma_h : cropY;
+			pSrc[plane] += y * srcLineSizes[plane] + x * desc->comp[c].step;
+			break;
+		}
+	}
+
 	if (img_convert_ctx == nullptr) {
 		img_convert_ctx = sws_getContext(
-			srcW,
-			srcH,
+			cropW,
+			cropH,
 			srcAVFormat,
 			dstW,
 			dstH,
@@ -375,7 +355,7 @@ void ReaderCallback::imgConvert(
 			(const uint8_t *const *)pSrc,
 			srcLineSizes,
 			0,
-			srcH,
+			cropH,
 			(uint8_t *const *)pDst,
 			dstLineSizes
 		);
@@ -452,48 +432,6 @@ void ReaderCallback::imgInvertNV12(unsigned char *dst, int &dstStride, unsigned 
 	}
 }
 
-u32 ReaderCallback::doResample(u8 **dst, u32 &dstSampleRate, u32 &dstChannels, u32 *dstSize, u8 *src, const u32 &srcSampleRate, const u32 &srcChannels, const GUID &srcFormat, const u32& srcSize, const u32& srcBitsPerSample) {
-#ifdef USE_FFMPEG
-	AVSampleFormat srcAVFormat = getAVAudioFormatbyMFAudioFormat(srcFormat, srcBitsPerSample);
-	int outSamplesCount = 0;
-	if (resample_ctx == nullptr) {
-		resample_ctx = swr_alloc_set_opts(nullptr,
-			av_get_default_channel_layout(dstChannels),
-			AV_SAMPLE_FMT_S16,
-			dstSampleRate,
-			av_get_default_channel_layout(srcChannels),
-			srcAVFormat,
-			srcSampleRate,
-			0,
-			nullptr);
-		if (resample_ctx == nullptr || swr_init(resample_ctx) < 0) {
-			swr_free(&resample_ctx);
-			return 0;
-		}
-	}
-	int srcSamplesCount = srcSize / srcChannels / av_get_bytes_per_sample(srcAVFormat); // per channel.
-	int outCount = srcSamplesCount * dstSampleRate / srcSampleRate + 256;
-	unsigned int outSize = av_samples_get_buffer_size(nullptr, dstChannels, outCount, AV_SAMPLE_FMT_S16, 0);
-	
-	if (!*dst) {
-		*dst = (u8 *)av_malloc(outSize);
-		*dstSize = outSize;
-	}
-	if (!*dst)
-		return 0;
-
-	if(*dstSize < outSize)
-		av_fast_malloc(dst, dstSize, outSize);
-
-	outSamplesCount = swr_convert(resample_ctx, dst, outCount, (const uint8_t **)&src, srcSamplesCount);
-	if (outSamplesCount < 0)
-		return 0;
-	return av_samples_get_buffer_size(nullptr, dstChannels, outSamplesCount, AV_SAMPLE_FMT_S16, 0);
-#else
-	return 0;
-#endif
-}
-
 WindowsCaptureDevice::WindowsCaptureDevice(CAPTUREDEVICE_TYPE _type) :
 	type(_type),
 	error(CAPTUREDEVIDE_ERROR_NO_ERROR),
@@ -504,9 +442,6 @@ WindowsCaptureDevice::WindowsCaptureDevice(CAPTUREDEVICE_TYPE _type) :
 	switch (type) {
 	case CAPTUREDEVICE_TYPE::VIDEO:
 		targetMediaParam = defaultVideoParam;
-		break;
-	case CAPTUREDEVICE_TYPE::AUDIO:
-		targetMediaParam = defaultAudioParam;
 		break;
 	}
 
@@ -519,9 +454,6 @@ WindowsCaptureDevice::~WindowsCaptureDevice() {
 	case CAPTUREDEVICE_TYPE::VIDEO:
 		av_freep(&imageRGB);
 		av_freep(&imageJpeg);
-		break;
-	case CAPTUREDEVICE_TYPE::AUDIO:
-		av_freep(&resampleBuf);
 		break;
 	}
 #endif
@@ -538,21 +470,42 @@ bool WindowsCaptureDevice::start(void *startParam) {
 	UINT32 selection = 0;
 	UINT32 count = 0;
 
-	// Release old sources first(if any).
-	m_pSource = nullptr;
-	m_pReader = nullptr;
-	m_pCallback = nullptr;
+	// Starting while running restarts, with the new parameters. Games start video again without
+	// stopping it (Invizimals does right after a savestate load restarted it), and the release below
+	// would leave a started device with no reader, which never delivers another frame.
+	if (state == CAPTUREDEVICE_STATE::STARTED) {
+		stop();
+	}
+
+	// Release old sources first (if any). Take them out under the lock, so a callback from the old
+	// reader sees they're gone, but release them outside it: the reader may wait for that callback.
+	{
+		ComPtr<IMFMediaSource> oldSource;
+		ComPtr<IMFSourceReader> oldReader;
+		ComPtr<ReaderCallback> oldCallback;
+		{
+			std::lock_guard<std::mutex> lock(sdMutex);
+			oldSource.Swap(m_pSource);
+			oldReader.Swap(m_pReader);
+			oldCallback.Swap(m_pCallback);
+		}
+	}
+	// Callbacks wait while the new reader and the image buffers are set up.
+	std::lock_guard<std::mutex> lock(sdMutex);
 	// Need to re-enumerate the list,because old sources were released.
 	std::vector<std::string> deviceList = getDeviceList(true);
 
 	if (deviceList.size() < 1) {
 		setError(CAPTUREDEVIDE_ERROR_START_FAILED, "Has no device");
+		if (type == CAPTUREDEVICE_TYPE::VIDEO) {
+			Camera::onCaptureFailed();
+		}
 		return false;
 	}
 
 	m_pCallback = new ReaderCallback(this);
 
-	std::string selectedDeviceName = type == CAPTUREDEVICE_TYPE::VIDEO ? g_Config.sCameraDevice : g_Config.sMicDevice;
+	std::string selectedDeviceName = g_Config.sCameraDevice;
 
 	switch (state) {
 	case CAPTUREDEVICE_STATE::STOPPED:
@@ -644,46 +597,14 @@ bool WindowsCaptureDevice::start(void *startParam) {
 				break;
 			}
 
-			case CAPTUREDEVICE_TYPE::AUDIO: {
-				if (startParam) {
-					std::vector<u32> *micParam = static_cast<std::vector<u32>*>(startParam);
-					targetMediaParam.sampleRate = micParam->at(0);
-					targetMediaParam.channels = micParam->at(1);
-					delete micParam;
-				}
-
-				for (DWORD i = 0; ; i++) {
-					hr = m_pReader->GetNativeMediaType(
-						(DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-						i,
-						&pType
-					);
-
-					if (FAILED(hr)) { break; }
-
-					hr = setDeviceParam(pType.Get());
-
-					if (SUCCEEDED(hr))
-						break;
-				}
-
-				if (SUCCEEDED(hr)) {
-					hr = m_pReader->ReadSample(
-						(DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-						0,
-						nullptr,
-						nullptr,
-						nullptr,
-						nullptr
-					);
-				}
-				break;
-			}
 			}
 		}
 
 		if (FAILED(hr)) {
 			setError(CAPTUREDEVIDE_ERROR_START_FAILED, "Cannot start");
+			if (type == CAPTUREDEVICE_TYPE::VIDEO) {
+				Camera::onCaptureFailed();
+			}
 			if(m_pSource)
 				m_pSource->Shutdown();
 			m_pSource = nullptr;
@@ -695,12 +616,18 @@ bool WindowsCaptureDevice::start(void *startParam) {
 		break;
 	case CAPTUREDEVICE_STATE::LOST:
 		setError(CAPTUREDEVIDE_ERROR_START_FAILED, "Device has lost");
+		if (type == CAPTUREDEVICE_TYPE::VIDEO) {
+			Camera::onCaptureFailed();
+		}
 		return false;
 	case CAPTUREDEVICE_STATE::STARTED:
 		setError(CAPTUREDEVIDE_ERROR_START_FAILED, "Device has started");
 		return false;
 	case CAPTUREDEVICE_STATE::UNINITIALIZED:
 		setError(CAPTUREDEVIDE_ERROR_START_FAILED, "Device doesn't initialize");
+		if (type == CAPTUREDEVICE_TYPE::VIDEO) {
+			Camera::onCaptureFailed();
+		}
 		return false;
 	default:
 		break;
@@ -714,6 +641,7 @@ bool WindowsCaptureDevice::stop() {
 	if (m_pSource)
 		m_pSource->Stop();
 
+	std::lock_guard<std::mutex> lock(sdMutex);
 	updateState(CAPTUREDEVICE_STATE::STOPPED);
 
 	return true;
@@ -826,48 +754,6 @@ HRESULT WindowsCaptureDevice::setDeviceParam(IMFMediaType *pType) {
 			hr = GetDefaultStride(pType, &deviceParam.default_stride);
 
 		break;
-	case CAPTUREDEVICE_TYPE::AUDIO:
-		hr = pType->GetGUID(MF_MT_SUBTYPE, &subtype);
-		if (FAILED(hr))
-			break;
-
-		for (int i = 0; i < g_cAudioFormats; i++) {
-			if (subtype == g_AudioFormats[i].MFAudioFormat) {
-				deviceParam.audioFormat = subtype;
-				getFormat = true;
-				break;
-			}
-		}
-
-		if (!getFormat) {
-			for (int i = 0; i < g_cAudioFormats; i++) {
-				hr = pType->SetGUID(MF_MT_SUBTYPE, g_AudioFormats[i].MFAudioFormat);
-				if (FAILED(hr))
-					continue;
-
-				hr = m_pReader->SetCurrentMediaType(
-					(DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-					NULL,
-					pType
-				);
-
-				if (SUCCEEDED(hr)) {
-					deviceParam.audioFormat = g_AudioFormats[i].MFAudioFormat;
-					getFormat = true;
-					break;
-				}
-			}
-		}
-		if (SUCCEEDED(hr))
-			hr = pType->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &deviceParam.sampleRate);
-
-		if (SUCCEEDED(hr))
-			hr = pType->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &deviceParam.channels);
-
-		if (SUCCEEDED(hr))
-			hr = pType->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, (UINT32 *)&deviceParam.bitsPerSample);
-
-		break;
 	}
 
 	return hr;
@@ -912,7 +798,7 @@ void WindowsCaptureDevice::waitShutDown() {
 
 // This is the main thread for the capture device.
 void WindowsCaptureDevice::messageHandler() {
-	SetCurrentThreadName(type == CAPTUREDEVICE_TYPE::AUDIO ? "AudioCapture" : "VideoCapture");
+	SetCurrentThreadName("Camera");
 
 	if (!MFAPI::Startup) {
 		setError(CAPTUREDEVIDE_ERROR_INIT_FAILED, "Cannot register devices");
@@ -931,12 +817,6 @@ void WindowsCaptureDevice::messageHandler() {
 
 	updateState(CAPTUREDEVICE_STATE::STOPPED);
 	CAPTUREDEVICE_MESSAGE message;
-
-	if (type == CAPTUREDEVICE_TYPE::VIDEO) {
-		SetCurrentThreadName("Camera");
-	} else if (type == CAPTUREDEVICE_TYPE::AUDIO) {
-		SetCurrentThreadName("Microphone");
-	}
 
 	while ((message = getMessage()).command != CAPTUREDEVICE_COMMAND::SHUTDOWN) {
 		switch (message.command) {
@@ -986,13 +866,6 @@ HRESULT WindowsCaptureDevice::enumDevices() {
 			);
 
 			break;
-		case CAPTUREDEVICE_TYPE::AUDIO:
-			hr = pAttributes->SetGUID(
-				MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-				MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID
-			);
-
-			break;
 		default:
 			setError(CAPTUREDEVIDE_ERROR_UNKNOWN_TYPE, "Unknown device type");
 			return E_FAIL;
@@ -1003,13 +876,6 @@ HRESULT WindowsCaptureDevice::enumDevices() {
 	}
 
 	return hr;
-}
-
-bool WindowsCaptureDevice::needResample() {
-	return deviceParam.sampleRate    != targetMediaParam.sampleRate     || 
-		   deviceParam.channels      != targetMediaParam.channels       || 
-		   deviceParam.audioFormat   != targetMediaParam.audioFormat    ||
-		   deviceParam.bitsPerSample != targetMediaParam.bitsPerSample;
 }
 
 //-----------------------------------------------------------------------------

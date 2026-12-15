@@ -15,6 +15,9 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <algorithm>
+#include <cstring>
+
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/Serialize/SerializeMap.h"
@@ -201,13 +204,6 @@ int MetaFileSystem::MapFilePath(std::string_view _inpath, std::string *outpath, 
 		}
 	}
 
-	// Special handling: host0:command.txt (as seen in Super Monkey Ball Adventures, for example)
-	// appears to mean the current directory on the UMD.
-	// Actually, not sure if this is still needed. It doesn't make a whole lot of sense.
-	if (startsWithNoCase(inpath.c_str(), "host0:") && !host0Mapped_) {
-		inpath = "umd0:" + inpath.substr(strlen("host0:"));
-	}
-
 	const std::string *currentDirectory = &startingDirectory;
 
 	// Hm, does this make sense? Doesn't each drive has its own currentDir per thread, or maybe not?
@@ -292,10 +288,6 @@ void MetaFileSystem::Mount(std::string_view prefix, std::shared_ptr<IFileSystem>
 		}
 	}
 
-	if (equalsNoCase(prefix, "host0:")) {
-		host0Mapped_ = true;
-	}
-
 	// Prefix not yet mounted, do so.
 	MountPoint x;
 	x.prefix = prefix;
@@ -308,14 +300,10 @@ void MetaFileSystem::Mount(std::string_view prefix, std::shared_ptr<IFileSystem>
 void MetaFileSystem::UnmountAll() {
 	fileSystems.clear();
 	currentDir.clear();
-	host0Mapped_ = false;
 }
 
 void MetaFileSystem::Unmount(std::string_view prefix) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
-	if (equalsNoCase(prefix, "host0:")) {
-		host0Mapped_ = false;
-	}
 	for (auto iter = fileSystems.begin(); iter != fileSystems.end(); iter++) {
 		if (iter->prefix == prefix) {
 			fileSystems.erase(iter);
@@ -326,8 +314,15 @@ void MetaFileSystem::Unmount(std::string_view prefix) {
 
 IFileSystem *MetaFileSystem::GetSystemFromFilename(std::string_view filename) {
 	size_t prefixPos = filename.find(':');
-	if (prefixPos == filename.npos)
-		return 0;
+	if (prefixPos == filename.npos) {
+		// Relative to the current directory, which names the device.
+		std::string path;
+		IFileSystem *system = nullptr;
+		if (MapFilePath(filename, &path, &system) == 0) {
+			return system;
+		}
+		return nullptr;
+	}
 	return GetSystem(filename.substr(0, prefixPos + 1));
 }
 
@@ -353,10 +348,14 @@ int MetaFileSystem::OpenFile(std::string filename, FileAccess access, const char
 	std::string of;
 	MountPoint *mount;
 	int error = MapFilePath(filename, &of, &mount);
-	if (error == 0)
-		return mount->system->OpenFile(of, access, mount->prefix.c_str());
-	else
+	if (error != 0) {
 		return error;
+	}
+	int handle = mount->system->OpenFile(of, access, mount->prefix.c_str());
+	if (handle < 0 && (mount->system->Flags() & FileSystemFlags::UMD)) {
+		failedDiscReads_++;
+	}
+	return handle;
 }
 
 PSPFileInfo MetaFileSystem::GetFileInfo(std::string filename)
@@ -507,6 +506,21 @@ int MetaFileSystem::RenameFile(const std::string &from, const std::string &to)
 	}
 }
 
+int MetaFileSystem::MoveFileToPath(const std::string &from, const std::string &to) {
+	std::lock_guard<std::recursive_mutex> guard(lock);
+	std::string of;
+	std::string rf;
+	IFileSystem *osystem;
+	IFileSystem *rsystem;
+	if (MapFilePath(from, &of, &osystem) < 0 || MapFilePath(to, &rf, &rsystem) < 0) {
+		return -1;
+	}
+	if (osystem != rsystem) {
+		return SCE_KERNEL_ERROR_XDEV;
+	}
+	return osystem->MoveFileToPath(of, rf);
+}
+
 bool MetaFileSystem::SetFileWritable(const std::string &filename, bool writable)
 {
 	std::lock_guard<std::recursive_mutex> guard(lock);
@@ -565,8 +579,8 @@ size_t MetaFileSystem::ReadFile(u32 handle, u8 *pointer, s64 size)
 	IFileSystem *sys = GetHandleOwner(handle);
 	if (sys)
 		return sys->ReadFile(handle, pointer, size);
-	else
-		return 0;
+	failedDiscReads_++;
+	return 0;
 }
 
 size_t MetaFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size)
@@ -585,8 +599,8 @@ size_t MetaFileSystem::ReadFile(u32 handle, u8 *pointer, s64 size, int &usec)
 	IFileSystem *sys = GetHandleOwner(handle);
 	if (sys)
 		return sys->ReadFile(handle, pointer, size, usec);
-	else
-		return 0;
+	failedDiscReads_++;
+	return 0;
 }
 
 size_t MetaFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec)
@@ -599,17 +613,17 @@ size_t MetaFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size, int &u
 		return 0;
 }
 
-size_t MetaFileSystem::SeekFile(u32 handle, s32 position, FileMove type)
+size_t MetaFileSystem::SeekFile(u32 handle, s64 position, FileMove type)
 {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	IFileSystem *sys = GetHandleOwner(handle);
 	if (sys)
 		return sys->SeekFile(handle, position, type);
-	else
-		return 0;
+	failedDiscReads_++;
+	return 0;
 }
 
-int MetaFileSystem::ReadEntireFile(const std::string &filename, std::vector<u8> &data, bool quiet) {
+int MetaFileSystem::ReadEntireFile(const std::string &filename, std::vector<u8> &data, bool quiet, size_t maxSize) {
 	FileAccess access = FILEACCESS_READ;
 	if (quiet) {
 		access = (FileAccess)(access | FILEACCESS_PPSSPP_QUIET);
@@ -619,8 +633,14 @@ int MetaFileSystem::ReadEntireFile(const std::string &filename, std::vector<u8> 
 		return handle;
 
 	SeekFile(handle, 0, FILEMOVE_END);
-	size_t dataSize = GetSeekPos(handle);
+	// A failed seek is (size_t)-1, which an s64 only sees as negative on 64-bit.
+	const size_t fileSize = GetSeekPos(handle);
 	SeekFile(handle, 0, FILEMOVE_BEGIN);
+	if (fileSize == (size_t)-1 || fileSize > maxSize || fileSize > data.max_size()) {
+		CloseFile(handle);
+		return SCE_KERNEL_ERROR_ERROR;
+	}
+	const size_t dataSize = (size_t)fileSize;
 	data.resize(dataSize);
 
 	size_t result = ReadFile(handle, data.data(), dataSize);
@@ -630,6 +650,16 @@ int MetaFileSystem::ReadEntireFile(const std::string &filename, std::vector<u8> 
 		return SCE_KERNEL_ERROR_ERROR;
 
 	return 0;
+}
+
+Path MetaFileSystem::GetDiscImage(std::string_view path) {
+	std::lock_guard<std::recursive_mutex> guard(lock);
+	std::string of;
+	IFileSystem *system;
+	if (MapFilePath(path, &of, &system) != 0) {
+		return Path();
+	}
+	return system->GetDiscImage(of);
 }
 
 u64 MetaFileSystem::FreeDiskSpace(const std::string &path) {
@@ -646,7 +676,7 @@ u64 MetaFileSystem::FreeDiskSpace(const std::string &path) {
 void MetaFileSystem::DoState(PointerWrap &p) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 
-	auto s = p.Section("MetaFileSystem", 1);
+	auto s = p.Section("MetaFileSystem", 1, 2);
 	if (!s)
 		return;
 
@@ -655,7 +685,75 @@ void MetaFileSystem::DoState(PointerWrap &p) {
 	// Save/load per-thread current directory map
 	Do(p, currentDir);
 
-	u32 n = (u32) fileSystems.size();
+	if (s < 2) {
+		DoStatePositionalMounts(p);
+		return;
+	}
+
+	// Each mount is stored as its prefix, the size of its filesystem's state, and that state. A load
+	// pairs them with our mounts by prefix, skips any we don't have, and leaves a mount the state
+	// doesn't have as it is. So mounts can be added, removed and reordered freely.
+	u32 n = (u32)fileSystems.size();
+	Do(p, n);
+
+	if (p.mode == PointerWrap::MODE_READ) {
+		for (u32 i = 0; i < n; i++) {
+			std::string prefix;
+			u32 size = 0;
+			Do(p, prefix);
+			Do(p, size);
+			if (p.Failed() || !p.CheckRead(size)) {
+				p.SetError(p.ERROR_FAILURE);
+				ERROR_LOG(Log::FileSystem, "Savestate failure: bad mount entry %d", (int)i);
+				return;
+			}
+			u8 *data = *p.ptr;
+			p.SkipBytes(size);
+
+			auto mount = std::find_if(fileSystems.begin(), fileSystems.end(), [&](const MountPoint &m) {
+				return m.prefix == prefix;
+			});
+			if (mount == fileSystems.end()) {
+				WARN_LOG(Log::FileSystem, "Savestate has a mount we don't have, skipping it: %s", prefix.c_str());
+				continue;
+			}
+
+			// Read through a PointerWrap of its own, so it can't read past its own data.
+			PointerWrap sub(&data, PointerWrap::MODE_READ);
+			sub.SetReadEnd(data + size);
+			mount->system->DoState(sub);
+			if (sub.Failed()) {
+				p.SetError(p.ERROR_FAILURE);
+				ERROR_LOG(Log::FileSystem, "Savestate failure: couldn't load mount %s (at section %s)", prefix.c_str(), sub.GetBadSectionTitle() ? sub.GetBadSectionTitle() : "unknown");
+				return;
+			}
+		}
+		return;
+	}
+
+	for (const MountPoint &mount : fileSystems) {
+		std::string prefix = mount.prefix;
+		Do(p, prefix);
+		// Filled in once the filesystem's state is written.
+		u8 *sizePtr = *p.ptr;
+		if (p.mode == PointerWrap::MODE_VERIFY) {
+			p.SkipBytes(sizeof(u32));
+		} else {
+			u32 size = 0;
+			Do(p, size);
+		}
+		const size_t start = p.Offset();
+		mount.system->DoState(p);
+		if (p.mode == PointerWrap::MODE_WRITE) {
+			const u32 size = (u32)(p.Offset() - start);
+			memcpy(sizePtr, &size, sizeof(size));
+		}
+	}
+}
+
+// Version 1 of the state: the mounts with no prefixes or sizes, one after another.
+void MetaFileSystem::DoStatePositionalMounts(PointerWrap &p) {
+	u32 n = (u32)fileSystems.size();
 	Do(p, n);
 
 	// The mounts are serialized positionally: one section per mount, in fileSystems order, with no
@@ -665,19 +763,12 @@ void MetaFileSystem::DoState(PointerWrap &p) {
 	// sections for mounts that didn't exist yet, and we have to leave out exactly those to stay
 	// lined up. We only know how many are missing (n), not which, hence the list below.
 	//
-	// ADDING A NEW MOUNT: prepend its prefix here, or every existing savestate stops loading with
-	// "Failure at <whatever section follows>". Newest first, because a state missing k mounts is
-	// missing the k most recently added ones. Where the new mount falls in the order doesn't
-	// matter - skipping it by prefix leaves the relative order of all the others unchanged.
-	//
-	// DO NOT REORDER EXISTING MOUNTS. Sections are paired with filesystems purely by position, so
-	// swapping two Mount() calls feeds every old savestate's sections to the wrong filesystems,
-	// silently and with no version to catch it.
-	//
-	// RENAMING OR REMOVING A MOUNT isn't handled here either: a section in the state we have no
-	// mount for can't be skipped, because we can't know how long it is. Either of those needs a
-	// format change - storing the prefixes, or a length per section.
-	static const char * const mountsAddedOverTime[] = { "flash1:", "pfat0:" };
+	// Mounts added over time, newest first: a state missing k mounts is missing the k most recently
+	// added ones. A mount added since version 2 goes at the front too. Version 2 states name their
+	// mounts, but no version 1 state has it, and without an entry here it reads the section of the
+	// mount after it (msoem0: took flash0:'s, and the open files on flash0: were lost).
+	// Old states also rely on the existing mounts keeping their relative order.
+	static const char * const mountsAddedOverTime[] = { "msoem0:", "flash1:", "pfat0:" };
 
 	const size_t missing = n < (u32)fileSystems.size() ? fileSystems.size() - n : 0;
 	if (n > (u32)fileSystems.size() || missing > ARRAY_SIZE(mountsAddedOverTime)) {

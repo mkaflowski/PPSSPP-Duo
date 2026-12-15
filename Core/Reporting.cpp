@@ -25,6 +25,8 @@
 #include <set>
 #include <cstdlib>
 #include <cstdarg>
+#include <cstring>
+#include <memory>
 
 // for crc32
 extern "C" {
@@ -34,10 +36,12 @@ extern "C" {
 #include "Core/Reporting.h"
 #include "Common/File/VFS/VFS.h"
 #include "Common/CPUDetect.h"
+#include "Common/Data/Format/JSONWriter.h"
 #include "Common/File/FileUtil.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/StringUtils.h"
 #include "Common/System/OSD.h"
+#include "Common/System/System.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/Net/HTTPClient.h"
 #include "Common/Net/Resolve.h"
@@ -56,8 +60,11 @@ extern "C" {
 #include "Core/FileSystems/MetaFileSystem.h"
 #include "Core/HLE/Plugins.h"
 #include "Core/HLE/sceKernelMemory.h"
+#include "Core/HLE/sceKernelModule.h"
 #include "Core/HLE/scePower.h"
 #include "Core/HW/Display.h"
+#include "Core/Util/GameDB.h"
+#include "Core/Util/PSARUnpack.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
 
@@ -77,10 +84,19 @@ namespace Reporting
 	static bool serverWorking = true;
 	// The latest compatibility result from the server.
 	static std::vector<std::string> lastCompatResult;
+	// A compatibility report has been sent and not answered yet.
+	static std::atomic<bool> compatPending(false);
 
 	static std::string lastModuleName;
 	static int lastModuleVersion;
 	static uint32_t lastModuleCrc;
+
+	// The disc image's size, and how it compares with GameDB: worked out on the first report of a
+	// boot. Both empty without a disc image.
+	static std::mutex discInfoLock;
+	static bool discInfoValid = false;
+	static std::string discSize;
+	static std::string discDB;
 
 	enum class RequestType {
 		NONE,
@@ -95,7 +111,16 @@ namespace Reporting
 		int int1;
 		int int2;
 		int int3;
+		// Crash reports only: 1 if the user asked for it, 0 if automatic. -1 leaves the field out.
+		int crashManual = -1;
+		// Crash reports only: the loaded modules, as JSON. Empty leaves the field out.
+		std::string modules;
+		// Where to send it, if not the configured server.
+		std::string host;
 	};
+
+	// The server the settings enable.
+	static const char *const DEFAULT_HOST = "report.ppsspp.org";
 
 	static std::mutex crcLock;
 	static std::condition_variable crcCond;
@@ -248,13 +273,12 @@ namespace Reporting
 	}
 
 	// Returns the length of the hostname part (e.g. before the :80.)
-	static size_t ServerHostnameLength()
+	static size_t ServerHostnameLength(const std::string &hostString)
 	{
-		if (!IsEnabled())
-			return g_Config.sReportHost.npos;
+		if (hostString.empty())
+			return hostString.npos;
 
 		// IPv6 literal?
-		std::string hostString = ServerHost();
 		if (hostString[0] == '[')
 		{
 			size_t length = hostString.find("]:");
@@ -267,12 +291,8 @@ namespace Reporting
 	}
 
 	// Returns only the hostname part (e.g. "report.ppsspp.org".)
-	static std::string ServerHostname() {
-		if (!IsEnabled())
-			return "";
-
-		std::string host = ServerHost();
-		size_t length = ServerHostnameLength();
+	static std::string ServerHostname(const std::string &host) {
+		size_t length = ServerHostnameLength(host);
 
 		// This means there's no port number - it's already the hostname.
 		if (length == host.npos)
@@ -282,13 +302,9 @@ namespace Reporting
 	}
 
 	// Returns only the port part (e.g. 80) as an int.
-	static int ServerPort()
+	static int ServerPort(const std::string &host)
 	{
-		if (!IsEnabled())
-			return 0;
-
-		std::string host = ServerHost();
-		size_t offset = ServerHostnameLength();
+		size_t offset = ServerHostnameLength(host);
 		// If there's no port, use the default one.
 		if (offset == host.npos)
 			return DEFAULT_PORT;
@@ -304,10 +320,14 @@ namespace Reporting
 		return ++spamProtectionCount >= SPAM_LIMIT;
 	}
 
-	static void SendReportRequest(const char *uri, const std::string &data, const std::string &mimeType, std::function<void(http::Request &)> callback) {
+	// host is "hostname" or "hostname:port".
+	static void SendReportRequest(const std::string &host, const char *uri, const std::string &data, const std::string &mimeType, std::function<void(http::Request &)> callback) {
+		if (host.empty()) {
+			return;
+		}
 		char url[1024];
-		std::string hostname = ServerHostname();
-		int port = ServerPort();
+		std::string hostname = ServerHostname(host);
+		int port = ServerPort(host);
 		snprintf(url, sizeof(url), "http://%s:%d%s", hostname.c_str(), port, uri);
 		g_DownloadManager.AsyncPostWithCallback(url, data, mimeType, http::RequestFlags::Default, callback);
 	}
@@ -330,6 +350,8 @@ namespace Reporting
 		return "Windows 64";
 #elif defined(_WIN32)
 		return "Windows";
+#elif PPSSPP_PLATFORM(TVOS)
+		return "tvOS";
 #elif PPSSPP_PLATFORM(IOS)
 		return "iOS";
 #elif defined(__APPLE__)
@@ -371,6 +393,9 @@ namespace Reporting
 		lastModuleName.clear();
 		lastModuleVersion = 0;
 		lastModuleCrc = 0;
+
+		std::lock_guard<std::mutex> guard(discInfoLock);
+		discInfoValid = false;
 	}
 
 	void Shutdown() {
@@ -421,14 +446,91 @@ namespace Reporting
 		return disc_id + "_" + disc_version;
 	}
 
+	// The container the game image is in, from its header: "cso", "chd", "pbp" or "iso". Empty for
+	// a directory. Cached, since it only changes with the game.
+	static std::string DiscContainer(const Path &path) {
+		static std::mutex cacheLock;
+		static Path cachedPath;
+		static std::string cachedContainer;
+
+		std::lock_guard<std::mutex> guard(cacheLock);
+		if (path == cachedPath) {
+			return cachedContainer;
+		}
+		cachedPath = path;
+		cachedContainer.clear();
+
+		std::unique_ptr<FileLoader> loader(ConstructFileLoader(path));
+		char header[8]{};
+		if (!loader || !loader->Exists() || loader->IsDirectory() || loader->ReadAt(0, 1, 8, header) != 8) {
+			return cachedContainer;
+		}
+		if (!memcmp(header, "CISO", 4)) {
+			cachedContainer = "cso";
+		} else if (!memcmp(header, "MComprHD", 8)) {
+			cachedContainer = "chd";
+		} else if (!memcmp(header, "\0PBP", 4)) {
+			cachedContainer = "pbp";
+		} else {
+			cachedContainer = "iso";
+		}
+		return cachedContainer;
+	}
+
+	// Tells an original disc from a modified one: a patched ISO keeps the game's ID but not its size,
+	// and some mods make up IDs that no disc has. disc_db is "match" when GameDB has an entry with the
+	// ID and this size, "size_mismatch" when it has the ID but not at this size, and "unknown_id"
+	// when it doesn't have the ID at all.
+	static void UpdateDiscInfo() {
+		std::lock_guard<std::mutex> guard(discInfoLock);
+		if (discInfoValid) {
+			return;
+		}
+		discInfoValid = true;
+		discSize.clear();
+		discDB.clear();
+
+		// ISO, CSO and CHD. Not a PSN PBP (PSP_ISO_NP), which GameDB doesn't list.
+		if (PSP_CoreParameter().fileType != IdentifiedFileType::PSP_ISO) {
+			return;
+		}
+		IFileSystem *fs = pspFileSystem.GetSystem("umd0:");
+		std::shared_ptr<BlockDevice> blockDevice = fs ? fs->GetBlockDevice() : nullptr;
+		if (!blockDevice || !blockDevice->IsDisc()) {
+			return;
+		}
+		const uint64_t size = blockDevice->GetUncompressedSize();
+		discSize = StringFromFormat("%llu", (unsigned long long)size);
+
+		std::vector<GameDBInfo> infos;
+		if (!g_gameDB.GetGameInfos(StripTrailingNull(g_paramSFO.GetDiscID()), &infos)) {
+			discDB = "unknown_id";
+			return;
+		}
+		discDB = "size_mismatch";
+		for (const GameDBInfo &info : infos) {
+			if (info.size == size) {
+				discDB = "match";
+				break;
+			}
+		}
+	}
+
 	void AddGameInfo(UrlEncoder &postdata)
 	{
 		postdata.Add("game", CurrentGameID());
+		postdata.Add("file_type", IdentifiedFileTypeToString(PSP_CoreParameter().fileType));
+		postdata.Add("disc_container", DiscContainer(PSP_CoreParameter().fileToStart));
 		postdata.Add("game_title", StripTrailingNull(g_paramSFO.GetValueString("TITLE")));
 		postdata.Add("sdkver", sceKernelGetCompiledSdkVersion());
 		postdata.Add("module_name", lastModuleName);
 		postdata.Add("module_ver", lastModuleVersion);
 		postdata.Add("module_crc", lastModuleCrc);
+
+		UpdateDiscInfo();
+		std::lock_guard<std::mutex> guard(discInfoLock);
+		postdata.Add("disc_size", discSize);
+		postdata.Add("disc_db", discDB);
 	}
 
 	void AddSystemInfo(UrlEncoder &postdata)
@@ -442,6 +544,20 @@ namespace Reporting
 		postdata.Add("gpu_full", gpuFull);
 		postdata.Add("cpu", cpu_info.Summarize());
 		postdata.Add("platform", GetPlatformIdentifer());
+#if PPSSPP_PLATFORM(ANDROID)
+		// On Android, SYSPROP_NAME is the device: "MANUFACTURER:MODEL".
+		postdata.Add("os", StringFromFormat("Android API %d", (int)System_GetPropertyInt(SYSPROP_SYSTEMVERSION)));
+		postdata.Add("device_model", System_GetProperty(SYSPROP_NAME));
+#else
+		postdata.Add("os", System_GetProperty(SYSPROP_NAME));
+		postdata.Add("device_model", System_GetProperty(SYSPROP_DEVICE_MODEL));
+#endif
+		postdata.Add("os_build", System_GetProperty(SYSPROP_SYSTEMBUILD));
+
+		// Empty when there's no full firmware install (nothing, or just fonts pulled off a disc).
+		InstalledFirmwareInfo firmware;
+		ReadInstalledFirmwareInfo(g_Config.nandRootDirectory, &firmware, false);
+		postdata.Add("firmware", firmware.version);
 	}
 
 	void AddConfigInfo(UrlEncoder &postdata)
@@ -455,8 +571,11 @@ namespace Reporting
 	void AddGameplayInfo(UrlEncoder &postdata)
 	{
 		// Just to get an idea of how long they played.
-		if (PSP_GetBootState() == BootState::Complete)
+		if (PSP_GetBootState() == BootState::Complete) {
 			postdata.Add("ticks", (const uint64_t)CoreTiming::GetTicks(currentMIPS));
+			// Emulated seconds. Ticks alone don't say this, since games change the CPU clock.
+			postdata.Add("seconds_played", (double)CoreTiming::PeekGlobalTimeUs() / 1000000.0);
+		}
 
 		float vps, fps;
 		__DisplayGetAveragedFPS(&vps, &fps);
@@ -483,6 +602,11 @@ namespace Reporting
 	int Process(const Payload &payload) {
 		Buffer output;
 
+		std::string host = payload.host;
+		if (host.empty() && IsEnabled()) {
+			host = ServerHost();
+		}
+
 		MultipartFormDataEncoder postdata;
 		AddSystemInfo(postdata);
 		AddGameInfo(postdata);
@@ -494,11 +618,17 @@ namespace Reporting
 			// TODO: Add CRC?
 			postdata.Add("message", payload.string1);
 			postdata.Add("value", payload.string2);
+			if (payload.crashManual >= 0) {
+				postdata.Add("crash_manual", payload.crashManual ? "1" : "0");
+			}
+			if (!payload.modules.empty()) {
+				postdata.Add("modules", payload.modules);
+			}
 			// We tend to get corrupted data, this acts as a very primitive verification check.
 			postdata.Add("verify", payload.string1 + payload.string2);
 
 			postdata.Finish();
-			SendReportRequest("/report/message", postdata.ToString(), postdata.GetMimeType(), [=](http::Request &req) {
+			SendReportRequest(host, "/report/message", postdata.ToString(), postdata.GetMimeType(), [=](http::Request &req) {
 				serverWorking = !req.Failed();
 			});
 			break;
@@ -516,7 +646,11 @@ namespace Reporting
 
 			postdata.Finish();
 			serverWorking = true;
-			SendReportRequest("/report/compat", postdata.ToString(), postdata.GetMimeType(), [=](http::Request &req) {
+			// Until the answer is in, there's nothing to say about this report (or its suggestions).
+			lastCompatResult.clear();
+			compatPending = !host.empty();
+			SendReportRequest(host, "/report/compat", postdata.ToString(), postdata.GetMimeType(), [=](http::Request &req) {
+				compatPending = false;
 				if (req.Failed()) {
 					serverWorking = false;
 					return;
@@ -541,7 +675,7 @@ namespace Reporting
 	bool IsSupported()
 	{
 		// Disabled when using certain hacks, because they make for poor reports.
-		if (CheatsInEffect() || HLEPlugins::HasEnabled())
+		if (CheatsOrPluginsInEffect())
 			return false;
 		if (GetLockedCPUSpeedMhz() != 0)
 			return false;
@@ -554,6 +688,10 @@ namespace Reporting
 		// The problem is, these aren't useful because the hashes end up different for different people.
 		// TODO: Should really hash the ELF instead of the path, but then that affects savestates/cheats.
 		if (PSP_GetBootState() == BootState::Complete && g_paramSFO.GetValueString("DISC_VERSION").empty())
+			return false;
+		// Firmware updaters only run far enough to crash: their VSH libraries want memory partitions a
+		// game boot doesn't set up. They're for installing the firmware (InstallUpdateScreen), not running.
+		if (PSP_GetBootState() != BootState::Off && g_paramSFO.GetValueString("DISC_ID") == "MSTKUPDATE")
 			return false;
 
 		return !everUnsupported;
@@ -587,13 +725,17 @@ namespace Reporting
 	}
 
 	ReportStatus GetStatus() {
+		if (compatPending)
+			return ReportStatus::BUSY;
 		if (!serverWorking)
 			return ReportStatus::FAILING;
 		return ReportStatus::WORKING;
 	}
 
 	bool MessageAllowed() {
-		if (!IsEnabled() || CheckSpamLimited())
+		// Checked directly: currentSupported, which IsEnabled() relies on, is only updated on config
+		// changes, and cheats switched on in game start a moment after that.
+		if (!IsEnabled() || CheatsOrPluginsInEffect() || CheckSpamLimited())
 			return false;
 		return true;
 	}
@@ -625,5 +767,127 @@ namespace Reporting
 
 	std::vector<std::string> CompatibilitySuggestions() {
 		return lastCompatResult;
+	}
+
+	bool CanReportCrashManually() {
+		return !IsEnabled() && IsSupported();
+	}
+
+	bool CheatsOrPluginsInEffect() {
+		return CheatsInEffect() || HLEPlugins::HasEnabled();
+	}
+
+	bool CrashReportsOff() {
+		// The VSH crashes too often for its reports to be worth having. Homebrew it launches (such as
+		// ARK's menu) still has the VSH's ID, though not g_runningVSH: LoadExec clears that, but not
+		// PARAM.SFO.
+		return __KernelIsRunningVSH() || StripTrailingNull(g_paramSFO.GetDiscID()) == VSH_DISC_ID;
+	}
+
+	// Crashes reported this run, by game ID and formatted crash. Resuming, resetting or loading a
+	// state often runs straight back into the same crash, which the server doesn't need twice.
+	static std::mutex reportedCrashesLock;
+	static std::set<std::string> reportedCrashes;
+
+	// The message is what the server groups reports by, so the details only go in formatted.
+	static bool FormatCrash(const MIPSExceptionInfo &info, const char **outMessage, std::string *outFormatted) {
+		const char *message = nullptr;
+		char formatted[1024];
+		switch (info.type) {
+		case MIPSExceptionType::MEMORY:
+			message = "Crash: %s at %08x (PC %08x)";
+			snprintf(formatted, sizeof(formatted), message, MemoryExceptionTypeAsString(info.memory_type), info.address, info.pc);
+			break;
+		case MIPSExceptionType::BAD_EXEC_ADDR:
+			message = "Crash: %s to %08x (PC %08x, RA %08x)";
+			snprintf(formatted, sizeof(formatted), message, ExecExceptionTypeAsString(info.exec_type), info.address, info.pc, info.ra);
+			break;
+		case MIPSExceptionType::FPU:
+			message = "Crash: FPU %s (PC %08x)";
+			snprintf(formatted, sizeof(formatted), message, FPUExceptionTypeAsString(info.fpu_type), info.pc);
+			break;
+		case MIPSExceptionType::BREAK:
+			message = "Crash: break instruction (PC %08x)";
+			snprintf(formatted, sizeof(formatted), message, info.pc);
+			break;
+		case MIPSExceptionType::HLE:
+			message = "Crash: HLE error: %s (PC %08x, RA %08x)";
+			snprintf(formatted, sizeof(formatted), message, info.info.c_str(), info.pc, info.ra);
+			break;
+		default:
+			return false;
+		}
+		*outMessage = message;
+		*outFormatted = formatted;
+		return true;
+	}
+
+	// To map a crash's addresses to the modules they're in, as
+	// [{"name": "...", "load_address": 142622720, "size": 1234}, ...] (a name can appear twice).
+	static std::string ModulesJson() {
+		const std::vector<LoadedModuleCode> modules = __KernelLoadedModuleCode();
+		if (modules.empty()) {
+			return "";
+		}
+		json::JsonWriter writer;
+		writer.beginArray();
+		for (const LoadedModuleCode &module : modules) {
+			json::JsonWriter::DictScope dict(writer);
+			writer.writeString("name", module.name);
+			writer.writeUint("load_address", module.address);
+			writer.writeUint("size", module.size);
+		}
+		writer.end();
+		return writer.str();
+	}
+
+	static std::string CrashKey(const std::string &formatted) {
+		return CurrentGameID() + " " + formatted;
+	}
+
+	bool CrashAlreadyReported(const MIPSExceptionInfo &info) {
+		const char *message;
+		std::string formatted;
+		if (!FormatCrash(info, &message, &formatted)) {
+			return false;
+		}
+		std::lock_guard<std::mutex> guard(reportedCrashesLock);
+		return reportedCrashes.count(CrashKey(formatted)) != 0;
+	}
+
+	void ReportCrash(const MIPSExceptionInfo &info, bool userRequested) {
+		// Checked directly too: currentSupported, which MessageAllowed() relies on, can be stale.
+		if (CrashReportsOff() || CheatsOrPluginsInEffect() || (userRequested ? !CanReportCrashManually() : !MessageAllowed())) {
+			return;
+		}
+
+		const char *message;
+		std::string formatted;
+		if (!FormatCrash(info, &message, &formatted)) {
+			return;
+		}
+		{
+			std::lock_guard<std::mutex> guard(reportedCrashesLock);
+			if (!reportedCrashes.insert(CrashKey(formatted)).second) {
+				return;
+			}
+		}
+
+		std::string value = formatted;
+		if (!info.stackTrace.empty()) {
+			value += "\n";
+			value += info.stackTrace.substr(0, 2000);
+		}
+
+		Payload payload{};
+		payload.type = RequestType::MESSAGE;
+		payload.string1 = message;
+		payload.string2 = value;
+		payload.crashManual = userRequested ? 1 : 0;
+		payload.modules = ModulesJson();
+		if (userRequested) {
+			payload.host = DEFAULT_HOST;
+		}
+		Process(payload);
 	}
 }

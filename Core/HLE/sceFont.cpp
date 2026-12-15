@@ -24,6 +24,7 @@
 #include "Core/System.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/Font/PGF.h"
+#include "Core/HDRemaster.h"
 #include "Core/Util/PathUtil.h"
 #include "Core/Util/PSARUnpack.h"
 #include "Common/Data/Text/I18n.h"
@@ -137,12 +138,6 @@ static std::map<u32, int> fontLibMap;
 // We keep this list to avoid ptr references, even before alloc is called.
 static std::vector<FontLib *> fontLibList;
 
-enum MatchQuality {
-	MATCH_UNKNOWN,
-	MATCH_NONE,
-	MATCH_GOOD,
-};
-
 enum FontOpenMode {
 	FONT_OPEN_INTERNAL_STINGY   = 0,
 	FONT_OPEN_INTERNAL_FULL     = 1,
@@ -179,42 +174,6 @@ public:
 
 	const PGFFontStyle &GetFontStyle() const { return style_; }
 
-	MatchQuality MatchesStyle(const PGFFontStyle &style) const {
-		// If no field matches, it doesn't match.
-		MatchQuality match = MATCH_UNKNOWN;
-
-#define CHECK_FIELD(f, m) \
-		if (style.f != 0) { \
-			if (style.f != style_.f) { \
-				return MATCH_NONE; \
-			} \
-			if (match < m) { \
-				match = m; \
-			} \
-		}
-#define CHECK_FIELD_STR(f, m) \
-		if (style.f[0] != '\0') { \
-			if (strcmp(style.f, style_.f) != 0) { \
-				return MATCH_NONE; \
-			} \
-			if (match < m) { \
-				match = m; \
-			} \
-		}
-
-		CHECK_FIELD(fontFamily, MATCH_GOOD);
-		CHECK_FIELD(fontStyle, MATCH_GOOD);
-		CHECK_FIELD(fontLanguage, MATCH_GOOD);
-		CHECK_FIELD(fontCountry, MATCH_GOOD);
-
-		CHECK_FIELD_STR(fontName, MATCH_GOOD);
-		CHECK_FIELD_STR(fontFileName, MATCH_GOOD);
-
-#undef CHECK_FIELD_STR
-#undef CHECK_FIELD
-		return match;
-	}
-
 	PGF *GetPGF() { return &pgf_; }
 	const PGF *GetPGF() const { return &pgf_; }
 	u32 getSize() const { return dataSize_; }
@@ -248,7 +207,8 @@ private:
 	}
 
 	void Init(const u8 *data, size_t dataSize, const FontRegistryEntry &entry) {
-		valid_ = pgf_.ReadPtr(data, dataSize);
+		// One of our stand-ins for the firmware's fonts, which may be an old converted one.
+		valid_ = pgf_.ReadPtr(data, dataSize, true);
 		style_.fontH = entry.hSize / 64.f;
 		style_.fontV = entry.vSize / 64.f;
 		style_.fontHRes = entry.hResolution / 64.f;
@@ -359,6 +319,12 @@ public:
 		}
 		if (s >= 3) {
 			Do(p, mode_);
+			// Only the destructor looks at this: it deletes the font in the user modes, so an internal
+			// font mustn't be in one, nor a font loaded above out of them.
+			const bool userMode = mode_ == FONT_OPEN_USERBUFFER || mode_ == FONT_OPEN_USERFILE_FULL || mode_ == FONT_OPEN_USERFILE_HANDLERS;
+			if (p.mode == p.MODE_READ && userMode != (internalFont == -1)) {
+				mode_ = internalFont == -1 ? FONT_OPEN_USERBUFFER : FONT_OPEN_INTERNAL_FULL;
+			}
 		} else {
 			// Only the destructor looks at this: a font loaded above is ours to delete.
 			mode_ = internalFont == -1 ? FONT_OPEN_USERBUFFER : FONT_OPEN_INTERNAL_FULL;
@@ -733,6 +699,12 @@ public:
 			openAllocatedAddresses_.resize(params_.numFonts);
 			charInfoBitmapAddress_ = 0;
 		}
+		// They're all indexed by font number.
+		const size_t numFonts = (size_t)params_.numFonts;
+		if (p.mode == p.MODE_READ && (fonts_.size() != numFonts || fontRefCount_.size() != numFonts || openAllocatedAddresses_.size() != numFonts)) {
+			ERROR_LOG(Log::SaveState, "FontLib: font counts in savestate don't match (%d)", (int)params_.numFonts);
+			p.SetError(p.ERROR_FAILURE);
+		}
 	}
 
 	void SetFileFontHandle(u32 handle) {
@@ -989,8 +961,12 @@ static void __LoadInternalFonts() {
 	const std::string gameFontPath = "disc0:/PSP_GAME/USRDIR/";
 
 	const bool checkClassicOverrides = pspFileSystem.GetFileInfo(fontOverridePath).exists;
+	// See g_HDRemasters. Our own fonts, from assets, then.
+	const bool useNand = !checkClassicOverrides && !g_RemasterHLEFonts;
 	if (checkClassicOverrides) {
 		WARN_LOG(Log::sceFont, "Classic font overrides active, ignoring NAND: %s", fontOverridePath.c_str());
+	} else if (g_RemasterHLEFonts) {
+		INFO_LOG(Log::sceFont, "Not using the NAND's fonts for this HD remaster");
 	} else if (!NandFontsComplete()) {
 		InstallFontsFromDiscUpdater();
 	}
@@ -1023,7 +999,7 @@ static void __LoadInternalFonts() {
 			// No game font, let's try classic override path. NOTE: This is not recommended - use flash0.
 			fontFilename = fontOverridePath + entry.fileName;
 			bufferRead = pspFileSystem.ReadEntireFile(fontFilename, buffer, true) >= 0;
-		} else if (!bufferRead) {
+		} else if (useNand && !bufferRead) {
 			// The real fonts, from a firmware the user installed or that we took off a disc.
 			fontFilename = std::string(g_nandFontPath) + entry.fileName;
 			bufferRead = pspFileSystem.ReadEntireFile(fontFilename, buffer, true) >= 0;
@@ -1137,13 +1113,13 @@ static u32 sceFontNewLib(u32 paramPtr, u32 errorCodePtr) {
 	auto errorCode = PSPPointer<s32_le>::Create(errorCodePtr);
 
 	if (!params.IsValid() || !errorCode.IsValid()) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontNewLib(%08x, %08x): invalid addresses", paramPtr, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontNewLib(%08x, %08x): invalid addresses", paramPtr, errorCodePtr);
 		// The PSP would crash in this situation, not a real error code.
 		return hleLogError(Log::sceFont, SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 	}
 
 	if (!Memory::IsValidAddress(params->allocFuncAddr) || !Memory::IsValidAddress(params->freeFuncAddr)) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontNewLib(%08x, %08x): missing alloc func", paramPtr, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontNewLib(%08x, %08x): missing alloc func", paramPtr, errorCodePtr);
 		*errorCode = SCE_FONT_ERROR_INVALID_PARAMETER;
 		return hleLogError(Log::sceFont, 0);
 	}
@@ -1257,7 +1233,7 @@ static u32 sceFontOpenUserFile(u32 libHandle, const char *fileName, u32 mode, u3
 
 	// TODO: Technically, we only do this if mode = 1.  Mode 0 uses the handlers.
 	if (mode != 1) {
-		WARN_LOG_REPORT(Log::sceFont, "Loading file directly instead of using handlers: %s", fileName);
+		WARN_LOG(Log::sceFont, "Loading file directly instead of using handlers: %s", fileName);
 	}
 
 	std::vector<u8> buffer;
@@ -1292,6 +1268,114 @@ static int sceFontClose(u32 fontHandle) {
 	}
 }
 
+// What sceFontFindOptimumFont and sceFontFindFont look for (font/select). A float field only
+// counts when it's above zero, and HRes/VRes only together with a size.
+struct FontQuery {
+	const PGFFontStyle *style;
+	bool hasH;
+	bool hasV;
+	bool hasWeight;
+	// Size times resolution, compared with the same product of each font.
+	float targetH;
+	float targetV;
+	bool empty;
+	// Language and something else: what sceFontFindOptimumFont can retry with language alone.
+	bool languageAndMore;
+};
+
+// Whether a and b are within 0.1% of each other. A NaN ratio (0/0, or a NaN on either side) isn't.
+static bool FontValuesClose(float a, float b) {
+	float ratio = a < b ? a / b : b / a;
+	return ratio > 0.999f;
+}
+
+static FontQuery MakeFontQuery(const PGFFontStyle &style, const FontLib *fontLib) {
+	FontQuery q{};
+	q.style = &style;
+	const float h = style.fontH;
+	const float hRes = style.fontHRes;
+	q.hasH = h > 0.0f;
+	q.hasV = style.fontV > 0.0f;
+	const bool hasHRes = style.fontHRes > 0.0f;
+	const bool hasVRes = style.fontVRes > 0.0f;
+	q.hasWeight = style.fontWeight > 0.0f;
+	if (q.hasH) {
+		q.targetH = h * (hasHRes ? hRes : fontLib->FontHRes());
+	}
+	if (q.hasV) {
+		// fontV itself doesn't enter into it: the target is fontH again, times fontHRes when a
+		// fontVRes is given. So V alone aims at zero (font/select "V=", "HV=", "H/V res").
+		q.targetV = h * (hasVRes ? hRes : fontLib->FontVRes());
+	}
+
+	const bool sizes = q.hasH || q.hasV;
+	const bool others = q.hasWeight || style.fontFamily != 0 || style.fontStyle != 0 || style.fontStyleSub != 0 ||
+		style.fontRegion != 0 || style.fontCountry != 0 || style.fontName[0] != '\0' || style.fontFileName[0] != '\0';
+	q.empty = !sizes && !others && style.fontLanguage == 0;
+	q.languageAndMore = style.fontLanguage != 0 && (sizes || others);
+	return q;
+}
+
+// Every field but the sizes. Each one given must match exactly, except the weight (within 0.1%).
+static bool FontMatchesFields(const FontQuery &q, const PGFFontStyle &font) {
+	const PGFFontStyle &s = *q.style;
+	if (q.hasWeight && !FontValuesClose(s.fontWeight, font.fontWeight))
+		return false;
+	if (s.fontFamily != 0 && s.fontFamily != font.fontFamily)
+		return false;
+	if (s.fontStyle != 0 && s.fontStyle != font.fontStyle)
+		return false;
+	if (s.fontStyleSub != 0 && s.fontStyleSub != font.fontStyleSub)
+		return false;
+	if (s.fontLanguage != 0 && s.fontLanguage != font.fontLanguage)
+		return false;
+	if (s.fontRegion != 0 && s.fontRegion != font.fontRegion)
+		return false;
+	if (s.fontCountry != 0 && s.fontCountry != font.fontCountry)
+		return false;
+	// Whole names, case sensitive.
+	if (s.fontName[0] != '\0' && strncmp(s.fontName, font.fontName, sizeof(s.fontName)) != 0)
+		return false;
+	if (s.fontFileName[0] != '\0' && strncmp(s.fontFileName, font.fontFileName, sizeof(s.fontFileName)) != 0)
+		return false;
+	return true;
+}
+
+// The first font within 0.1% of a requested size, else the one nearest either size (the first of
+// equals). With no size, the last font that matches the other fields. -1 if none matches them.
+static int FindOptimumFontIndex(const FontQuery &q) {
+	float bestDist = 4294967296.0f;
+	int best = -1;
+	for (size_t i = 0; i < internalFonts.size(); i++) {
+		const PGFFontStyle &font = internalFonts[i]->GetFontStyle();
+		if (!FontMatchesFields(q, font))
+			continue;
+		if (q.hasH) {
+			const float size = font.fontHRes * font.fontH;
+			if (FontValuesClose(q.targetH, size))
+				return (int)i;
+			const float dist = fabsf(q.targetH - size);
+			if (dist < bestDist) {
+				bestDist = dist;
+				best = (int)i;
+			}
+		}
+		if (q.hasV) {
+			const float size = font.fontVRes * font.fontV;
+			if (FontValuesClose(q.targetV, size))
+				return (int)i;
+			const float dist = fabsf(q.targetV - size);
+			if (dist < bestDist) {
+				bestDist = dist;
+				best = (int)i;
+			}
+		}
+		if (!q.hasH && !q.hasV)
+			best = (int)i;
+	}
+	return best;
+}
+
 static int sceFontFindOptimumFont(u32 libHandle, u32 fontStylePtr, u32 errorCodePtr) {
 	auto errorCode = PSPPointer<s32_le>::Create(errorCodePtr);
 	if (!errorCode.IsValid()) {
@@ -1304,109 +1388,82 @@ static int sceFontFindOptimumFont(u32 libHandle, u32 fontStylePtr, u32 errorCode
 		return hleReportError(Log::sceFont, 0, "invalid font lib");
 	}
 
-	if (!Memory::IsValidAddress(fontStylePtr)) {
+	if (!Memory::IsValidRange(fontStylePtr, sizeof(PGFFontStyle))) {
 		// Yes, actually.  Must've been a typo in the library.
 		*errorCode = SCE_FONT_ERROR_INVALID_LIBID;
 		return hleReportError(Log::sceFont, 0, "invalid style address");
 	}
 
 	auto requestedStyle = PSPPointer<const PGFFontStyle>::Create(fontStylePtr);
-	DEBUG_LOG(Log::sceFont, "requestedStyle fontAttributes %i,fontCountry %i,fontExpire %i,fontFamily %i,fontFileName %s,fontH %f,fontHRes %f,fontLanguage %i,fontName %s,fontRegion %i,fontStyle %i,fontStyleSub %i,fontV %f,fontVRes %f,fontWeight %f", requestedStyle->fontAttributes, requestedStyle->fontCountry, requestedStyle->fontExpire, requestedStyle->fontFamily, requestedStyle->fontFileName, requestedStyle->fontH, requestedStyle->fontHRes, requestedStyle->fontLanguage, requestedStyle->fontName, requestedStyle->fontRegion, requestedStyle->fontStyle, requestedStyle->fontStyleSub, requestedStyle->fontV, requestedStyle->fontVRes, requestedStyle->fontWeight);
+	DEBUG_LOG(Log::sceFont, "requestedStyle fontAttributes %i,fontCountry %i,fontExpire %i,fontFamily %i,fontFileName %.64s,fontH %f,fontHRes %f,fontLanguage %i,fontName %.64s,fontRegion %i,fontStyle %i,fontStyleSub %i,fontV %f,fontVRes %f,fontWeight %f", requestedStyle->fontAttributes, requestedStyle->fontCountry, requestedStyle->fontExpire, requestedStyle->fontFamily, requestedStyle->fontFileName, requestedStyle->fontH, requestedStyle->fontHRes, requestedStyle->fontLanguage, requestedStyle->fontName, requestedStyle->fontRegion, requestedStyle->fontStyle, requestedStyle->fontStyleSub, requestedStyle->fontV, requestedStyle->fontVRes, requestedStyle->fontWeight);
 
-	// Find the first nearest match for H/V, OR the last exact match for others.
-	float hRes = requestedStyle->fontHRes > 0.0f ? (float)requestedStyle->fontHRes : fontLib->FontHRes();
-	float vRes = requestedStyle->fontVRes > 0.0f ? (float)requestedStyle->fontVRes : fontLib->FontVRes();
-	Font *optimumFont = 0;
-	Font *nearestFont = 0;
-	float nearestDist = std::numeric_limits<float>::infinity();
+	*errorCode = 0;
+	const PGFFontStyle style = *requestedStyle;
+	const FontQuery q = MakeFontQuery(style, fontLib);
+	if (q.empty) {
+		return hleLogInfo(Log::sceFont, 0, "no criteria");
+	}
 
-	for (size_t i = 0; i < internalFonts.size(); i++) {
-		MatchQuality q = internalFonts[i]->MatchesStyle(*requestedStyle);
-		if (q != MATCH_NONE) {
-			const auto &matchStyle = internalFonts[i]->GetFontStyle();
-			if (requestedStyle->fontH > 0.0f) {
-				float hDist = fabs(matchStyle.fontHRes * matchStyle.fontH - hRes * requestedStyle->fontH);
-				if (hDist < nearestDist) {
-					nearestDist = hDist;
-					nearestFont = internalFonts[i];
-				}
-			}
-			if (requestedStyle->fontV > 0.0f) {
-				// Appears to be a bug?  It seems to match H instead of V.
-				float vDist = fabs(matchStyle.fontVRes * matchStyle.fontV - vRes * requestedStyle->fontH);
-				if (vDist < nearestDist) {
-					nearestDist = vDist;
-					nearestFont = internalFonts[i];
-				}
-			}
-		}
-		if (q == MATCH_GOOD) {
-			optimumFont = internalFonts[i];
-		}
+	int index = FindOptimumFontIndex(q);
+	if (index < 0 && q.languageAndMore) {
+		// Nothing matches everything: settle for the language (font/select, "fam=3 ... lang=2").
+		PGFFontStyle languageOnly{};
+		languageOnly.fontLanguage = style.fontLanguage;
+		index = FindOptimumFontIndex(MakeFontQuery(languageOnly, fontLib));
 	}
-	if (nearestFont) {
-		optimumFont = nearestFont;
+	if (index < 0) {
+		index = 0;
 	}
-	if (optimumFont) {
-		*errorCode = 0;
-		return hleLogInfo(Log::sceFont, GetInternalFontIndex(optimumFont));
-	} else {
-		*errorCode = 0;
-		return hleLogInfo(Log::sceFont, 0);
-	}
+	return hleLogInfo(Log::sceFont, index);
 }
 
 // Returns the font index, not handle
 static int sceFontFindFont(u32 libHandle, u32 fontStylePtr, u32 errorCodePtr) {
 	auto errorCode = PSPPointer<s32_le>::Create(errorCodePtr);
 	if (!errorCode.IsValid()) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontFindFont(%x, %x, %x): invalid error address", libHandle, fontStylePtr, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontFindFont(%x, %x, %x): invalid error address", libHandle, fontStylePtr, errorCodePtr);
 		return hleNoLog(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
 	}
 
 	FontLib *fontLib = GetFontLib(libHandle);
 	if (!fontLib) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontFindFont(%08x, %08x, %08x): invalid font lib", libHandle, fontStylePtr, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontFindFont(%08x, %08x, %08x): invalid font lib", libHandle, fontStylePtr, errorCodePtr);
 		*errorCode = SCE_FONT_ERROR_INVALID_LIBID;
 		return hleNoLog(0);
 	}
 
-	if (!Memory::IsValidAddress(fontStylePtr)) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontFindFont(%08x, %08x, %08x): invalid style address", libHandle, fontStylePtr, errorCodePtr);
+	if (!Memory::IsValidRange(fontStylePtr, sizeof(PGFFontStyle))) {
+		ERROR_LOG(Log::sceFont, "sceFontFindFont(%08x, %08x, %08x): invalid style address", libHandle, fontStylePtr, errorCodePtr);
 		*errorCode = SCE_FONT_ERROR_INVALID_PARAMETER;
 		return hleNoLog(0);
 	}
 
-	DEBUG_LOG(Log::sceFont, "sceFontFindFont(%x, %x, %x)", libHandle, fontStylePtr, errorCodePtr);
-
 	auto requestedStyle = PSPPointer<const PGFFontStyle>::Create(fontStylePtr);
-	DEBUG_LOG(Log::sceFont, "requestedStyle fontAttributes %i,fontCountry %i,fontExpire %i,fontFamily %i,fontFileName %s,fontH %f,fontHRes %f,fontLanguage %i,fontName %s,fontRegion %i,fontStyle %i,fontStyleSub %i,fontV %f,fontVRes %f,fontWeight %f", requestedStyle->fontAttributes, requestedStyle->fontCountry, requestedStyle->fontExpire, requestedStyle->fontFamily, requestedStyle->fontFileName, requestedStyle->fontH, requestedStyle->fontHRes, requestedStyle->fontLanguage, requestedStyle->fontName, requestedStyle->fontRegion, requestedStyle->fontStyle, requestedStyle->fontStyleSub, requestedStyle->fontV, requestedStyle->fontVRes, requestedStyle->fontWeight);
+	DEBUG_LOG(Log::sceFont, "requestedStyle fontAttributes %i,fontCountry %i,fontExpire %i,fontFamily %i,fontFileName %.64s,fontH %f,fontHRes %f,fontLanguage %i,fontName %.64s,fontRegion %i,fontStyle %i,fontStyleSub %i,fontV %f,fontVRes %f,fontWeight %f", requestedStyle->fontAttributes, requestedStyle->fontCountry, requestedStyle->fontExpire, requestedStyle->fontFamily, requestedStyle->fontFileName, requestedStyle->fontH, requestedStyle->fontHRes, requestedStyle->fontLanguage, requestedStyle->fontName, requestedStyle->fontRegion, requestedStyle->fontStyle, requestedStyle->fontStyleSub, requestedStyle->fontV, requestedStyle->fontVRes, requestedStyle->fontWeight);
 
-	// Find the closest exact match for the fields specified.
-	float hRes = requestedStyle->fontHRes > 0.0f ? (float)requestedStyle->fontHRes : fontLib->FontHRes();
-	for (size_t i = 0; i < internalFonts.size(); i++) {
-		if (internalFonts[i]->MatchesStyle(*requestedStyle) != MATCH_NONE) {
-			const auto &matchStyle = internalFonts[i]->GetFontStyle();
-			if (requestedStyle->fontH > 0.0f) {
-				float hDist = fabs(matchStyle.fontHRes * matchStyle.fontH - hRes * requestedStyle->fontH);
-				if (hDist > 0.001f) {
-					continue;
-				}
-			} else if (requestedStyle->fontV > 0.0f) {
-				// V seems to be ignored, unless H isn't specified.
-				// If V is specified alone, the match always fails.
-				continue;
-			}
-			*errorCode = 0;
-			return hleNoLog((int)i);
-		}
-	}
 	*errorCode = 0;
-	return hleLogWarning(Log::sceFont, -1);
+	const PGFFontStyle style = *requestedStyle;
+	const FontQuery q = MakeFontQuery(style, fontLib);
+	if (q.empty) {
+		return hleLogDebug(Log::sceFont, 0, "no criteria");
+	}
+
+	// The first font that matches everything, sizes within 0.1%.
+	for (size_t i = 0; i < internalFonts.size(); i++) {
+		const PGFFontStyle &font = internalFonts[i]->GetFontStyle();
+		if (!FontMatchesFields(q, font))
+			continue;
+		if (q.hasH && !FontValuesClose(q.targetH, font.fontHRes * font.fontH))
+			continue;
+		if (q.hasV && !FontValuesClose(q.targetV, font.fontVRes * font.fontV))
+			continue;
+		return hleLogDebug(Log::sceFont, (int)i);
+	}
+	return hleLogDebug(Log::sceFont, -1, "no match");
 }
 
 static int sceFontGetFontInfo(u32 fontHandle, u32 fontInfoPtr) {
-	if (!Memory::IsValidAddress(fontInfoPtr)) {
+	if (!Memory::IsValidRange(fontInfoPtr, sizeof(PGFFontInfo))) {
 		return hleLogError(Log::sceFont, SCE_FONT_ERROR_INVALID_PARAMETER, "bad fontInfo pointer");
 	}
 	LoadedFont *font = GetLoadedFont(fontHandle, true);
@@ -1443,7 +1500,7 @@ static int sceFontGetFontInfoByIndexNumber(u32 libHandle, u32 fontInfoPtr, u32 i
 
 static int sceFontGetCharInfo(u32 fontHandle, u32 charCode, u32 charInfoPtr) {
 	charCode &= 0xffff;
-	if (!Memory::IsValidAddress(charInfoPtr)) {
+	if (!Memory::IsValidRange(charInfoPtr, sizeof(PGFCharInfo))) {
 		return hleLogError(Log::sceFont, SCE_FONT_ERROR_INVALID_PARAMETER, "bad charInfo pointer");
 	}
 	LoadedFont *font = GetLoadedFont(fontHandle, true);
@@ -1482,7 +1539,7 @@ static int sceFontGetCharInfo(u32 fontHandle, u32 charCode, u32 charInfoPtr) {
 
 static int sceFontGetShadowInfo(u32 fontHandle, u32 charCode, u32 charInfoPtr) {
 	charCode &= 0xffff;
-	if (!Memory::IsValidAddress(charInfoPtr)) {
+	if (!Memory::IsValidRange(charInfoPtr, sizeof(PGFCharInfo))) {
 		return hleLogError(Log::sceFont, SCE_FONT_ERROR_INVALID_PARAMETER, "bad charInfo pointer");
 	}
 	LoadedFont *font = GetLoadedFont(fontHandle, true);
@@ -1568,7 +1625,7 @@ static int sceFontSetAltCharacterCode(u32 fontLibHandle, u32 charCode) {
 	charCode &= 0xffff;
 	FontLib *fl = GetFontLib(fontLibHandle);
 	if (!fl) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontSetAltCharacterCode(%08x, %08x): invalid font lib", fontLibHandle, charCode);
+		ERROR_LOG(Log::sceFont, "sceFontSetAltCharacterCode(%08x, %08x): invalid font lib", fontLibHandle, charCode);
 		return hleNoLog(SCE_FONT_ERROR_INVALID_LIBID);
 	}
 
@@ -1579,7 +1636,7 @@ static int sceFontSetAltCharacterCode(u32 fontLibHandle, u32 charCode) {
 static int sceFontFlush(u32 fontHandle) {
 	LoadedFont *font = GetLoadedFont(fontHandle, true);
 	if (!font) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontFlush(%08x): bad font", fontHandle);
+		ERROR_LOG(Log::sceFont, "sceFontFlush(%08x): bad font", fontHandle);
 		return hleNoLog(SCE_FONT_ERROR_INVALID_PARAMETER);
 	}
 
@@ -1595,17 +1652,19 @@ static int sceFontGetFontList(u32 fontLibHandle, u32 fontStylePtr, int numFonts)
 	auto fontStyles = PSPPointer<PGFFontStyle>::Create(fontStylePtr);
 	FontLib *fl = GetFontLib(fontLibHandle);
 	if (!fl) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontGetFontList(%08x, %08x, %i): invalid font lib", fontLibHandle, fontStylePtr, numFonts);
+		ERROR_LOG(Log::sceFont, "sceFontGetFontList(%08x, %08x, %i): invalid font lib", fontLibHandle, fontStylePtr, numFonts);
 		return SCE_FONT_ERROR_INVALID_LIBID;
 	}
 	if (!fontStyles.IsValid()) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontGetFontList(%08x, %08x, %i): invalid style pointer", fontLibHandle, fontStylePtr, numFonts);
+		ERROR_LOG(Log::sceFont, "sceFontGetFontList(%08x, %08x, %i): invalid style pointer", fontLibHandle, fontStylePtr, numFonts);
 		return SCE_FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	DEBUG_LOG(Log::sceFont, "sceFontGetFontList(%08x, %08x, %i)", fontLibHandle, fontStylePtr, numFonts);
 	if (fl->handle() != 0) {
 		numFonts = std::min(numFonts, (int)internalFonts.size());
+		// Only the first entry was checked above.
+		numFonts = std::min(numFonts, (int)(Memory::ClampValidSizeAt(fontStylePtr, (u32)std::max(numFonts, 0) * sizeof(PGFFontStyle)) / sizeof(PGFFontStyle)));
 		for (int i = 0; i < numFonts; i++)
 			fontStyles[i] = internalFonts[i]->GetFontStyle();
 	}
@@ -1642,12 +1701,12 @@ static int sceFontSetResolution(u32 fontLibHandle, float hRes, float vRes) {
 static float sceFontPixelToPointH(int fontLibHandle, float fontPixelsH, u32 errorCodePtr) {
 	auto errorCode = PSPPointer<s32_le>::Create(errorCodePtr);
 	if (!errorCode.IsValid()) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontPixelToPointH(%08x, %f, %08x): invalid error address", fontLibHandle, fontPixelsH, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontPixelToPointH(%08x, %f, %08x): invalid error address", fontLibHandle, fontPixelsH, errorCodePtr);
 		return 0.0f;
 	}
 	FontLib *fl = GetFontLib(fontLibHandle);
 	if (!fl) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontPixelToPointH(%08x, %f, %08x): invalid font lib", fontLibHandle, fontPixelsH, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontPixelToPointH(%08x, %f, %08x): invalid font lib", fontLibHandle, fontPixelsH, errorCodePtr);
 		*errorCode = SCE_FONT_ERROR_INVALID_LIBID;
 		return 0.0f;
 	}
@@ -1659,12 +1718,12 @@ static float sceFontPixelToPointH(int fontLibHandle, float fontPixelsH, u32 erro
 static float sceFontPixelToPointV(int fontLibHandle, float fontPixelsV, u32 errorCodePtr) {
 	auto errorCode = PSPPointer<s32_le>::Create(errorCodePtr);
 	if (!errorCode.IsValid()) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontPixelToPointV(%08x, %f, %08x): invalid error address", fontLibHandle, fontPixelsV, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontPixelToPointV(%08x, %f, %08x): invalid error address", fontLibHandle, fontPixelsV, errorCodePtr);
 		return 0.0f;
 	}
 	FontLib *fl = GetFontLib(fontLibHandle);
 	if (!fl) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontPixelToPointV(%08x, %f, %08x): invalid font lib", fontLibHandle, fontPixelsV, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontPixelToPointV(%08x, %f, %08x): invalid font lib", fontLibHandle, fontPixelsV, errorCodePtr);
 		*errorCode = SCE_FONT_ERROR_INVALID_LIBID;
 		return 0.0f;
 	}
@@ -1676,12 +1735,12 @@ static float sceFontPixelToPointV(int fontLibHandle, float fontPixelsV, u32 erro
 static float sceFontPointToPixelH(int fontLibHandle, float fontPointsH, u32 errorCodePtr) {
 	auto errorCode = PSPPointer<s32_le>::Create(errorCodePtr);
 	if (!errorCode.IsValid()) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontPointToPixelH(%08x, %f, %08x): invalid error address", fontLibHandle, fontPointsH, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontPointToPixelH(%08x, %f, %08x): invalid error address", fontLibHandle, fontPointsH, errorCodePtr);
 		return 0.0f;
 	}
 	FontLib *fl = GetFontLib(fontLibHandle);
 	if (!fl) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontPointToPixelH(%08x, %f, %08x): invalid font lib", fontLibHandle, fontPointsH, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontPointToPixelH(%08x, %f, %08x): invalid font lib", fontLibHandle, fontPointsH, errorCodePtr);
 		*errorCode = SCE_FONT_ERROR_INVALID_LIBID;
 		return 0.0f;
 	}
@@ -1693,12 +1752,12 @@ static float sceFontPointToPixelH(int fontLibHandle, float fontPointsH, u32 erro
 static float sceFontPointToPixelV(int fontLibHandle, float fontPointsV, u32 errorCodePtr) {
 	auto errorCode = PSPPointer<s32_le>::Create(errorCodePtr);
 	if (!errorCode.IsValid()) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontPointToPixelV(%08x, %f, %08x): invalid error address", fontLibHandle, fontPointsV, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontPointToPixelV(%08x, %f, %08x): invalid error address", fontLibHandle, fontPointsV, errorCodePtr);
 		return 0.0f;
 	}
 	FontLib *fl = GetFontLib(fontLibHandle);
 	if (!fl) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontPointToPixelV(%08x, %f, %08x): invalid font lib", fontLibHandle, fontPointsV, errorCodePtr);
+		ERROR_LOG(Log::sceFont, "sceFontPointToPixelV(%08x, %f, %08x): invalid font lib", fontLibHandle, fontPointsV, errorCodePtr);
 		*errorCode = SCE_FONT_ERROR_INVALID_LIBID;
 		return 0.0f;
 	}
@@ -1708,7 +1767,7 @@ static float sceFontPointToPixelV(int fontLibHandle, float fontPointsV, u32 erro
 }
 
 static int sceFontCalcMemorySize() {
-	ERROR_LOG_REPORT(Log::sceFont, "UNIMPL sceFontCalcMemorySize()");
+	ERROR_LOG(Log::sceFont, "UNIMPL sceFontCalcMemorySize()");
 	return hleNoLog(0);
 }
 
@@ -1720,7 +1779,7 @@ static int sceFontGetShadowGlyphImage(u32 fontHandle, u32 charCode, u32 glyphIma
 	}
 	LoadedFont *font = GetLoadedFont(fontHandle, true);
 	if (!font) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontGetShadowGlyphImage(%x, %x, %x): bad font", fontHandle, charCode, glyphImagePtr);
+		ERROR_LOG(Log::sceFont, "sceFontGetShadowGlyphImage(%x, %x, %x): bad font", fontHandle, charCode, glyphImagePtr);
 		return hleNoLog(SCE_FONT_ERROR_INVALID_PARAMETER);
 	}
 
@@ -1737,7 +1796,7 @@ static int sceFontGetShadowGlyphImage_Clip(u32 fontHandle, u32 charCode, u32 gly
 	}
 	LoadedFont *font = GetLoadedFont(fontHandle, true);
 	if (!font) {
-		ERROR_LOG_REPORT(Log::sceFont, "sceFontGetShadowGlyphImage_Clip(%08x, %i, %08x, %i, %i, %i, %i): bad font", fontHandle, charCode, glyphImagePtr, clipXPos, clipYPos, clipWidth, clipHeight);
+		ERROR_LOG(Log::sceFont, "sceFontGetShadowGlyphImage_Clip(%08x, %i, %08x, %i, %i, %i, %i): bad font", fontHandle, charCode, glyphImagePtr, clipXPos, clipYPos, clipWidth, clipHeight);
 		return hleNoLog(SCE_FONT_ERROR_INVALID_PARAMETER);
 	}
 

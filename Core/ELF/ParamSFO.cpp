@@ -26,6 +26,7 @@
 #include "Common/File/Path.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/System.h"
+#include "Core/Util/PathUtil.h"
 
 struct Header
 {
@@ -145,7 +146,7 @@ bool ParamSFOData::ReadSFO(const u8 *paramsfo, size_t size) {
 
 	// The index table itself must fit entirely within the buffer before we
 	// can dereference entries; otherwise indexTables[i] reads out of bounds.
-	if (sizeof(Header) + (size_t)header->index_table_entries * sizeof(IndexTable) > size) {
+	if (sizeof(Header) + (u64)header->index_table_entries * sizeof(IndexTable) > size) {
 		return false;
 	}
 
@@ -171,19 +172,25 @@ bool ParamSFOData::ReadSFO(const u8 *paramsfo, size_t size) {
 
 	for (u32 i = 0; i < header->index_table_entries; i++)
 	{
-		size_t key_offset = header->key_table_start + indexTables[i].key_table_offset;
-		if (key_offset >= size) {
+		const u64 key_offset64 = (u64)header->key_table_start + indexTables[i].key_table_offset;
+		if (key_offset64 >= size) {
 			return false;
 		}
+		const size_t key_offset = (size_t)key_offset64;
 
-		size_t data_offset = header->data_table_start + indexTables[i].data_table_offset;
-		if (data_offset >= size) {
+		const u64 data_offset64 = (u64)header->data_table_start + indexTables[i].data_table_offset;
+		if (data_offset64 >= size) {
 			return false;
 		}
+		const size_t data_offset = (size_t)data_offset64;
 
 		std::string key = readStringCapped(key_offset, 0);
 		if (key.empty())
 			continue;  // Likely ran into a truncated PARAMSFO.
+
+		// What the entry reserves ends up in WriteSFO's size sum and memsets, so it has to stay inside
+		// the file, as it does in real ones.
+		const u32 max_len = (u32)std::min((u64)indexTables[i].param_max_len, (u64)(size - data_offset));
 
 		switch (indexTables[i].param_fmt) {
 		case 0x0404:
@@ -192,32 +199,40 @@ bool ParamSFOData::ReadSFO(const u8 *paramsfo, size_t size) {
 					continue;
 				// Unsigned int
 				const u32_le *data = (const u32_le *)(paramsfo + data_offset);
-				SetValue(key, *data, indexTables[i].param_max_len);
+				SetValue(key, *data, max_len);
 				VERBOSE_LOG(Log::Loader, "%s %08x", key.c_str(), *data);
 			}
 			break;
 		case 0x0004:
 			// Special format UTF-8
 			{
-				if (data_offset + indexTables[i].param_len > size)
+				if ((u64)data_offset + indexTables[i].param_len > size)
 					continue;
 				const u8 *utfdata = (const u8 *)(paramsfo + data_offset);
 				VERBOSE_LOG(Log::Loader, "%s %s", key.c_str(), utfdata);
-				SetValue(key, utfdata, indexTables[i].param_len, indexTables[i].param_max_len);
+				SetValue(key, utfdata, indexTables[i].param_len, max_len);
 			}
 			break;
 		case 0x0204:
 			// Regular UTF-8
 			{
 				// TODO: Likely should use param_len here, but there's gotta be a reason we avoided it before.
-				std::string str = readStringCapped(data_offset, indexTables[i].param_max_len);
+				std::string str = readStringCapped(data_offset, max_len);
 				VERBOSE_LOG(Log::Loader, "%s %s", key.c_str(), str.c_str());
-				SetValue(key, str, indexTables[i].param_max_len);
+				SetValue(key, str, max_len);
 			}
 			break;
 		default:
 			break;
 		}
+	}
+
+	// The disc ID names host files and directories (configs, cheats, textures, savestates, updates),
+	// so one that could escape them is treated as missing.
+	const std::string discID(StripSpaces(GetValueString("DISC_ID")));
+	if (!discID.empty() && !IsSafePathComponent(discID)) {
+		WARN_LOG(Log::Loader, "Ignoring unsafe DISC_ID in PARAM.SFO: '%s'", discID.c_str());
+		values.erase("DISC_ID");
 	}
 
 	return true;
@@ -233,7 +248,7 @@ int ParamSFOData::GetDataOffset(const u8 *paramsfo, size_t size, const char *dat
 		WARN_LOG(Log::Loader, "Unexpected SFO header version: %08x", header->version);
 
 	// Both the index table and the key/data tables must fit in the buffer.
-	if (sizeof(Header) + (size_t)header->index_table_entries * sizeof(IndexTable) > size)
+	if (sizeof(Header) + (u64)header->index_table_entries * sizeof(IndexTable) > size)
 		return -1;
 	if (header->key_table_start > size || header->data_table_start > size)
 		return -1;
@@ -245,19 +260,18 @@ int ParamSFOData::GetDataOffset(const u8 *paramsfo, size_t size, const char *dat
 
 	for (u32 i = 0; i < header->index_table_entries; i++)
 	{
-		// In size_t throughout - these are u32s from the file, and mixing them with int meant the
-		// bounds check below was done in whatever type the promotion landed on. ReadSFO does the
-		// same arithmetic this way.
-		size_t key_offset = header->key_table_start + indexTables[i].key_table_offset;
+		// In u64 - these are u32s from the file, and the sums can wrap a 32-bit size_t.
+		// ReadSFO does the same arithmetic this way.
+		const u64 key_offset = (u64)header->key_table_start + indexTables[i].key_table_offset;
 		if (key_offset >= size)
 			continue;
-		size_t data_offset = data_start + indexTables[i].data_table_offset;
+		const u64 data_offset = (u64)data_start + indexTables[i].data_table_offset;
 		if (data_offset >= size)
 			continue;
 
 		const char *key = (const char *)(key_start + indexTables[i].key_table_offset);
 		// Ensure the key string is NUL-terminated within the buffer before strcmp.
-		if (strnlen(key, size - key_offset) == size - key_offset)
+		if (strnlen(key, (size_t)(size - key_offset)) == size - key_offset)
 			continue;
 		if (!strcmp(key, dataName))
 		{
@@ -385,6 +399,11 @@ std::string ParamSFOData::GenerateFakeID(const Path &filename) const {
 		path = filename;
 
 	std::string file = path.GetFilename();
+	// A homebrew booted through its EBOOT.PBP is named after its folder, like one booted through the
+	// folder. Otherwise every homebrew booted that way would share one ID, and their savestates.
+	if (equalsNoCase(file, "EBOOT.PBP") && path.CanNavigateUp()) {
+		file = path.NavigateUp().GetFilename();
+	}
 
 	// Deliberately byte-wise and ASCII-only. Filenames are UTF-8, and a plain char is signed on x86
 	// and unsigned on ARM - so summing chars directly gave Windows and Android different IDs for the
@@ -464,6 +483,16 @@ GameRegion DetectGameRegionFromID(std::string_view id_full) {
 			 *   'X' -> first-party Minis
 			 *   'Z' -> third-party Minis
 			 */
+		} else if (id_letters[0] == 'S' && (id_letters[1] == 'L' || id_letters[1] == 'C' || id_letters[1] == 'I')) {
+			// PS1 discs: (S)ony, then (L)icensed, (C)opyrighted or (I)nternational, then the region.
+			switch (id_letters[2]) {
+			case 'U': return GameRegion::USA;
+			case 'E': return GameRegion::EUROPE;
+			case 'P': return GameRegion::JAPAN;
+			case 'K': return GameRegion::KOREA;
+			case 'A': return GameRegion::ASIA;
+			default: break;
+			}
 		// Misc patterns
 		} else if (id_letters == "UTST") {
 			return GameRegion::TEST;

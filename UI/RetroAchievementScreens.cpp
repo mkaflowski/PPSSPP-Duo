@@ -35,7 +35,7 @@ public:
 constexpr double MAX_AUDIO_DURATION_SECONDS = 5.0;
 AudioFileChooser::AudioFileChooser(RequesterToken token, std::string *value, std::string_view title, UI::UISound sound, UI::LayoutParams *layoutParams) : UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams), sound_(sound) {
 	using namespace UI;
-	SetSpacing(2.0f);
+	SetSpacing(0.0f);
 	if (!layoutParams) {
 		layoutParams_->width = FILL_PARENT;
 		layoutParams_->height = ITEM_HEIGHT;
@@ -44,7 +44,10 @@ AudioFileChooser::AudioFileChooser(RequesterToken token, std::string *value, std
 		float achievementVolume = Volume100ToMultiplier(g_Config.iAchievementVolume);
 		g_BackgroundAudio.SFX().Play(sound_, achievementVolume);
 	});
-	Add(new FileChooserChoice(token, value, title, BrowseFileType::SOUND_EFFECT, new LinearLayoutParams(1.0f)))->OnChange.Add([sound, value](UI::EventParams &e) {
+	// The file chooser has already written the new path by the time it tells us, so this is what to go
+	// back to (and what's still loaded) if the new file gets rejected.
+	std::shared_ptr<std::string> accepted = std::make_shared<std::string>(*value);
+	Add(new FileChooserChoice(token, value, title, BrowseFileType::SOUND_EFFECT, new LinearLayoutParams(1.0f)))->OnChange.Add([sound, value, accepted](UI::EventParams &e) {
 		std::string path = e.s;
 		Sample *sample = Sample::Load(path);
 		if (sample) {
@@ -53,20 +56,22 @@ AudioFileChooser::AudioFileChooser(RequesterToken token, std::string *value, std
 				auto au = GetI18NCategory(I18NCat::AUDIO);
 				g_OSD.Show(OSDType::MESSAGE_ERROR, au->T("Audio file is too long. Maximum duration is 5 seconds."));
 				delete sample;
-				value->clear();
+				*value = *accepted;
 				return;
 			}
 			g_BackgroundAudio.SFX().UpdateSample(sound, sample);
+			*accepted = *value;
 		} else {
 			auto au = GetI18NCategory(I18NCat::AUDIO);
 			g_OSD.Show(OSDType::MESSAGE_ERROR, au->T("Audio file format not supported. Must be WAV or MP3."));
-			value->clear();
+			*value = *accepted;
 		}
 	});
 	Choice *trash = new Choice(ImageID("I_TRASHCAN"), new LinearLayoutParams(ITEM_HEIGHT, ITEM_HEIGHT));
-	trash->OnClick.Add([sound, value](UI::EventParams &) {
+	trash->OnClick.Add([sound, value, accepted](UI::EventParams &) {
 		g_BackgroundAudio.SFX().UpdateSample(sound, nullptr);
 		value->clear();
+		accepted->clear();
 	});
 	Add(trash);
 	trash->SetEnabledFunc([value]() {
@@ -79,7 +84,7 @@ static const char *AchievementBucketTitle(int bucketType) {
 	case RC_CLIENT_ACHIEVEMENT_BUCKET_LOCKED:               return "Locked";
 	case RC_CLIENT_ACHIEVEMENT_BUCKET_UNLOCKED:             return "Unlocked";
 	case RC_CLIENT_ACHIEVEMENT_BUCKET_UNSUPPORTED:          return "Unsupported";
-	case RC_CLIENT_ACHIEVEMENT_BUCKET_UNOFFICIAL:           return "Unofficial";
+	case RC_CLIENT_ACHIEVEMENT_BUCKET_UNPROMOTED:           return "Unofficial";
 	case RC_CLIENT_ACHIEVEMENT_BUCKET_RECENTLY_UNLOCKED:    return "Recently unlocked";
 	case RC_CLIENT_ACHIEVEMENT_BUCKET_ACTIVE_CHALLENGE:     return "Achievements with active challenges";
 	case RC_CLIENT_ACHIEVEMENT_BUCKET_ALMOST_THERE:         return "Almost completed";
@@ -88,9 +93,9 @@ static const char *AchievementBucketTitle(int bucketType) {
 }
 
 static uint32_t GetListFilter() {
-	int filter = RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE;
+	int filter = RC_CLIENT_ACHIEVEMENT_CATEGORY_PROMOTED;
 	if (Achievements::UnofficialEnabled()) {
-		filter = RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE_AND_UNOFFICIAL;
+		filter = RC_CLIENT_ACHIEVEMENT_CATEGORY_PROMOTED_AND_UNPROMOTED;
 	}
 	return filter;
 }
@@ -139,8 +144,24 @@ void CreateAchievementsTab(UI::ViewGroup *achievements, const SubsetInfo &subset
 }
 
 RetroAchievementsListScreen::RetroAchievementsListScreen(const Path &gamePath) : UITabbedBaseDialogScreen(gamePath) {
+	gameDataGeneration_ = Achievements::GameDataGeneration();
 	list_ = rc_client_create_achievement_list(Achievements::GetClient(),
 		GetListFilter(), RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_PROGRESS);
+}
+
+void RetroAchievementsListScreen::update() {
+	UITabbedBaseDialogScreen::update();
+	// A reset, a disc change or a logout freed the game data that list_ points into.
+	const int generation = Achievements::GameDataGeneration();
+	if (generation != gameDataGeneration_) {
+		gameDataGeneration_ = generation;
+		if (list_) {
+			rc_client_destroy_achievement_list(list_);
+		}
+		list_ = rc_client_create_achievement_list(Achievements::GetClient(),
+			GetListFilter(), RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_PROGRESS);
+		RecreateViews();
+	}
 }
 
 RetroAchievementsListScreen::~RetroAchievementsListScreen() {
@@ -163,6 +184,9 @@ void RetroAchievementsListScreen::CreateLeaderboardsTab(UI::ViewGroup *viewGroup
 
 	std::vector<const rc_client_leaderboard_t *> leaderboards;
 	rc_client_leaderboard_list_t *list = rc_client_create_leaderboard_list(Achievements::GetClient(), RC_CLIENT_LEADERBOARD_LIST_GROUPING_NONE);
+	if (!list) {
+		return;
+	}
 	for (uint32_t i = 0; i < list->num_buckets; i++) {
 		const rc_client_leaderboard_bucket_t &bucket = list->buckets[i];
 		for (uint32_t j = 0; j < bucket.num_leaderboards; j++) {
@@ -195,7 +219,9 @@ void RetroAchievementsListScreen::CreateTabs() {
 	std::map<uint32_t, SubsetInfo> bucketsBySubset;
 	const rc_client_game_t *client_game = rc_client_get_game_info(Achievements::GetClient());
 
-	for (uint32_t i = 0; i < list_->num_buckets; i++) {
+	// No list without a client (after a shutdown).
+	const uint32_t numBuckets = list_ ? list_->num_buckets : 0;
+	for (uint32_t i = 0; i < numBuckets; i++) {
 		const rc_client_achievement_bucket_t &bucket = list_->buckets[i];
 		if (!bucket.num_achievements) {
 			continue;
@@ -243,7 +269,7 @@ void RetroAchievementsListScreen::CreateTabs() {
 
 RetroAchievementsLeaderboardScreen::~RetroAchievementsLeaderboardScreen() {
 	if (pendingAsyncCall_) {
-		rc_client_abort_async(Achievements::GetClient(), pendingAsyncCall_);
+		Achievements::AbortAsync(pendingAsyncClientID_, pendingAsyncCall_);
 	}
 	Poll();  // Gets rid of pendingEntryList_.
 	if (entryList_) {
@@ -252,7 +278,7 @@ RetroAchievementsLeaderboardScreen::~RetroAchievementsLeaderboardScreen() {
 }
 
 RetroAchievementsLeaderboardScreen::RetroAchievementsLeaderboardScreen(const Path &gamePath, int leaderboardID)
-	: UITabbedBaseDialogScreen(gamePath), leaderboardID_(leaderboardID) {
+	: UITabbedBaseDialogScreen(gamePath), leaderboardID_(leaderboardID), gameDataGeneration_(Achievements::GameDataGeneration()) {
 	FetchEntries();
 }
 
@@ -262,7 +288,7 @@ void RetroAchievementsLeaderboardScreen::FetchEntries() {
 		// rc_client frees the handle after this returns, so it must not be aborted later.
 		thiz->pendingAsyncCall_ = nullptr;
 		if (result != RC_OK) {
-			g_OSD.Show(OSDType::MESSAGE_ERROR, error_message, 10.0f);
+			g_OSD.Show(OSDType::MESSAGE_ERROR, error_message ? error_message : "", 10.0f);
 			return;
 		}
 		if (thiz->pendingEntryList_) {
@@ -273,13 +299,14 @@ void RetroAchievementsLeaderboardScreen::FetchEntries() {
 
 	// An aborted request doesn't call back, so only the latest request can reach the callback.
 	if (pendingAsyncCall_) {
-		rc_client_abort_async(Achievements::GetClient(), pendingAsyncCall_);
+		Achievements::AbortAsync(pendingAsyncClientID_, pendingAsyncCall_);
 		pendingAsyncCall_ = nullptr;
 	}
 
 	// Store the handle so the destructor can abort it if we're closed before the
 	// response arrives - without this, the callback above would run later against
 	// a freed `this`.
+	pendingAsyncClientID_ = Achievements::GetClientID();
 	if (nearMe_) {
 		pendingAsyncCall_ = rc_client_begin_fetch_leaderboard_entries_around_user(Achievements::GetClient(), leaderboardID_, 10, callback, this);
 	} else {
@@ -290,10 +317,19 @@ void RetroAchievementsLeaderboardScreen::FetchEntries() {
 void RetroAchievementsLeaderboardScreen::CreateTabs() {
 	auto ac = GetI18NCategory(I18NCat::ACHIEVEMENTS);
 	const rc_client_leaderboard_t *leaderboard = rc_client_get_leaderboard_info(Achievements::GetClient(), leaderboardID_);
+	if (!leaderboard) {
+		// The game was unloaded. There has to be a tab, though.
+		AddTab("AchievementsLeaderboard", "", [](UI::LinearLayout *parent) {});
+		return;
+	}
 
 	using namespace UI;
-	AddTab("AchievementsLeaderboard", leaderboard->title, [this, leaderboard](UI::LinearLayout *parent) {
-		CreateLeaderboardTab(parent, leaderboard);
+	// The tab is created later, so look the leaderboard up again then.
+	AddTab("AchievementsLeaderboard", leaderboard->title, [this](UI::LinearLayout *parent) {
+		const rc_client_leaderboard_t *leaderboard = rc_client_get_leaderboard_info(Achievements::GetClient(), leaderboardID_);
+		if (leaderboard) {
+			CreateLeaderboardTab(parent, leaderboard);
+		}
 	});
 }
 
@@ -342,6 +378,11 @@ void RetroAchievementsLeaderboardScreen::Poll() {
 void RetroAchievementsLeaderboardScreen::update() {
 	UITabbedBaseDialogScreen::update();
 	Poll();
+	const int generation = Achievements::GameDataGeneration();
+	if (generation != gameDataGeneration_) {
+		gameDataGeneration_ = generation;
+		RecreateViews();
+	}
 }
 
 RetroAchievementsSettingsScreen::~RetroAchievementsSettingsScreen() = default;
@@ -382,29 +423,40 @@ void RetroAchievementsSettingsScreen::CreateAccountTab(UI::ViewGroup *viewGroup)
 
 	viewGroup->Add(new PaneTitleBar(Path(), sy->T("RetroAchievements"), "/docs/reference/retro-achievements/"));
 
+	ChoiceGroupList *groups = viewGroup->Add(new ChoiceGroupList());
+
 	if (!g_Config.bAchievementsEnable) {
-		viewGroup->Add(new NoticeView(NoticeLevel::INFO, ac->T("Achievements are disabled"), "", new LinearLayoutParams(Margins(5))));
+		groups->Add(new NoticeView(NoticeLevel::INFO, ac->T("Achievements are disabled"), "", new LinearLayoutParams(Margins(5))))->SetRoundCorners();
 	} else if (Achievements::IsLoggedIn()) {
 		const rc_client_user_t *info = rc_client_get_user_info(Achievements::GetClient());
 
+		ChoiceGroup *group = groups->Add(new ChoiceGroup());
+
+		// Hm, we should show a proper player "badge" with the icon and all here.
+
 		// In the future, RetroAchievements will support display names. Prepare for that.
 		if (strcmp(info->display_name, info->username) != 0) {
-			viewGroup->Add(new InfoItem(ac->T("Name"), info->display_name));
+			group->Add(new InfoItem(ac->T("Name"), info->display_name));
 		}
-		viewGroup->Add(new InfoItem(di->T("Username"), info->username));
+		group->Add(new InfoItem(di->T("Username"), info->username));
+
 		// viewGroup->Add(new InfoItem(ac->T("Unread messages"), info.numUnreadMessages));
-		viewGroup->Add(new Choice(di->T("Log out")))->OnClick.Add([](UI::EventParams &) -> void {
+		group->Add(new Choice(di->T("Log out")))->OnClick.Add([](UI::EventParams &) -> void {
 			Achievements::Logout();
 		});
 	} else {
 		std::string errorMessage;
+
+
 		if (Achievements::LoginProblems(&errorMessage)) {
-			viewGroup->Add(new NoticeView(NoticeLevel::WARN, ac->T("Failed logging in to RetroAchievements"), errorMessage));
-			viewGroup->Add(new Choice(di->T("Log out")))->OnClick.Add([](UI::EventParams &) -> void {
+			groups->Add(new NoticeView(NoticeLevel::WARN, ac->T("Failed logging in to RetroAchievements"), errorMessage))->SetRoundCorners();
+			ChoiceGroup *actions = groups->Add(new ChoiceGroup());
+			actions->Add(new Choice(di->T("Log out")))->OnClick.Add([](UI::EventParams &) -> void {
 				Achievements::Logout();
 			});
 		} else if (System_GetPropertyBool(SYSPROP_HAS_LOGIN_DIALOG)) {
-			viewGroup->Add(new Choice(di->T("Log in")))->OnClick.Add([this](UI::EventParams &) -> void {
+			ChoiceGroup *actions = groups->Add(new ChoiceGroup());
+			actions->Add(new Choice(di->T("Log in")))->OnClick.Add([this](UI::EventParams &) -> void {
 				auto di = GetI18NCategory(I18NCat::DIALOG);
 				std::string title = StringFromFormat("RetroAchievements: %s", di->T_cstr("Log in"));
 				System_AskUsernamePassword(GetRequesterToken(), title, g_Config.sAchievementsUserName, [](std::string_view value, int) {
@@ -417,9 +469,11 @@ void RetroAchievementsSettingsScreen::CreateAccountTab(UI::ViewGroup *viewGroup)
 			});
 		} else {
 			// Hack up a temporary quick login-form-ish-thing
-			viewGroup->Add(new PopupTextInputChoice(GetRequesterToken(), &g_Config.sAchievementsUserName, di->T("Username"), "", 128, screenManager()));
-			viewGroup->Add(new PopupTextInputChoice(GetRequesterToken(), &password_, di->T("Password"), "", 128, screenManager()))->SetPasswordDisplay();
-			Choice *loginButton = viewGroup->Add(new Choice(di->T("Log in")));
+			ChoiceGroup *data = groups->Add(new ChoiceGroup());
+			data->Add(new PopupTextInputChoice(GetRequesterToken(), &g_Config.sAchievementsUserName, di->T("Username"), "", 128, screenManager()));
+			data->Add(new PopupTextInputChoice(GetRequesterToken(), &password_, di->T("Password"), "", 128, screenManager()))->SetPasswordDisplay();
+			ChoiceGroup *actions = groups->Add(new ChoiceGroup());
+			Choice *loginButton = actions->Add(new Choice(di->T("Log in")));
 			loginButton->OnClick.Add([this](UI::EventParams &) -> void {
 				if (!g_Config.sAchievementsUserName.empty() && !password_.empty()) {
 					Achievements::LoginAsync(g_Config.sAchievementsUserName.c_str(), password_.c_str());
@@ -431,27 +485,35 @@ void RetroAchievementsSettingsScreen::CreateAccountTab(UI::ViewGroup *viewGroup)
 				return !g_Config.sAchievementsUserName.empty() && !password_.empty();
 			});
 		}
-		viewGroup->Add(new Choice(ac->T("Register on www.retroachievements.org")))->OnClick.Add([](UI::EventParams &) -> void {
+		ChoiceGroup *reg = groups->Add(new ChoiceGroup());
+		Choice *regLink = reg->Add(new Choice(ac->T("Register on www.retroachievements.org")));
+		regLink->OnClick.Add([](UI::EventParams &) -> void {
 			System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://retroachievements.org/createaccount.php");
 		});
+		regLink->SetIconRight(ImageID("I_LINK_OUT"));
+		regLink->SetRoundCorners();
 	}
 
 	using namespace UI;
-	viewGroup->Add(new ItemHeader(di->T("Settings")));
-	viewGroup->Add(new CheckBox(&g_Config.bAchievementsEnable, ac->T("Achievements enabled")))->OnClick.Add([this](UI::EventParams &e) -> void {
+	ChoiceGroup *settingsGroup = groups->Add(new ChoiceGroup(di->T("Settings")));
+	settingsGroup->Add(new CheckBox(&g_Config.bAchievementsEnable, ac->T("Achievements enabled")))->OnClick.Add([this](UI::EventParams &e) -> void {
 		Achievements::UpdateSettings();
 		RecreateViews();
 	});
-	viewGroup->Add(new CheckBox(&g_Config.bAchievementsHardcoreMode, ac->T("Hardcore Mode (no savestates)")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new CheckBox(&g_Config.bAchievementsSoundEffects, ac->T("Sound Effects")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	settingsGroup->Add(new CheckBox(&g_Config.bAchievementsHardcoreMode, ac->T("Hardcore Mode (no savestates)")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	settingsGroup->Add(new CheckBox(&g_Config.bAchievementsSoundEffects, ac->T("Sound Effects")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
 
-	viewGroup->Add(new ItemHeader(di->T("Links")));
-	viewGroup->Add(new Choice(ac->T("RetroAchievements website"), ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &) -> void {
+	ChoiceGroup *linksGroup = groups->Add(new ChoiceGroup(di->T("Links")));
+	Choice *webSite = linksGroup->Add(new Choice(ac->T("RetroAchievements website")));
+	webSite->OnClick.Add([](UI::EventParams &) -> void {
 		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.retroachievements.org/");
 	});
-	viewGroup->Add(new Choice(ac->T("How to use RetroAchievements"), ImageID("I_LINK_OUT")))->OnClick.Add([](UI::EventParams &) -> void {
-		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/docs/reference/retro-achievements");
+	webSite->SetIconRight(ImageID("I_LINK_OUT"));
+	Choice *howToUse = linksGroup->Add(new Choice(ac->T("How to use RetroAchievements")));
+	howToUse->OnClick.Add([](UI::EventParams &) -> void {
+		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/docs/reference/retro-achievements/");
 	});
+	howToUse->SetIconRight(ImageID("I_LINK_OUT"));
 }
 
 void RetroAchievementsSettingsScreen::CreateCustomizeTab(UI::ViewGroup *viewGroup) {
@@ -461,25 +523,26 @@ void RetroAchievementsSettingsScreen::CreateCustomizeTab(UI::ViewGroup *viewGrou
 	viewGroup->Add(new PaneTitleBar(Path(), ac->T("Customize"), "/docs/reference/retro-achievements/"));
 
 	using namespace UI;
-	viewGroup->Add(new ItemHeader(ac->T("Sound Effects")));
+	ChoiceGroupList *groups = viewGroup->Add(new ChoiceGroupList());
+	ChoiceGroup *soundSettings = groups->Add(new ChoiceGroup(ac->T("Sound Effects")));
 	if (System_GetPropertyBool(SYSPROP_HAS_FILE_BROWSER)) {
-		viewGroup->Add(new AudioFileChooser(GetRequesterToken(), &g_Config.sAchievementsUnlockAudioFile, ac->T("Achievement unlocked"), UISound::ACHIEVEMENT_UNLOCKED));
-		viewGroup->Add(new AudioFileChooser(GetRequesterToken(), &g_Config.sAchievementsLeaderboardSubmitAudioFile, ac->T("Leaderboard score submission"), UISound::LEADERBOARD_SUBMITTED));
+		soundSettings->Add(new AudioFileChooser(GetRequesterToken(), &g_Config.sAchievementsUnlockAudioFile, ac->T("Achievement unlocked"), UISound::ACHIEVEMENT_UNLOCKED));
+		soundSettings->Add(new AudioFileChooser(GetRequesterToken(), &g_Config.sAchievementsLeaderboardSubmitAudioFile, ac->T("Leaderboard score submission"), UISound::LEADERBOARD_SUBMITTED));
 	}
-	PopupSliderChoice *achievementVolume = viewGroup->Add(new PopupSliderChoice(&g_Config.iAchievementVolume, VOLUME_OFF, VOLUMEHI_FULL, MultiplierToVolume100(0.6f), ac->T("Achievement sound volume"), screenManager()));
+	PopupSliderChoice *achievementVolume = soundSettings->Add(new PopupSliderChoice(&g_Config.iAchievementVolume, VOLUME_OFF, VOLUMEHI_FULL, MultiplierToVolume100(0.6f), T(I18NCat::AUDIO, "Achievement sound volume"), screenManager()));
 	achievementVolume->SetFormat("%d%%");
 	achievementVolume->SetEnabledPtr(&g_Config.bEnableSound);
 	achievementVolume->SetZeroLabel(a->T("Mute"));
 
 	static const char *positions[] = { "None", "Bottom Left", "Bottom Center", "Bottom Right", "Top Left", "Top Center", "Top Right", "Center Left", "Center Right" };
 
-	viewGroup->Add(new ItemHeader(ac->T("Notifications")));
-	viewGroup->Add(new PopupMultiChoice(&g_Config.iAchievementsLeaderboardStartedOrFailedPos, ac->T("Leaderboard attempt started or failed"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new PopupMultiChoice(&g_Config.iAchievementsLeaderboardSubmittedPos, ac->T("Leaderboard result submitted"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new PopupMultiChoice(&g_Config.iAchievementsLeaderboardTrackerPos, ac->T("Leaderboard tracker"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new PopupMultiChoice(&g_Config.iAchievementsUnlockedPos, ac->T("Achievement unlocked"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new PopupMultiChoice(&g_Config.iAchievementsChallengePos, ac->T("Challenge indicator"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new PopupMultiChoice(&g_Config.iAchievementsProgressPos, ac->T("Achievement progress"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	ChoiceGroup *notificationSettings = groups->Add(new ChoiceGroup(ac->T("Notifications")));
+	notificationSettings->Add(new PopupMultiChoice(&g_Config.iAchievementsLeaderboardStartedOrFailedPos, ac->T("Leaderboard attempt started or failed"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	notificationSettings->Add(new PopupMultiChoice(&g_Config.iAchievementsLeaderboardSubmittedPos, ac->T("Leaderboard result submitted"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	notificationSettings->Add(new PopupMultiChoice(&g_Config.iAchievementsLeaderboardTrackerPos, ac->T("Leaderboard tracker"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	notificationSettings->Add(new PopupMultiChoice(&g_Config.iAchievementsUnlockedPos, ac->T("Achievement unlocked"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	notificationSettings->Add(new PopupMultiChoice(&g_Config.iAchievementsChallengePos, ac->T("Challenge indicator"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	notificationSettings->Add(new PopupMultiChoice(&g_Config.iAchievementsProgressPos, ac->T("Achievement progress"), positions, -1, ARRAY_SIZE(positions), I18NCat::DIALOG, screenManager()))->SetEnabledPtr(&g_Config.bAchievementsEnable);
 }
 
 void RetroAchievementsSettingsScreen::CreateDeveloperToolsTab(UI::ViewGroup *viewGroup) {
@@ -489,13 +552,14 @@ void RetroAchievementsSettingsScreen::CreateDeveloperToolsTab(UI::ViewGroup *vie
 
 	using namespace UI;
 	viewGroup->Add(new PaneTitleBar(Path(), sy->T("Developer Tools"), "/docs/reference/retro-achievements/"));
+	ChoiceGroup *devSettings = viewGroup->Add(new ChoiceGroupList())->Add(new ChoiceGroup());
 #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
-	viewGroup->Add(new CheckBox(&g_Config.bAchievementsEnableRAIntegration, ac->T("Enable RAIntegration (for achievement development)")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	devSettings->Add(new CheckBox(&g_Config.bAchievementsEnableRAIntegration, ac->T("Enable RAIntegration (for achievement development)")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
 #endif
-	viewGroup->Add(new CheckBox(&g_Config.bAchievementsEncoreMode, ac->T("Encore Mode")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new CheckBox(&g_Config.bAchievementsUnofficial, ac->T("Unofficial achievements")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new CheckBox(&g_Config.bAchievementsLogBadMemReads, ac->T("Log bad memory accesses")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
-	viewGroup->Add(new CheckBox(&g_Config.bAchievementsSaveStateInHardcoreMode, ac->T("Allow Save State in Hardcore Mode (but not Load State)")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	devSettings->Add(new CheckBox(&g_Config.bAchievementsEncoreMode, ac->T("Encore Mode")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	devSettings->Add(new CheckBox(&g_Config.bAchievementsUnofficial, ac->T("Unofficial achievements")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	devSettings->Add(new CheckBox(&g_Config.bAchievementsLogBadMemReads, ac->T("Log bad memory accesses")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
+	devSettings->Add(new CheckBox(&g_Config.bAchievementsSaveStateInHardcoreMode, ac->T("Allow Save State in Hardcore Mode (but not Load State)")))->SetEnabledPtr(&g_Config.bAchievementsEnable);
 }
 
 void MeasureAchievement(const UIContext &dc, const rc_client_achievement_t *achievement, AchievementRenderStyle style, float *w, float *h) {
@@ -549,7 +613,6 @@ void RenderAchievement(UIContext &dc, const rc_client_achievement_t *achievement
 		background.color = (background.color & 0xFF000000) | 0x706060;
 	}
 
-	int iconState = achievement->state;
 
 	background.color = alphaMul(background.color, alpha);
 	uint32_t fgColor = alphaMul(dc.GetTheme().itemStyle.fgColor, alpha);
@@ -569,19 +632,21 @@ void RenderAchievement(UIContext &dc, const rc_client_achievement_t *achievement
 	dc.Begin();
 
 	if (style != AchievementRenderStyle::LISTED) {
+		// On-screen notification.
 		dc.DrawRectDropShadow(bounds, 12.0f, 0.7f * alpha);
+		dc.FillRoundRect(background, bounds, dc.GetTheme().choiceRoundRadius * 0.75f);
+	} else {
+		dc.FillRoundRect(background, bounds, dc.GetTheme().choiceRoundRadius * 0.75f);
 	}
-
-	dc.FillRect(background, bounds);
 
 	dc.Flush();
 	dc.Begin();
 
-	dc.SetFontStyle(*GetTextStyle(dc, UI::TextSize::Normal));
-
 	char temp[512];
 
 	auto ac = GetI18NCategory(I18NCat::ACHIEVEMENTS);
+
+	int iconState = achievement->state;
 
 	switch (style) {
 	case AchievementRenderStyle::LISTED:
@@ -606,31 +671,28 @@ void RenderAchievement(UIContext &dc, const rc_client_achievement_t *achievement
 			break;
 		}
 
-		dc.DrawTextRect(title, bounds.Inset(iconSpace + 12.0f, 2.0f, padding, padding), fgColor, ALIGN_TOPLEFT);
+		dc.DrawTextRect(*GetTextStyle(dc, UI::TextSize::Normal), title, bounds.Inset(iconSpace + 12.0f, 2.0f, padding, padding), fgColor, ALIGN_TOPLEFT);
 
-		dc.SetFontStyle(*GetTextStyle(dc, UI::TextSize::Small));
-		dc.DrawTextRectSqueeze(DeNull(achievement->description), bounds.Inset(iconSpace + 12.0f, 39.0f, padding, padding), fgColor, ALIGN_TOPLEFT);
+		dc.DrawTextRectSqueeze(*GetTextStyle(dc, UI::TextSize::Small), DeNull(achievement->description), bounds.Inset(iconSpace + 12.0f, 39.0f, padding, padding), fgColor, ALIGN_TOPLEFT);
 
-		dc.DrawTextRect(badge, bounds, fgColor, ALIGN_TOPRIGHT);
+		dc.DrawTextRect(*GetTextStyle(dc, UI::TextSize::Small), badge, bounds, fgColor, ALIGN_TOPRIGHT);
 
 		if (style == AchievementRenderStyle::LISTED && strlen(achievement->measured_progress) > 0) {
-			dc.SetFontStyle(*GetTextStyle(dc, UI::TextSize::Normal));
-			dc.DrawTextRect(achievement->measured_progress, bounds.Inset(iconSpace + 12.0f, padding, padding + 100.0f, padding), fgColor, ALIGN_VCENTER | ALIGN_RIGHT);
+			dc.DrawTextRect(*GetTextStyle(dc, UI::TextSize::Normal), achievement->measured_progress, bounds.Inset(iconSpace + 12.0f, padding, padding + 100.0f, padding), fgColor, ALIGN_VCENTER | ALIGN_RIGHT);
 		}
 
 		// TODO: Draw measured_progress / measured_percent in a cute way
 		snprintf(temp, sizeof(temp), "%d", achievement->points);
 
 		// The points number to the right.
-		dc.SetFontStyle(*GetTextStyle(dc, UI::TextSize::Big));
-		dc.DrawTextRect(temp, bounds.Expand(-5.0f, -5.0f), fgColor, ALIGN_RIGHT | (badge.empty() ? ALIGN_VCENTER : ALIGN_BOTTOMRIGHT));
+		dc.DrawTextRect(*GetTextStyle(dc, UI::TextSize::Big), temp, bounds.Expand(-5.0f, -5.0f), fgColor, ALIGN_RIGHT | (badge.empty() ? ALIGN_VCENTER : ALIGN_BOTTOMRIGHT));
 
 		dc.Flush();
 		break;
 	}
 	case AchievementRenderStyle::PROGRESS_INDICATOR:
 		// TODO: Also render a progress bar.
-		dc.DrawTextRect(achievement->measured_progress, bounds.Inset(iconSpace + padding * 2.0f, padding, padding, padding), fgColor, ALIGN_LEFT | ALIGN_VCENTER);
+		dc.DrawTextRect(*GetTextStyle(dc, UI::TextSize::Normal), achievement->measured_progress, bounds.Inset(iconSpace + padding * 2.0f, padding, padding, padding), fgColor, ALIGN_LEFT | ALIGN_VCENTER);
 		// Show the unlocked icon.
 		iconState = RC_CLIENT_ACHIEVEMENT_STATE_UNLOCKED;
 		break;
@@ -649,23 +711,27 @@ void RenderAchievement(UIContext &dc, const rc_client_achievement_t *achievement
 			dc.Draw()->DrawTexRect(Bounds(bounds.x + padding, bounds.y + padding, iconSpace, iconSpace), 0.0f, 0.0f, 1.0f, 1.0f, whiteAlpha(alpha));
 		}
 	}
-	dc.SetFontStyle(*GetTextStyle(dc, UI::TextSize::Normal));
 	dc.Flush();
 	dc.RebindTexture();
 	dc.PopScissor();
 }
 
+const float leftPad = 8.0f;
+const float iconPad = 8.0f;
+const float rightPad = 8.0f;
+
 static void MeasureGameAchievementSummary(const UIContext &dc, std::string_view title, float maxWidth, float *w, float *h, uint32_t subsetId) {
 	std::string description = Achievements::GetGameAchievementSummary(subsetId);
 
 	float iconSpace = 64.0f;
-	float availableWidth = maxWidth - iconSpace - 5.0f - 5.0f - 8.0f;
+	// The width RenderGameAchievementSummary draws the texts in.
+	float availableWidth = maxWidth - iconSpace - leftPad - iconPad - rightPad;
 
 	float titleWidth, titleHeight;
 	dc.MeasureTextRect(dc.GetTheme().uiFont, 1.0f, 1.0f, title, availableWidth, &titleWidth, &titleHeight, FLAG_ELLIPSIZE_TEXT);
 	dc.MeasureTextRect(dc.GetTheme().uiFontSmall, 1.0f, 1.0f, description, availableWidth, w, h, FLAG_WRAP_TEXT);
-	*h += 8.0f + titleHeight;
-	*w += 8.0f;
+	*h += 8.0f + 8.0f + titleHeight;
+	*w += leftPad + iconPad + rightPad;
 }
 
 static void RenderGameAchievementSummary(UIContext &dc, const Bounds &bounds, float alpha, const rc_client_game_t *gameInfo, uint32_t subsetId) {
@@ -675,23 +741,20 @@ static void RenderGameAchievementSummary(UIContext &dc, const Bounds &bounds, fl
 	background.color = alphaMul(background.color, alpha);
 	uint32_t fgColor = colorAlpha(dc.GetTheme().itemStyle.fgColor, alpha);
 
-	float iconSpace = 64.0f;
+	const float iconSpace = 64.0f;
 	dc.Flush();
 
 	dc.Begin();
-	dc.FillRect(background, bounds);
+	dc.FillRoundRect(background, bounds, dc.GetTheme().choiceRoundRadius);
 
 	dc.SetFontScale(1.0f, 1.0f);
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 
-	dc.DrawTextRect(gameInfo->title, bounds.Inset(iconSpace + 5.0f, 2.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT | FLAG_ELLIPSIZE_TEXT);
+	dc.DrawTextRect(dc.GetTheme().uiFont, gameInfo->title, bounds.Inset(leftPad + iconSpace + iconPad, 2.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT | FLAG_ELLIPSIZE_TEXT);
 
 	std::string description = Achievements::GetGameAchievementSummary(subsetId);
 
-	dc.SetFontStyle(dc.GetTheme().uiFontSmall);
-	dc.DrawTextRect(description, bounds.Inset(iconSpace + 5.0f, 38.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT | FLAG_WRAP_TEXT);
+	dc.DrawTextRect(dc.GetTheme().uiFontSmall, description, bounds.Inset(leftPad + iconSpace + iconPad, 38.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT | FLAG_WRAP_TEXT);
 
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 	dc.Flush();
 
 	if (gameInfo->badge_url && strlen(gameInfo->badge_url) > 0) {
@@ -699,7 +762,7 @@ static void RenderGameAchievementSummary(UIContext &dc, const Bounds &bounds, fl
 
 		Achievements::DownloadImageIfMissing(imageUrl);
 		if (g_iconCache.BindIconTexture(&dc, imageUrl)) {
-			dc.Draw()->DrawTexRect(Bounds(bounds.x, bounds.y + (bounds.h - iconSpace) * 0.5f, iconSpace, iconSpace), 0.0f, 0.0f, 1.0f, 1.0f, whiteAlpha(alpha));
+			dc.Draw()->DrawTexRect(Bounds(bounds.x + leftPad, bounds.y + (bounds.h - iconSpace) * 0.5f, iconSpace, iconSpace), 0.0f, 0.0f, 1.0f, 1.0f, whiteAlpha(alpha));
 		}
 	}
 
@@ -725,26 +788,23 @@ static void RenderLeaderboardSummary(UIContext &dc, const rc_client_leaderboard_
 	dc.Flush();
 
 	dc.Begin();
-	dc.FillRect(background, bounds);
+	dc.FillRoundRect(background, bounds, dc.GetTheme().choiceRoundRadius);
 
 	dc.SetFontScale(1.0f, 1.0f);
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 
-	dc.DrawTextRect(DeNull(leaderboard->title), bounds.Inset(12.0f, 2.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT);
+	dc.DrawTextRect(dc.GetTheme().uiFont, DeNull(leaderboard->title), bounds.Inset(12.0f, 2.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT);
 
-	dc.SetFontStyle(dc.GetTheme().uiFontSmall);
-	dc.DrawTextRectSqueeze(DeNull(leaderboard->description), bounds.Inset(12.0f, 39.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT);
+	dc.DrawTextRectSqueeze(dc.GetTheme().uiFontSmall, DeNull(leaderboard->description), bounds.Inset(12.0f, 39.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT);
 
 	/*
 	char temp[64];
 	snprintf(temp, sizeof(temp), "%d", leaderboard.points);
 
 	dc.SetFontScale(1.5f, 1.5f);
-	dc.DrawTextRect(temp, bounds.Expand(-5.0f, -5.0f), fgColor, ALIGN_RIGHT | ALIGN_VCENTER);
+	dc.DrawTextRect(dc.GetTheme().uiFontSmall, temp, bounds.Expand(-5.0f, -5.0f), fgColor, ALIGN_RIGHT | ALIGN_VCENTER);
 
 	dc.Flush();
 	*/
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 
 	dc.Flush();
 	dc.RebindTexture();
@@ -776,20 +836,16 @@ static void RenderLeaderboardEntry(UIContext &dc, const rc_client_leaderboard_en
 	dc.Flush();
 
 	dc.Begin();
-	dc.FillRect(background, bounds);
+	dc.FillRoundRect(background, bounds, dc.GetTheme().choiceRoundRadius);
 
 	dc.SetFontScale(1.0f, 1.0f);
-	dc.SetFontStyle(dc.GetTheme().uiFontBig);
 
-	dc.DrawTextRect(StringFromFormat("%d", entry->rank), Bounds(bounds.x + 4.0f, bounds.y + 4.0f, numberSpace - 10.0f, bounds.h - 4.0f * 2.0f), fgColor, ALIGN_TOPRIGHT);
+	dc.DrawTextRect(dc.GetTheme().uiFontBig, StringFromFormat("%d", entry->rank), Bounds(bounds.x + 4.0f, bounds.y + 4.0f, numberSpace - 10.0f, bounds.h - 4.0f * 2.0f), fgColor, ALIGN_TOPRIGHT);
 
-	dc.SetFontStyle(dc.GetTheme().uiFont);
-	dc.DrawTextRect(entry->user, bounds.Inset(iconSpace + 5.0f, 2.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT);
+	dc.DrawTextRect(dc.GetTheme().uiFont, entry->user, bounds.Inset(iconSpace + 5.0f, 2.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT);
 
-	dc.SetFontStyle(dc.GetTheme().uiFontSmall);
-	dc.DrawTextRect(DeNull(entry->display), bounds.Inset(iconSpace + 5.0f, 38.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT);
+	dc.DrawTextRect(dc.GetTheme().uiFontSmall, DeNull(entry->display), bounds.Inset(iconSpace + 5.0f, 38.0f, 5.0f, 5.0f), fgColor, ALIGN_TOPLEFT);
 
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 	dc.Flush();
 
 	// Come up with a unique name for the icon entry.
@@ -807,21 +863,24 @@ static void RenderLeaderboardEntry(UIContext &dc, const rc_client_leaderboard_en
 }
 
 void AchievementView::Draw(UIContext &dc) {
-	if (!achievement_) {
+	const rc_client_achievement_t *achievement = Achievement();
+	if (!achievement) {
 		return;
 	}
-	RenderAchievement(dc, achievement_, AchievementRenderStyle::LISTED, bounds_, 1.0f, 0.0f, 0.0f, HasFocus());
+	RenderAchievement(dc, achievement, AchievementRenderStyle::LISTED, bounds_, 1.0f, 0.0f, 0.0f, HasFocus());
 }
 
 void AchievementView::GetContentDimensions(const UIContext &dc, float &w, float &h) const {
-	if (!achievement_) {
+	const rc_client_achievement_t *achievement = Achievement();
+	if (!achievement) {
 		return;
 	}
-	MeasureAchievement(dc, achievement_, AchievementRenderStyle::LISTED, &w, &h);
+	MeasureAchievement(dc, achievement, AchievementRenderStyle::LISTED, &w, &h);
 }
 
 void AchievementView::ClickInternal() {
-	if (!achievement_) {
+	const rc_client_achievement_t *achievement = Achievement();
+	if (!achievement) {
 		return;
 	}
 	// In debug builds, clicking achievements will show them being unlocked (which may be a lie).
@@ -830,11 +889,11 @@ void AchievementView::ClickInternal() {
 	type++;
 	type = type % 5;
 	switch (type) {
-	case 0: g_OSD.ShowAchievementUnlocked((int)achievement_->id); break;
-	case 1: g_OSD.ShowAchievementProgress((int)achievement_->id, true); break;
-	case 2: g_OSD.ShowAchievementProgress((int)achievement_->id, false); break;
-	case 3: g_OSD.ShowChallengeIndicator((int)achievement_->id, true); break;
-	case 4: g_OSD.ShowChallengeIndicator((int)achievement_->id, false); break;
+	case 0: g_OSD.ShowAchievementUnlocked((int)achievement->id); break;
+	case 1: g_OSD.ShowAchievementProgress((int)achievement->id, true); break;
+	case 2: g_OSD.ShowAchievementProgress((int)achievement->id, false); break;
+	case 3: g_OSD.ShowChallengeIndicator((int)achievement->id, true); break;
+	case 4: g_OSD.ShowChallengeIndicator((int)achievement->id, false); break;
 	}
 #endif
 }
@@ -863,11 +922,19 @@ void GameAchievementSummaryView::GetContentDimensionsBySpec(const UIContext &dc,
 }
 
 void LeaderboardSummaryView::Draw(UIContext &dc) {
-	RenderLeaderboardSummary(dc, leaderboard_, AchievementRenderStyle::LISTED, bounds_, 1.0f, 0.0f, 0.0f, HasFocus());
+	const rc_client_leaderboard_t *leaderboard = Leaderboard();
+	if (!leaderboard) {
+		return;
+	}
+	RenderLeaderboardSummary(dc, leaderboard, AchievementRenderStyle::LISTED, bounds_, 1.0f, 0.0f, 0.0f, HasFocus());
 }
 
 void LeaderboardSummaryView::GetContentDimensions(const UIContext &dc, float &w, float &h) const {
-	MeasureLeaderboardSummary(dc, leaderboard_, &w, &h);
+	const rc_client_leaderboard_t *leaderboard = Leaderboard();
+	if (!leaderboard) {
+		return;
+	}
+	MeasureLeaderboardSummary(dc, leaderboard, &w, &h);
 }
 
 void LeaderboardEntryView::Draw(UIContext &dc) {

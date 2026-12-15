@@ -20,6 +20,7 @@
 #endif
 
 #include <cstring>
+#include "Common/BitSet.h"
 #include "Common/Log.h"
 #include "Common/LogReporting.h"
 #include "Core/MemMap.h"
@@ -30,10 +31,10 @@
 #include "Core/MIPS/JitCommon/JitState.h"
 
 void IRImmRegCache::Flush(IRReg rd) {
-	if (isImm_[rd] && !isWritten_[rd]) {
+	if (TestBit(isImm_, rd) && !TestBit(isWritten_, rd)) {
 		_assert_((rd > 0 && rd < 32) || (rd >= IRTEMP_0 && rd < IRREG_VFPU_CTRL_BASE));
 		ir_->WriteSetConstant(rd, immVal_[rd]);
-		isWritten_[rd] = true;
+		SetBit(isWritten_, rd);
 	}
 }
 
@@ -41,31 +42,30 @@ void IRImmRegCache::Discard(IRReg rd) {
 	if (rd == 0) {
 		return;
 	}
-	isImm_[rd] = false;
+	ClearBit(isImm_, rd);
 }
 
 IRImmRegCache::IRImmRegCache(IRWriter *ir) : ir_(ir) {
 	memset(&isImm_, 0, sizeof(isImm_));
 	memset(&isWritten_, 0, sizeof(isWritten_));
-	memset(&immVal_, 0, sizeof(immVal_));
-	isImm_[0] = true;
-	isWritten_[0] = true;
+	// Only read for regs marked IMM, so the rest can stay uninitialized (this runs for each block).
+	immVal_[0] = 0;
+	SetBit(isImm_, 0);
+	SetBit(isWritten_, 0);
 	ir_ = ir;
 }
 
 void IRImmRegCache::FlushAll(bool keepKnown) {
-	for (int i = 1; i < TOTAL_MAPPABLE_IRREGS; ) {
-		if (isImm_[i]) {
-			Flush(i);
+	for (int w = 0; w < MASK_WORDS; w++) {
+		// The zero reg stays known.
+		u32 bits = w == 0 ? isImm_[0] & ~1U : isImm_[w];
+		while (bits != 0) {
+			const IRReg r = (IRReg)(w * 32 + LeastSignificantSetBit(bits));
+			bits &= bits - 1;
+			Flush(r);
 			if (!keepKnown)
-				isImm_[i] = false;
+				ClearBit(isImm_, r);
 		}
-
-		// Most of the time, lots are not.  This speeds it up a lot.
-		bool *next = (bool *)memchr(&isImm_[i + 1], 1, TOTAL_MAPPABLE_IRREGS - i - 1);
-		if (!next)
-			break;
-		i = (int)(next - &isImm_[0]);
 	}
 }
 
@@ -102,7 +102,13 @@ void IRImmRegCache::MapDirtyInIn(IRReg rd, IRReg rs, IRReg rt) {
 IRNativeRegCacheBase::IRNativeRegCacheBase(MIPSComp::JitOptions *jo)
 	: jo_(jo) {}
 
-void IRNativeRegCacheBase::Start(MIPSComp::IRBlockCache *irBlockCache, int blockNum) {
+void IRNativeRegCacheBase::Start(u32 startPC, const IRInst *instructions, int count) {
+	irStartPC_ = startPC;
+	irInsts_ = instructions;
+	irCount_ = count;
+	irIndex_ = 0;
+	deadTempsDiscardedIndex_ = -1;
+
 	if (!initialReady_) {
 		SetupInitialRegs();
 		initialReady_ = true;
@@ -110,8 +116,9 @@ void IRNativeRegCacheBase::Start(MIPSComp::IRBlockCache *irBlockCache, int block
 
 	memcpy(nr, nrInitial_, sizeof(nr[0]) * config_.totalNativeRegs);
 	memcpy(mr, mrInitial_, sizeof(mr));
-
-	irBlock_ = irBlockCache->GetBlock(blockNum);
+	immRegs_ = IRRegSet();
+	// It starts as an IMM (see SetupInitialRegs).
+	immRegs_.Set(MIPS_REG_ZERO);
 
 	int numStatics;
 	const StaticAllocation *statics = GetStaticAllocations(numStatics);
@@ -123,12 +130,44 @@ void IRNativeRegCacheBase::Start(MIPSComp::IRBlockCache *irBlockCache, int block
 		mr[statics[i].mr].nReg = statics[i].nr;
 		mr[statics[i].mr].isStatic = true;
 		// Lock it until the very end.
-		mr[statics[i].mr].spillLockIRIndex = irBlock_->GetNumIRInstructions();
+		mr[statics[i].mr].spillLockIRIndex = irCount_;
 	}
+}
 
-	irBlockNum_ = blockNum;
-	irBlockCache_ = irBlockCache;
-	irIndex_ = 0;
+void IRNativeRegCacheBase::FlushAllOnSidePath() {
+	// What FlushAll changes.
+	memcpy(nrSaved_, nr, sizeof(nr[0]) * config_.totalNativeRegs);
+	memcpy(mrSaved_, mr, sizeof(mr));
+	const int savedDeadTempsIndex = deadTempsDiscardedIndex_;
+
+	FlushAll();
+
+	memcpy(nr, nrSaved_, sizeof(nr[0]) * config_.totalNativeRegs);
+	memcpy(mr, mrSaved_, sizeof(mr));
+	deadTempsDiscardedIndex_ = savedDeadTempsIndex;
+}
+
+void IRNativeRegCacheBase::ReloadAllAfterSidePath() {
+	// Static regs are callee-saved, so they survived the call. A temp FlushAll discarded as dead
+	// reloads as garbage, which nothing reads.
+	for (int i = 0; i < config_.totalNativeRegs; ++i) {
+		const IRReg first = nr[i].mipsReg;
+		if (first == IRREG_INVALID || mr[first].isStatic) {
+			continue;
+		}
+		if (first == MIPS_REG_ZERO) {
+			SetNativeRegValue(i, 0);
+			continue;
+		}
+		int lanes = 0;
+		for (IRReg m = first; m < IRREG_INVALID && mr[m].nReg == i; ++m) {
+			lanes++;
+		}
+		LoadNativeReg(i, first, lanes);
+		if (mr[first].loc == MIPSLoc::REG_AS_PTR || nr[i].pointerified) {
+			AdjustNativeRegAsPtr(i, true);
+		}
+	}
 }
 
 void IRNativeRegCacheBase::SetupInitialRegs() {
@@ -252,6 +291,7 @@ void IRNativeRegCacheBase::SetGPRImm(IRReg gpr, uint32_t immVal) {
 
 	mr[gpr].loc = MIPSLoc::IMM;
 	mr[gpr].imm = immVal;
+	immRegs_.Set(gpr);
 }
 
 void IRNativeRegCacheBase::SetGPR2Imm(IRReg base, uint64_t immVal) {
@@ -275,6 +315,8 @@ void IRNativeRegCacheBase::SetGPR2Imm(IRReg base, uint64_t immVal) {
 	mr[base].imm = imm0;
 	mr[base + 1].loc = MIPSLoc::IMM;
 	mr[base + 1].imm = imm1;
+	immRegs_.Set(base);
+	immRegs_.Set(base + 1);
 }
 
 void IRNativeRegCacheBase::SpillLockGPR(IRReg r1, IRReg r2, IRReg r3, IRReg r4) {
@@ -384,7 +426,7 @@ IRNativeReg IRNativeRegCacheBase::AllocateReg(MIPSLoc type, MIPSMap flags) {
 	}
 
 	// Uh oh, we have all of them spilllocked....
-	ERROR_LOG_REPORT(Log::JIT, "Out of spillable registers in block PC %08x, index %d", irBlock_->GetOriginalStart(), irIndex_);
+	ERROR_LOG_REPORT(Log::JIT, "Out of spillable registers in block PC %08x, index %d", irStartPC_, irIndex_);
 	_assert_(bestToSpill != -1);
 	return -1;
 }
@@ -430,8 +472,8 @@ bool IRNativeRegCacheBase::IsRegClobbered(MIPSLoc type, IRReg r) const {
 	info.lookaheadCount = UNUSED_LOOKAHEAD_OPS;
 	// We look starting one ahead, unlike spilling.  We want to know if it clobbers later.
 	info.currentIndex = irIndex_ + 1;
-	info.instructions = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
-	info.numInstructions = irBlock_->GetNumIRInstructions();
+	info.instructions = irInsts_;
+	info.numInstructions = irCount_;
 
 	// Make sure we're on the first one if this is multi-lane.
 	IRReg first = r;
@@ -457,8 +499,8 @@ bool IRNativeRegCacheBase::IsRegRead(MIPSLoc type, IRReg first) const {
 	info.lookaheadCount = UNUSED_LOOKAHEAD_OPS;
 	// We look starting one ahead, unlike spilling.
 	info.currentIndex = irIndex_ + 1;
-	info.instructions = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
-	info.numInstructions = irBlock_->GetNumIRInstructions();
+	info.instructions = irInsts_;
+	info.numInstructions = irCount_;
 
 	// Note: this intentionally doesn't look at the full reg, only the lane.
 	IRUsage usage = GetNextRegUsage(info, type, first);
@@ -474,8 +516,8 @@ IRNativeReg IRNativeRegCacheBase::FindBestToSpill(MIPSLoc type, MIPSMap flags, b
 	IRSituation info;
 	info.lookaheadCount = UNUSED_LOOKAHEAD_OPS;
 	info.currentIndex = irIndex_;
-	info.instructions = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
-	info.numInstructions = irBlock_->GetNumIRInstructions();
+	info.instructions = irInsts_;
+	info.numInstructions = irCount_;
 
 	*clobbered = false;
 	for (int i = 0; i < allocCount; i++) {
@@ -576,9 +618,15 @@ void IRNativeRegCacheBase::DiscardNativeReg(IRNativeReg nreg) {
 
 void IRNativeRegCacheBase::FlushNativeReg(IRNativeReg nreg) {
 	_assert_msg_(nreg >= 0 && nreg < config_.totalNativeRegs, "FlushNativeReg on invalid register %d", nreg);
-	if (nr[nreg].mipsReg == IRREG_INVALID || nr[nreg].mipsReg == MIPS_REG_ZERO) {
-		// Nothing to do, reg not mapped or mapped to fixed zero.
+	if (nr[nreg].mipsReg == IRREG_INVALID) {
+		// Nothing to do, reg not mapped.
 		_dbg_assert_(!nr[nreg].isDirty);
+		return;
+	}
+	if (nr[nreg].mipsReg == MIPS_REG_ZERO) {
+		// Nothing to store, but whoever flushes is about to clobber it.
+		_dbg_assert_(!nr[nreg].isDirty);
+		DiscardNativeReg(nreg);
 		return;
 	}
 	_dbg_assert_(!mr[nr[nreg].mipsReg].isStatic);
@@ -678,12 +726,34 @@ void IRNativeRegCacheBase::FlushReg(IRReg mreg) {
 	}
 }
 
-void IRNativeRegCacheBase::DiscardDeadTempsAtExit() {
-	if (!irBlock_ || irIndex_ < 0 || irIndex_ >= irBlock_->GetNumIRInstructions())
+IRNativeRegCacheBase::NotInMemoryRegs IRNativeRegCacheBase::NotInMemory() const {
+	NotInMemoryRegs result;
+	result.regs = immRegs_;
+	for (int n = 0; n < config_.totalNativeRegs; n++) {
+		const IRReg first = nr[n].mipsReg;
+		if (first == IRREG_INVALID)
+			continue;
+		result.regs.Set(first);
+		// The other lanes of a multi-lane reg.
+		for (int m = first + 1; m < IRREG_INVALID && mr[m].nReg == n; ++m)
+			result.regs.Set(m);
+		if (first >= 32 && IsValidFPR(first - 32))
+			result.fprNativeRegs[n >> 5] |= 1U << (n & 31);
+	}
+	return result;
+}
+
+void IRNativeRegCacheBase::DiscardDeadTempsAtExit(const NotInMemoryRegs *regs) {
+	if (!irInsts_ || irIndex_ < 0 || irIndex_ >= irCount_)
 		return;
-	const IRInst *insts = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
+	const IRInst *insts = irInsts_;
 	if ((GetIRMeta(insts[irIndex_].op)->flags & IRFLAG_EXIT) == 0)
 		return;
+	// A backend's FlushAll does this before the base's, which does it again. Mapped since, the
+	// worst is a store of a dead temp.
+	if (deadTempsDiscardedIndex_ == irIndex_)
+		return;
+	deadTempsDiscardedIndex_ = irIndex_;
 
 	// The temps don't live on past the block, so only reads later in this block matter.
 	auto isTemp = [](IRReg r) {
@@ -695,10 +765,10 @@ void IRNativeRegCacheBase::DiscardDeadTempsAtExit() {
 		auto reads = [&](IRReg src, char type) {
 			if (gpr)
 				return type == 'G' && src == reg;
-			int lanes = type == 'F' ? 1 : (type == '2' ? 2 : (type == 'V' ? 4 : 0));
+			int lanes = type == 'F' ? 1 : (type == '2' ? 2 : (type == 'V' ? 4 : (type == 'M' ? 16 : 0)));
 			return reg >= src && reg < src + lanes;
 		};
-		for (int i = irIndex_ + 1; i < irBlock_->GetNumIRInstructions(); ++i) {
+		for (int i = irIndex_ + 1; i < irCount_; ++i) {
 			const IRInstMeta inst = GetIRMeta(insts[i]);
 			if (reads(inst.src1, inst.m.types[1]) || reads(inst.src2, inst.m.types[2]))
 				return true;
@@ -710,13 +780,13 @@ void IRNativeRegCacheBase::DiscardDeadTempsAtExit() {
 		return false;
 	};
 
-	for (IRReg r = IRTEMP_0; r < 32 + IRVTEMP_0 + 4; ++r) {
-		if (!isTemp(r) || mr[r].isStatic || mr[r].loc == MIPSLoc::MEM || readLater(r))
-			continue;
+	auto discardIfDead = [&](IRReg r) {
+		if (mr[r].loc == MIPSLoc::MEM || mr[r].isStatic || readLater(r))
+			return;
 		IRNativeReg nreg = mr[r].nReg;
 		if (nreg == -1) {
 			DiscardReg(r);
-			continue;
+			return;
 		}
 		// A vector reg may hold other lanes, which all have to be dead temps too.
 		bool allDead = true;
@@ -726,24 +796,36 @@ void IRNativeRegCacheBase::DiscardDeadTempsAtExit() {
 		}
 		if (allDead)
 			DiscardNativeReg(nreg);
+	};
+	NotInMemoryRegs computed;
+	if (!regs) {
+		computed = NotInMemory();
+		regs = &computed;
 	}
+	// The rest are in memory, which discardIfDead skips.
+	regs->regs.ForEach(IRTEMP_0, IRTEMP_LR_SHIFT + 1, discardIfDead);
+	regs->regs.ForEach(32 + IRVTEMP_PFX_S, 32 + IRVTEMP_0 + 4, discardIfDead);
 }
 
 void IRNativeRegCacheBase::FlushAll(bool gprs, bool fprs) {
+	const NotInMemoryRegs regs = NotInMemory();
+	DiscardDeadTempsAtExit(&regs);
+	FlushAllFrom(regs, gprs, fprs);
+}
+
+void IRNativeRegCacheBase::FlushAllFrom(const NotInMemoryRegs &notInMemory, bool gprs, bool fprs) {
 	// Note: make sure not to change the registers when flushing.
 	// Branching code may expect the native reg to retain its value.
-
-	DiscardDeadTempsAtExit();
 
 	if (!mr[MIPS_REG_ZERO].isStatic && mr[MIPS_REG_ZERO].nReg != -1)
 		DiscardNativeReg(mr[MIPS_REG_ZERO].nReg);
 
-	for (int i = 1; i < TOTAL_MAPPABLE_IRREGS; i++) {
-		IRReg mipsReg = (IRReg)i;
+	auto flushReg = [&](IRReg mipsReg) {
+		const int i = mipsReg;
 		if (!fprs && i >= 32 && IsValidFPR(mipsReg - 32))
-			continue;
+			return;
 		if (!gprs && IsValidGPR(mipsReg))
-			continue;
+			return;
 
 		if (mr[i].isStatic) {
 			IRNativeReg nreg = mr[i].nReg;
@@ -763,12 +845,44 @@ void IRNativeRegCacheBase::FlushAll(bool gprs, bool fprs) {
 				}
 				mr[i].loc = MIPSLoc::REG;
 			} else if (mr[i].loc == MIPSLoc::REG_AS_PTR) {
+#ifdef MASKED_PSP_MEMORY
+				// Stored before it was masked (MapNativeRegAsPointer).
+				LoadNativeReg(mr[i].nReg, mipsReg, 1);
+#else
 				AdjustNativeRegAsPtr(mr[i].nReg, false);
+#endif
 				mr[i].loc = MIPSLoc::REG;
 			}
 			_assert_(mr[i].nReg != -1);
 		} else if (mr[i].loc != MIPSLoc::MEM) {
 			FlushReg(mipsReg);
+		}
+	};
+
+	// This runs at every exit, so it only looks at the regs that may be out of memory (statics are
+	// in native regs). An FPR (32-191 and 224-239) is only out of memory when it's in a native reg,
+	// so those are found from nr below. The rest can be IMMs.
+	auto flushIfNeeded = [&](int first, int end) {
+		notInMemory.regs.ForEach(first, end, [&](IRReg i) {
+			if (mr[i].loc == MIPSLoc::MEM && !mr[i].isStatic)
+				return;
+			flushReg(i);
+		});
+	};
+	flushIfNeeded(1, 32);
+	flushIfNeeded(192, 224);
+	flushIfNeeded(240, TOTAL_MAPPABLE_IRREGS);
+	if (fprs) {
+		// In nr order, of the ones that held FPRs. Anything that went in one since is in memory again.
+		for (int w = 0; w < TOTAL_POSSIBLE_NATIVEREGS / 32; w++) {
+			uint32_t word = notInMemory.fprNativeRegs[w];
+			while (word != 0) {
+				const int n = w * 32 + LeastSignificantSetBit(word);
+				word &= word - 1;
+				const IRReg mipsReg = nr[n].mipsReg;
+				if (mipsReg != IRREG_INVALID && mipsReg >= 32 && IsValidFPR(mipsReg - 32))
+					flushReg(mipsReg);
+			}
 		}
 	}
 
@@ -793,12 +907,14 @@ void IRNativeRegCacheBase::FlushAll(bool gprs, bool fprs) {
 			nr[allocs[i].nr].pointerified = false;
 		}
 	}
-	// Sanity check
+#ifdef _DEBUG
+	// Sanity check. Only in debug builds, since this runs at every exit.
 	for (int i = 0; i < config_.totalNativeRegs; i++) {
 		if (nr[i].mipsReg != IRREG_INVALID && !mr[nr[i].mipsReg].isStatic) {
 			ERROR_LOG_REPORT(Log::JIT, "Flush fail: nr[%i].mipsReg=%i", i, nr[i].mipsReg);
 		}
 	}
+#endif
 }
 
 void IRNativeRegCacheBase::Map(const IRInst &inst) {
@@ -860,7 +976,13 @@ void IRNativeRegCacheBase::ApplyMapping(const Mapping *mapping, int count) {
 		bool mapSIMD = config_.mapFPUSIMD || mapping[i].type == 'G';
 		MIPSMap flags = mapping[i].flags;
 		for (int j = 0; j < count; ++j) {
-			if (mapping[j].type == mapping[i].type && mapping[j].reg == mapping[i].reg && i != j) {
+			if (mapping[j].type != mapping[i].type || i == j)
+				continue;
+			bool sameReg = mapping[j].reg == mapping[i].reg;
+			// Mapped lane by lane, a dest can also be a later lane of a source (Vec2Pack32To16
+			// vf3, vf2,vf3), and then it has to be loaded too.
+			bool overlaps = !mapSIMD && mapping[j].reg < mapping[i].reg + mapping[i].lanes && mapping[i].reg < mapping[j].reg + mapping[j].lanes;
+			if (sameReg || overlaps) {
 				_assert_msg_(!mapSIMD || mapping[j].lanes == mapping[i].lanes, "Lane aliasing not supported yet");
 
 				if (!isNoinit(mapping[j].flags) && isNoinit(flags)) {
@@ -995,6 +1117,19 @@ IRNativeReg IRNativeRegCacheBase::MapNativeReg(MIPSLoc type, IRReg first, int la
 
 	// Let's see if it's already mapped or we need a new reg.
 	IRNativeReg nreg = mr[first].nReg;
+
+	// Most often, a GPR that's already in a reg, all by itself. Then all there is to do (of what the
+	// other MapNativeReg does) is mark it dirty for a write.
+	if (type == MIPSLoc::REG && lanes == 1 && mr[first].loc == MIPSLoc::REG && mr[first].lane == -1 &&
+		first != MIPS_REG_ZERO && nr[nreg].mipsReg == first && mr[first + 1].nReg != nreg &&
+		(mr[first].isStatic || IsNativeRegCompatible(nreg, type, flags, lanes))) {
+		if ((flags & MIPSMap::DIRTY) == MIPSMap::DIRTY) {
+			nr[nreg].isDirty = true;
+			nr[nreg].pointerified = false;
+			nr[nreg].normalized32 = false;
+		}
+		return nreg;
+	}
 	if (mr[first].isStatic) {
 		_assert_msg_(nreg != -1, "MapIRReg on static without an nReg?");
 	} else {
@@ -1080,8 +1215,8 @@ void IRNativeRegCacheBase::MapNativeReg(MIPSLoc type, IRNativeReg nreg, IRReg fi
 							IRSituation info;
 							info.lookaheadCount = 16;
 							info.currentIndex = irIndex_;
-							info.instructions = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
-							info.numInstructions = irBlock_->GetNumIRInstructions();
+							info.instructions = irInsts_;
+							info.numInstructions = irCount_;
 
 							IRReg basefpr = first - oldlane - 32;
 							clobbered = true;
@@ -1253,7 +1388,9 @@ IRNativeReg IRNativeRegCacheBase::MapNativeRegAsPointer(IRReg gpr) {
 		mr[gpr].imm = 0;
 
 #ifdef MASKED_PSP_MEMORY
-		if (nr[mr[gpr].nReg].isDirty) {
+		// Masking loses bits, so the value is reloaded from memory afterwards. A static reg's memory
+		// copy is never up to date, dirty or not.
+		if (nr[mr[gpr].nReg].isDirty || mr[gpr].isStatic) {
 			StoreNativeReg(mr[gpr].nReg, gpr, 1);
 			nr[mr[gpr].nReg].isDirty = false;
 		}
@@ -1280,43 +1417,4 @@ void IRNativeRegCacheBase::AdjustNativeRegAsPtr(IRNativeReg nreg, bool state) {
 int IRNativeRegCacheBase::GetMipsRegOffset(IRReg r) {
 	_dbg_assert_(IsValidGPR(r) || (r >= 32 && IsValidFPR(r - 32)));
 	return r * 4;
-}
-
-bool IRNativeRegCacheBase::IsValidGPR(IRReg r) const {
-	// See MIPSState for these offsets.
-
-	// Don't allow FPU regs, VFPU regs, or VFPU temps here.
-	if (r >= 32 && IsValidFPR(r - 32))
-		return false;
-	// Don't allow nextPC, etc. since it's probably a mistake.
-	if (r > IRREG_FPCOND && r != IRREG_LLBIT)
-		return false;
-	// Don't allow PC either.
-	if (r == 241)
-		return false;
-
-	return true;
-}
-
-bool IRNativeRegCacheBase::IsValidGPRNoZero(IRReg r) const {
-	return IsValidGPR(r) && r != MIPS_REG_ZERO;
-}
-
-bool IRNativeRegCacheBase::IsValidFPR(IRReg r) const {
-	// FPR parameters are off by 32 within the MIPSState object.
-	if (r >= TOTAL_MAPPABLE_IRREGS - 32)
-		return false;
-
-	// See MIPSState for these offsets.
-	int index = r + 32;
-
-	// Allow FPU or VFPU regs here.
-	if (index >= 32 && index < 32 + 32 + 128)
-		return true;
-	// Also allow VFPU temps.
-	if (index >= 224 && index < 224 + 16)
-		return true;
-
-	// Nothing else is allowed for the FPU side.
-	return false;
 }

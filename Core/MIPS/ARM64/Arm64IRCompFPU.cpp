@@ -321,6 +321,38 @@ void Arm64JitBackend::CompIR_FCompare(IRInst inst) {
 		}
 		break;
 
+	case IROp::Vec4CmpVfpu:
+	{
+		regs_.SpillLockFPR(inst.src1, inst.src2);
+		const ARM64Reg a = regs_.MapVec4(inst.src1), b = regs_.MapVec4(inst.src2);
+		regs_.ReleaseSpillLockFPR(inst.src1, inst.src2);
+		regs_.MapGPR(IRREG_VFPU_CC, MIPSMap::DIRTY);
+		// Like the scalar compares: false for NaN, except NE.
+		switch (VCondition(inst.dest)) {
+		case VC_EQ: fp_.FCMEQ(32, Q0, a, b); break;
+		case VC_NE: fp_.FCMEQ(32, Q0, a, b); fp_.NOT(Q0, Q0); break;
+		case VC_LT: fp_.FCMGT(32, Q0, b, a); break;
+		case VC_LE: fp_.FCMGE(32, Q0, b, a); break;
+		case VC_GT: fp_.FCMGT(32, Q0, a, b); break;
+		default: fp_.FCMGE(32, Q0, a, b); break;
+		}
+		// A bit per lane, then lanes 1 and 3 on top of 0 and 2.
+		fp_.USHR(32, Q0, Q0, 31);
+		fp_.USRA(64, Q0, Q0, 31);
+		fp_.UMOV(32, SCRATCH1, Q0, 0);
+		fp_.UMOV(32, SCRATCH2, Q0, 2);
+		ORR(SCRATCH1, SCRATCH1, SCRATCH2, ArithOption(SCRATCH2, ST_LSL, 2));
+		// Any is bit 4 of bits + 15, all is bit 4 of bits + 1.
+		ADDI2R(SCRATCH2, SCRATCH1, 15);
+		ANDI2R(SCRATCH2, SCRATCH2, 0x10);
+		ORR(SCRATCH2, SCRATCH2, SCRATCH1);
+		ADDI2R(SCRATCH1, SCRATCH1, 1);
+		ANDI2R(SCRATCH1, SCRATCH1, 0x10);
+		ORR(SCRATCH2, SCRATCH2, SCRATCH1, ArithOption(SCRATCH1, ST_LSL, 1));
+		BFI(regs_.R(IRREG_VFPU_CC), SCRATCH2, 0, 6);
+		break;
+	}
+
 	default:
 		INVALIDOP;
 		break;
@@ -330,53 +362,24 @@ void Arm64JitBackend::CompIR_FCompare(IRInst inst) {
 void Arm64JitBackend::CompIR_FCondAssign(IRInst inst) {
 	CONDITIONAL_DISABLE;
 
-	// For Vec4, we could basically just ORR FCMPGE/FCMPLE together, but overlap is trickier.
+	if (inst.op != IROp::FMin && inst.op != IROp::FMax)
+		INVALIDOP;
+
+	// vmin/vmax: compare by vfpu_minmax_key, and select the operand with its bits.
+	ARM64Reg tempReg = regs_.GetAndLockTempGPR();
 	regs_.Map(inst);
-	fp_.FCMP(regs_.F(inst.src1), regs_.F(inst.src2));
-	FixupBranch unordered = B(CC_VS);
-
-	switch (inst.op) {
-	case IROp::FMin:
-		fp_.FMIN(regs_.F(inst.dest), regs_.F(inst.src1), regs_.F(inst.src2));
-		break;
-
-	case IROp::FMax:
-		fp_.FMAX(regs_.F(inst.dest), regs_.F(inst.src1), regs_.F(inst.src2));
-		break;
-
-	default:
-		INVALIDOP;
-		break;
-	}
-
-	FixupBranch orderedDone = B();
-
-	// Not sure if this path is fast, trying to optimize it to be small but correct.
-	// Probably an uncommon path.
-	SetJumpTarget(unordered);
-	fp_.AND(EncodeRegToDouble(SCRATCHF1), regs_.FD(inst.src1), regs_.FD(inst.src2));
-	// SCRATCHF1 = 0xFFFFFFFF if sign bit set on both, 0x00000000 otherwise.
-	fp_.CMLT(32, EncodeRegToDouble(SCRATCHF1), EncodeRegToDouble(SCRATCHF1));
-
-	switch (inst.op) {
-	case IROp::FMin:
-		fp_.SMAX(32, EncodeRegToDouble(SCRATCHF2), regs_.FD(inst.src1), regs_.FD(inst.src2));
-		fp_.SMIN(32, regs_.FD(inst.dest), regs_.FD(inst.src1), regs_.FD(inst.src2));
-		break;
-
-	case IROp::FMax:
-		fp_.SMIN(32, EncodeRegToDouble(SCRATCHF2), regs_.FD(inst.src1), regs_.FD(inst.src2));
-		fp_.SMAX(32, regs_.FD(inst.dest), regs_.FD(inst.src1), regs_.FD(inst.src2));
-		break;
-
-	default:
-		INVALIDOP;
-		break;
-	}
-	// Replace dest with SCRATCHF2 if both were less than zero.
-	fp_.BIT(regs_.FD(inst.dest), EncodeRegToDouble(SCRATCHF2), EncodeRegToDouble(SCRATCHF1));
-
-	SetJumpTarget(orderedDone);
+	auto key = [&](ARM64Reg r, IRReg src) {
+		fp_.FMOV(r, regs_.F(src));
+		TSTI2R(r, 0x7F800000);
+		ASR(tempReg, r, 31);
+		EOR(r, r, tempReg, ArithOption(tempReg, ST_LSR, 1));
+		CSEL(r, WZR, r, CC_EQ);
+	};
+	key(SCRATCH1, inst.src1);
+	key(SCRATCH2, inst.src2);
+	CMP(SCRATCH1, SCRATCH2);
+	// A tie takes src2.
+	fp_.FCSEL(regs_.F(inst.dest), regs_.F(inst.src1), regs_.F(inst.src2), inst.op == IROp::FMin ? CC_LT : CC_GT);
 }
 
 void Arm64JitBackend::CompIR_FCvt(IRInst inst) {

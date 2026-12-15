@@ -21,6 +21,7 @@
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/Math/CrossSIMD.h"
+#include "Core/Config.h"
 #include "Core/MemMap.h"
 #include "GPU/ge_constants.h"
 #include "GPU/GPUCommon.h"
@@ -205,6 +206,10 @@ void GEState::FastLoadBoneMatrix(u32 addr) {
 }
 
 void GEState::Restore(const u32_le *ptr) {
+	Restore(ptr, savedContextVersion == 0);
+}
+
+void GEState::Restore(const u32_le *ptr, bool oldLayout) {
 	// Not sure what the first 10 values are, exactly, but these seem right.
 	gstate_c.vertexAddr = ptr[5];
 	gstate_c.indexAddr = ptr[6];
@@ -218,7 +223,7 @@ void GEState::Restore(const u32_le *ptr) {
 		}
 	}
 
-	if (savedContextVersion == 0) {
+	if (oldLayout) {
 		if (Memory::IsValidAddress(getClutAddress()))
 			loadclut = *cmds++;
 		boneMatrixNumber = *cmds++;
@@ -309,7 +314,12 @@ void GPUStateCache::DoState(PointerWrap &p) {
 		bool framebufChanged = false;  // legacy
 		Do(p, framebufChanged);
 
+		// Minimized is about the host window now, whatever it was when the state was saved.
+		const u32 hostSkipDraw = skipDrawReason & SKIPDRAW_WINDOW_MINIMIZED;
 		Do(p, skipDrawReason);
+		if (p.mode == p.MODE_READ) {
+			skipDrawReason = (skipDrawReason & ~SKIPDRAW_WINDOW_MINIMIZED) | hostSkipDraw;
+		}
 
 		// Legacy, remove in the next bump.
 		UVScale uv{};
@@ -378,12 +388,12 @@ static constexpr const char * g_gpuUseFlagNames[32] = {
 	"GPU_USE_VS_RANGE_CULLING",
 	"GPU_USE_BLEND_MINMAX",
 	"GPU_USE_LOGIC_OP",
-	"N/A",
-	"N/A",
+	"GPU_USE_SHADER_LOD_BIAS",
+	"GPU_USE_SCREEN_LINEAR_COLOR",
 	"GPU_USE_ANISOTROPY",
 	"GPU_USE_CLEAR_RAM_HACK",
-	"N/A",
-	"N/A",
+	"GPU_USE_FRAGMENT_DEPTH_WRITE",
+	"GPU_USE_ZERO_TO_ONE_DEPTH",
 	"N/A",
 	"GPU_USE_16BIT_FORMATS",
 	"GPU_USE_DEPTH_CLAMP",
@@ -431,4 +441,25 @@ bool GPUStateCache::SetUseFlags(const u32 newFlags) {
 		useFlags_ = newFlags;
 	}
 	return useFlagsChanged;
+}
+
+const float *GetRenderProjMatrix(float temp[16]) {
+	const float *m = gstate.projMatrix;
+	const float percent = g_Config.fFieldOfViewPercentage;
+	const float aspect = g_Config.fProjectionAspectRatio;
+	// Only perspective projections (Z feeds W). Orthographic ones are usually 2D, like a HUD.
+	if ((percent == 100.0f && aspect == 1.0f) || percent <= 0.0f || aspect <= 0.0f || m[11] == 0.0f || gstate_c.projectionHacksSuspended) {
+		return m;
+	}
+	// Scaling clip X and Y by 1/k looks the same as scaling W by k (what the VR camera's field of view
+	// setting does), but leaves depth alone. The aspect ratio, relative to 480:272, widens X only.
+	const float yScale = 100.0f / percent;
+	const float xScale = yScale / aspect;
+	for (int i = 0; i < 16; i += 4) {
+		temp[i] = m[i] * xScale;
+		temp[i + 1] = m[i + 1] * yScale;
+		temp[i + 2] = m[i + 2];
+		temp[i + 3] = m[i + 3];
+	}
+	return temp;
 }

@@ -15,9 +15,11 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
+#include "Common/Log.h"
 #include "Common/Math/math_util.h"
 #include "Core/Config.h"
 #include "Core/HW/SasAudio.h"
@@ -172,11 +174,17 @@ static const SasReverbData presets[10] = {
 SasReverb::SasReverb() : preset_(-1), pos_(0) {
 	workspace_ = new int16_t[BUFSIZE];
 	data_ = new SasReverbData{};
+	wet_ = new int32_t[(UPSAMPLE_HISTORY + MAX_INPUT_FRAMES) * 2]();
+	sendEven_ = new int32_t[(UPSAMPLE_HISTORY + MAX_INPUT_FRAMES) * 2]();
+	sendOdd_ = new int32_t[(UPSAMPLE_HISTORY + MAX_INPUT_FRAMES) * 2]();
 }
 
 SasReverb::~SasReverb() {
 	delete[] workspace_;
 	delete data_;
+	delete[] wet_;
+	delete[] sendEven_;
+	delete[] sendOdd_;
 }
 
 const char *SasReverb::GetPresetName(int preset) {
@@ -198,6 +206,9 @@ void SasReverb::SetPreset(int preset) {
 	if (preset_ != -1) {
 		pos_ = BUFSIZE - presets[preset_].size;
 		memset(workspace_, 0, sizeof(int16_t) * BUFSIZE);
+		memset(wet_, 0, sizeof(int32_t) * UPSAMPLE_HISTORY * 2);
+		memset(sendEven_, 0, sizeof(int32_t) * UPSAMPLE_HISTORY * 2);
+		memset(sendOdd_, 0, sizeof(int32_t) * UPSAMPLE_HISTORY * 2);
 	} else {
 		pos_ = 0;
 	}
@@ -266,17 +277,100 @@ private:
 	int size_;
 };
 
-void SasReverb::ProcessReverb(int16_t *output, const int16_t *input, size_t inputSize, int volLeft, int volRight) {
-	// This means replicate the input signal in the processed buffer.
-	// Can also be used to verify that the error is in here...
-	if (preset_ == -1) {
-		// Strangely, OFF is not filled with zeroes every other.  Seems special cased.
-		for (size_t i = 0; i < inputSize; ++i) {
-			output[i * 4 + 0] = clamp_s16((int)input[i * 2 + 0] * volLeft >> 15);
-			output[i * 4 + 1] = clamp_s16((int)input[i * 2 + 1] * volRight >> 15);
-			output[i * 4 + 2] = clamp_s16((int)input[i * 2 + 0] * volLeft >> 15);
-			output[i * 4 + 3] = clamp_s16((int)input[i * 2 + 1] * volRight >> 15);
+// The hardware upsamples the reverb's 22khz output by zero-stuffing, with no filter after it
+// (tests/audio/reverb/upsample: with dry off, every odd frame is exactly zero). That
+// leaves a mirror image of the whole wet signal just below 22khz, at full amplitude: it is barely
+// audible itself, but it eats the headroom of the final mix, so loud scenes clip much more (Outrun
+// 2006 while racing). We deliberately replace that with a proper interpolation filter, unless the
+// hidden ReverbFilter setting is off.
+//
+// A half-band filter: even output frames are the input samples, odd frames are interpolated from
+// UPSAMPLE_HALF_TAPS samples on each side. Kaiser-windowed sinc (beta 7.25), Q15, summing to
+// exactly unity. Flat to within 0.003dB up to 9khz and -69dB from 13khz up. The cost is a delay
+// of about UPSAMPLE_HALF_TAPS samples at 22khz, half a millisecond, which is nothing for a reverb.
+static const int32_t upsampleCoefs[12] = {
+	20754, -6625, 3643, -2278, 1478, -958, 605, -367, 209, -109, 50, -18,
+};
+
+// Both filters are integer, so that every platform mixes the same bits (float multiply-adds are
+// fused on some and not on others). The sums are 64-bit: the samples can be well past 16 bits.
+static int16_t RoundShiftClamp(int64_t sum, int shift) {
+	return (int16_t)std::clamp((sum + ((int64_t)1 << (shift - 1))) >> shift, (int64_t)-32768, (int64_t)32767);
+}
+
+// Output frame i is centered on history frame i + UPSAMPLE_HALF_TAPS - 1: the even frame is that
+// sample, and the odd frame lies between it and the next, with taps on both sides.
+void SasReverb::Upsample(int16_t *out, int32_t *wet, int count) {
+	static_assert(ARRAY_SIZE(upsampleCoefs) == UPSAMPLE_HALF_TAPS, "coefficient count");
+	for (int i = 0; i < count; i++) {
+		const int32_t *center = wet + (i + UPSAMPLE_HALF_TAPS - 1) * 2;
+		for (int ch = 0; ch < 2; ch++) {
+			int64_t sum = 0;
+			for (int j = 0; j < UPSAMPLE_HALF_TAPS; j++) {
+				sum += (int64_t)upsampleCoefs[j] * ((int64_t)center[ch - j * 2] + center[ch + (j + 1) * 2]);
+			}
+			out[i * 4 + ch] = clamp_s16(center[ch]);
+			out[i * 4 + 2 + ch] = RoundShiftClamp(sum, 15);
 		}
+	}
+	memmove(wet, wet + count * 2, sizeof(int32_t) * UPSAMPLE_HISTORY * 2);
+}
+
+// The hardware decimates the send by keeping one frame of each pair, with no filter
+// (tests/audio/reverb/upsample: a 22.05khz tone reaches the reverb as DC), so everything above
+// 11khz aliases into the reverb. We filter it instead, with the same half-band filter as the
+// output, at half gain: the center frame times one half, plus the odd frames on each side.
+//
+// With the send split into its even frames E and odd frames O, output n is
+// E[n] / 2 + sum(c[j] / 2 * (O[n - 1 - j] + O[n + j])). Delayed by UPSAMPLE_HALF_TAPS frames at
+// 22khz.
+void SasReverb::DownsampleSend(int16_t *output, const int32_t *input, int outputFrames) {
+	_dbg_assert_(outputFrames <= MAX_INPUT_FRAMES);
+	if (!g_Config.bReverbFilter) {
+		// What the hardware does: the second frame of each pair, unfiltered.
+		for (int i = 0; i < outputFrames; i++) {
+			output[i * 2 + 0] = clamp_s16(input[i * 4 + 2]);
+			output[i * 2 + 1] = clamp_s16(input[i * 4 + 3]);
+		}
+		return;
+	}
+
+	Downsample(output, input, outputFrames, sendEven_, sendOdd_);
+}
+
+void SasReverb::Downsample(int16_t *output, const int32_t *input, int outputFrames, int32_t *evenHistory, int32_t *oddHistory) {
+	int32_t *even = evenHistory + UPSAMPLE_HISTORY * 2;
+	int32_t *odd = oddHistory + UPSAMPLE_HISTORY * 2;
+	for (int i = 0; i < outputFrames; i++) {
+		even[i * 2 + 0] = input[i * 4 + 0];
+		even[i * 2 + 1] = input[i * 4 + 1];
+		odd[i * 2 + 0] = input[i * 4 + 2];
+		odd[i * 2 + 1] = input[i * 4 + 3];
+	}
+
+	// Output n centers on history frame n + UPSAMPLE_HALF_TAPS, so its newest tap is frame n - 1 of
+	// this call. Half gain: the center in Q16 is the sample times 1 << 15, and the Q15 coefficients
+	// are shifted one more.
+	for (int n = 0; n < outputFrames; n++) {
+		const int32_t *center = evenHistory + (n + UPSAMPLE_HALF_TAPS) * 2;
+		const int32_t *oddCenter = oddHistory + (n + UPSAMPLE_HALF_TAPS) * 2;
+		for (int ch = 0; ch < 2; ch++) {
+			int64_t sum = (int64_t)center[ch] << 15;
+			for (int j = 0; j < UPSAMPLE_HALF_TAPS; j++) {
+				sum += (int64_t)upsampleCoefs[j] * ((int64_t)oddCenter[ch - (j + 1) * 2] + oddCenter[ch + j * 2]);
+			}
+			output[n * 2 + ch] = RoundShiftClamp(sum, 16);
+		}
+	}
+
+	memmove(evenHistory, evenHistory + outputFrames * 2, sizeof(int32_t) * UPSAMPLE_HISTORY * 2);
+	memmove(oddHistory, oddHistory + outputFrames * 2, sizeof(int32_t) * UPSAMPLE_HISTORY * 2);
+}
+
+void SasReverb::ProcessReverb(int16_t *output, const int16_t *input, size_t inputSize, int volLeft, int volRight) {
+	// "Off" runs at the full rate and never gets here (see SasInstance::ApplyWaveformEffect).
+	if (preset_ == -1) {
+		memset(output, 0, inputSize * 4 * sizeof(int16_t));
 		return;
 	}
 
@@ -285,18 +379,22 @@ void SasReverb::ProcessReverb(int16_t *output, const int16_t *input, size_t inpu
 	if (reverbVolumeMultiplier <= 0.0f) {
 		// Force to zero output, which is not the same as "Off."
 		memset(output, 0, inputSize * 4 * sizeof(int16_t));
+		memset(wet_, 0, sizeof(int32_t) * UPSAMPLE_HISTORY * 2);
 		return;
 	} else {
-		// The ME's reverb return is (evol * out) >> 11, not >> 12. Our caller passes
-		// leftVol << 3 to pair with the >> 15 below, which is one bit short of that.
-		// The "off" path above is deliberately left alone: it really is >> 12, because the
-		// hardware runs a separate full-rate loop when no reverb is selected.
-		volLeft <<= 1;
-		volRight <<= 1;
+		// The ME's reverb return is (evol * out) >> 11, one bit more than the "off" path's
+		// >> 12, because it only puts the wet signal on every other 44khz frame and leaves the
+		// rest at zero. We interpolate instead (see below), which gives every frame the signal,
+		// so the same average level comes from the plain >> 12 that our caller's leftVol << 3
+		// pairs with the >> 15 below. Unfiltered, the output uses >> 14 to match the ME.
 		volLeft *= reverbVolumeMultiplier;
 		volRight *= reverbVolumeMultiplier;
 	}
 
+	// Read once per grain, so a change can't split one between the two output paths.
+	const bool filter = g_Config.bReverbFilter;
+
+	_dbg_assert_(inputSize <= MAX_INPUT_FRAMES);
 	const SasReverbData &d = *data_;
 
 	// We put this on the stack instead of in the object to let the compiler optimize better (avoid mem r/w).
@@ -325,8 +423,9 @@ void SasReverb::ProcessReverb(int16_t *output, const int16_t *input, size_t inpu
 		b[d.mLDIFF] = clamp_s16(Lin + (b[d.dRDIFF] * d.vWALL >> 15) - (b[d.mLDIFF - 1]*d.vIIR >> 15) + b[d.mLDIFF - 1]); // R - to - L
 		b[d.mRDIFF] = clamp_s16(Rin + (b[d.dLDIFF] * d.vWALL >> 15) - (b[d.mRDIFF - 1]*d.vIIR >> 15) + b[d.mRDIFF - 1]); // L - to - R
 		// ___Early Echo(Comb Filter, with input from buffer)__________________________
-		int32_t Lout = ((d.vCOMB1*b[d.mLCOMB1] + d.vCOMB2*b[d.mLCOMB2] + d.vCOMB3*b[d.mLCOMB3] + d.vCOMB4*b[d.mLCOMB4]) >> 15);
-		int32_t Rout = ((d.vCOMB1*b[d.mRCOMB1] + d.vCOMB2*b[d.mRCOMB2] + d.vCOMB3*b[d.mRCOMB3] + d.vCOMB4*b[d.mRCOMB4]) >> 15);
+		// Four full-scale products can sum past 32 bits.
+		int32_t Lout = (int32_t)(((int64_t)d.vCOMB1*b[d.mLCOMB1] + (int64_t)d.vCOMB2*b[d.mLCOMB2] + (int64_t)d.vCOMB3*b[d.mLCOMB3] + (int64_t)d.vCOMB4*b[d.mLCOMB4]) >> 15);
+		int32_t Rout = (int32_t)(((int64_t)d.vCOMB1*b[d.mRCOMB1] + (int64_t)d.vCOMB2*b[d.mRCOMB2] + (int64_t)d.vCOMB3*b[d.mRCOMB3] + (int64_t)d.vCOMB4*b[d.mRCOMB4]) >> 15);
 		// ___Late Reverb APF1(All Pass Filter 1, with input from COMB)________________
 		b[d.mLAPF1] = clamp_s16(Lout - (d.vAPF1*b[(d.mLAPF1 - d.dAPF1)] >> 15));
 		Lout = b[(d.mLAPF1 - d.dAPF1)] + (b[d.mLAPF1] * d.vAPF1 >> 15);
@@ -338,15 +437,28 @@ void SasReverb::ProcessReverb(int16_t *output, const int16_t *input, size_t inpu
 		b[d.mRAPF2] = clamp_s16(Rout - (d.vAPF2*b[(d.mRAPF2 - d.dAPF2)] >> 15));
 		Rout = b[(d.mRAPF2 - d.dAPF2)] + (b[d.mRAPF2] * d.vAPF2 >> 15);
 		// ___Output to Mixer(Output volume multiplied with input from APF2)___________
-		output[i * 4 + 0] = clamp_s16((Lout * volLeft) >> 15);
-		output[i * 4 + 1] = clamp_s16((Rout * volRight) >> 15);
-		output[i * 4 + 2] = 0;
-		output[i * 4 + 3] = 0;
+		// Lout reaches about 17 bits and the volume 18, so this needs 64 bits.
+		if (filter) {
+			// Kept unclamped until after interpolation.
+			int32_t *wet = wet_ + (UPSAMPLE_HISTORY + i) * 2;
+			wet[0] = (int32_t)(((int64_t)Lout * volLeft) >> 15);
+			wet[1] = (int32_t)(((int64_t)Rout * volRight) >> 15);
+		} else {
+			// What the hardware does: every other frame at twice the level (its >> 11), the rest zero.
+			output[i * 4 + 0] = (int16_t)std::clamp(((int64_t)Lout * volLeft) >> 14, (int64_t)-32768, (int64_t)32767);
+			output[i * 4 + 1] = (int16_t)std::clamp(((int64_t)Rout * volRight) >> 14, (int64_t)-32768, (int64_t)32767);
+			output[i * 4 + 2] = 0;
+			output[i * 4 + 3] = 0;
+		}
 
 		b.Next();
 	}
 
 	// Save the state in the object.
 	pos_ = b.GetPosition();
+
+	if (filter) {
+		Upsample(output, wet_, (int)inputSize);
+	}
 }
 

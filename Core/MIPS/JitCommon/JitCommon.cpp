@@ -30,8 +30,9 @@
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 
+#include "Core/Core.h"
+#include "Core/MemMap.h"
 #include "Core/Util/DisArm64.h"
-#include "Core/Config.h"
 
 #include "Core/MIPS/IR/IRJit.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
@@ -40,31 +41,31 @@
 #include "Core/MIPS/MIPSTables.h"
 
 #if PPSSPP_ARCH(ARM)
-#include "../ARM/ArmJit.h"
+#include "../ARM/ArmIRJit.h"
 #elif PPSSPP_ARCH(ARM64)
-#include "../ARM64/Arm64Jit.h"
 #include "../ARM64/Arm64IRJit.h"
 #elif PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)
-#include "../x86/Jit.h"
 #include "../x86/X64IRJit.h"
 #elif PPSSPP_ARCH(RISCV64)
 #include "../RiscV/RiscVJit.h"
 #elif PPSSPP_ARCH(LOONGARCH64)
 #include "../LoongArch64/LoongArch64Jit.h"
-#else
-#include "../fake/FakeJit.h"
 #endif
 
 namespace MIPSComp {
-	JitInterface *jit;
+	JitCompileTimes g_jitCompileTimes;
 
 	void JitAt(MIPSState *mips) {
-		// TODO: We could probably check for a bad pc here, and fire an exception. Could spare us from some crashes.
-		// Although, we just tried to load from this address to check for a JIT block, and if we're here, that succeeded..
-		jit->Compile(mips->pc);
+		// The dispatcher's block shadow lookup folds the mirror bits (and more on 32-bit), so a bad pc can
+		// get here without faulting. The dispatchers check coreState after this returns.
+		if (!mips->space->IsValid4AlignedAddress(mips->pc)) {
+			Core_ExecException(mips->pc, mips->pc, ExecExceptionType::JUMP);
+			return;
+		}
+		mips->jit->Compile(mips->pc);
 	}
 
-	void DoDummyJitState(PointerWrap &p) {
+	void DoDummyJitState(PointerWrap &p, const MIPSState *mips) {
 		// This is here so the savestate matches between jit and non-jit.
 		auto s = p.Section("Jit", 1, 2);
 		if (!s)
@@ -72,7 +73,7 @@ namespace MIPSComp {
 
 		// This is startDefaultPrefix. Writing false made a JIT loading the state assume an uneaten
 		// prefix for the rest of the session.
-		bool dummy = currentMIPS->HasDefaultPrefix();
+		bool dummy = mips->HasDefaultPrefix();
 		Do(p, dummy);
 		if (s >= 2) {
 			dummy = true;
@@ -82,49 +83,37 @@ namespace MIPSComp {
 
 	BranchInfo::BranchInfo(u32 pc, MIPSOpcode o, MIPSOpcode delayO, bool al, bool l)
 		: compilerPC(pc), op(o), delaySlotOp(delayO), likely(l), andLink(al) {
-		delaySlotInfo = MIPSGetInfo(delaySlotOp).value;
-		delaySlotIsBranch = (delaySlotInfo & (IS_JUMP | IS_CONDBRANCH)) != 0;
 	}
 
-	u32 ResolveNotTakenTarget(const BranchInfo &branchInfo) {
-		u32 notTakenTarget = branchInfo.compilerPC + 8;
-		if ((branchInfo.delaySlotInfo & (IS_JUMP | IS_CONDBRANCH)) != 0) {
-			// If a branch has a j/jr/jal/jalr as a delay slot, that is run if the branch is not taken.
-			// TODO: Technically, in the likely case, we should somehow suppress andLink on this exit.
-			bool isJump = (branchInfo.delaySlotInfo & IS_JUMP) != 0;
-			// If the delay slot is a branch, likely skips it.
-			if (isJump || !branchInfo.likely)
-				notTakenTarget -= 4;
-
-			// For a branch (not a jump), it actually should try the delay slot and take its target potentially.
-			// This is similar to the VFPU case and has not been seen, so just report it.
-			if (!isJump && SignExtend16ToU32(branchInfo.delaySlotOp) != SignExtend16ToU32(branchInfo.op) - 1)
-				ERROR_LOG_REPORT(Log::JIT, "Branch in branch delay slot at %08x with different target", branchInfo.compilerPC);
-			if (isJump && branchInfo.likely && (branchInfo.delaySlotInfo & (OUT_RA | OUT_RD)) != 0)
-				ERROR_LOG_REPORT(Log::JIT, "Jump in likely branch delay slot with link at %08x", branchInfo.compilerPC);
-	}
-		return notTakenTarget;
-}
-
-	JitInterface *CreateNativeJit(MIPSState *mipsState, bool useIR) {
-#if PPSSPP_ARCH(ARM)
-		return new MIPSComp::ArmJit(mipsState);
-#elif PPSSPP_ARCH(ARM64)
-		if (useIR)
-			return new MIPSComp::Arm64IRJit(mipsState);
-		else
-			return new MIPSComp::Arm64Jit(mipsState);
-#elif PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)
-		if (useIR)
-			return new MIPSComp::X64IRJit(mipsState);
-		else
-			return new MIPSComp::Jit(mipsState);
-#elif PPSSPP_ARCH(RISCV64)
-		return new MIPSComp::RiscVJit(mipsState);
-#elif PPSSPP_ARCH(LOONGARCH64)
-		return new MIPSComp::LoongArch64Jit(mipsState);
+	bool NativeJitRunsMediaEngine() {
+#if PPSSPP_ARCH(ARM64) || PPSSPP_ARCH(AMD64)
+		return true;
 #else
-		return new MIPSComp::FakeJit(mipsState);
+		return false;
+#endif
+	}
+
+	JitInterface *CreateNativeJit(MIPSState *mipsState) {
+#if PPSSPP_ARCH(ARM)
+		IRNativeJit *jit = new MIPSComp::ArmIRJit(mipsState);
+#elif PPSSPP_ARCH(ARM64)
+		IRNativeJit *jit = new MIPSComp::Arm64IRJit(mipsState);
+#elif PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)
+		IRNativeJit *jit = new MIPSComp::X64IRJit(mipsState);
+#elif PPSSPP_ARCH(RISCV64)
+		IRNativeJit *jit = new MIPSComp::RiscVJit(mipsState);
+#elif PPSSPP_ARCH(LOONGARCH64)
+		IRNativeJit *jit = new MIPSComp::LoongArch64Jit(mipsState);
+#else
+		// No native JIT for this architecture.
+		return new MIPSComp::IRInterpreterJit(mipsState);
+#endif
+#if PPSSPP_ARCH(ARM) || PPSSPP_ARCH(ARM64) || PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(RISCV64) || PPSSPP_ARCH(LOONGARCH64)
+		if (jit->Failed()) {
+			delete jit;
+			return nullptr;
+		}
+		return jit;
 #endif
 	}
 
@@ -160,18 +149,18 @@ std::vector<std::string> DisassembleArm2(const u8 *data, int size) {
 		}
 		ArmDis((u32)(intptr_t)codePtr, inst, temp, sizeof(temp), false);
 		std::string buf = temp;
-		if (buf == "BKPT 1") {
+		if (buf == "BKPT #1") {
 			bkpt_count++;
 		} else {
 			if (bkpt_count) {
-				lines.push_back(StringFromFormat("BKPT 1 (x%d)", bkpt_count));
+				lines.push_back(StringFromFormat("BKPT #1 (x%d)", bkpt_count));
 				bkpt_count = 0;
 			}
 			lines.push_back(buf);
 		}
 	}
 	if (bkpt_count) {
-		lines.push_back(StringFromFormat("BKPT 1 (x%d)", bkpt_count));
+		lines.push_back(StringFromFormat("BKPT #1 (x%d)", bkpt_count));
 	}
 	return lines;
 }
@@ -186,9 +175,9 @@ std::string AddAddress(const std::string &buf, uint64_t addr) {
 #if PPSSPP_ARCH(ARM64) || defined(DISASM_ALL)
 
 static bool Arm64SymbolCallback(char *buffer, int bufsize, uint8_t *address) {
-	if (MIPSComp::jit) {
+	if (mipsr4k.jit) {
 		std::string name;
-		if (MIPSComp::jit->DescribeCodePtr(address, name)) {
+		if (mipsr4k.jit->DescribeCodePtr(address, name)) {
 			truncate_cpy(buffer, bufsize, name);
 			return true;
 		}
@@ -279,7 +268,7 @@ const char *ppsspp_resolver(struct ud*,
 	static char buf[128];
 	std::string str;
 
-	if (MIPSComp::jit && MIPSComp::jit->DescribeCodePtr((u8 *)(uintptr_t)addr, str)) {
+	if (mipsr4k.jit && mipsr4k.jit->DescribeCodePtr((u8 *)(uintptr_t)addr, str)) {
 		*offset = 0;
 		truncate_cpy(buf, sizeof(buf), str);
 		return buf;
@@ -287,7 +276,7 @@ const char *ppsspp_resolver(struct ud*,
 	return NULL;
 }
 
-std::vector<std::string> DisassembleX86(const u8 *data, int size) {
+std::vector<std::string> DisassembleX86(const u8 *data, int size, std::vector<int> *offsets) {
 	std::vector<std::string> lines;
 	ud_t ud_obj;
 	ud_init(&ud_obj);
@@ -300,25 +289,37 @@ std::vector<std::string> DisassembleX86(const u8 *data, int size) {
 	ud_set_input_buffer(&ud_obj, data, size);
 
 	int int3_count = 0;
+	int int3_offset = 0;
 	while (ud_disassemble(&ud_obj) != 0) {
+		const int offset = (int)(ud_insn_off(&ud_obj) - (uint64_t)(intptr_t)data);
 		const char *buf = ud_insn_asm(&ud_obj);
 		if (!buf) {
 			lines.push_back("[bad]");
+			if (offsets)
+				offsets->push_back(offset);
 			continue;
 		}
 		std::string str = buf;
 		if (str == "int3") {
+			if (int3_count == 0)
+				int3_offset = offset;
 			int3_count++;
 		} else {
 			if (int3_count) {
 				lines.push_back(StringFromFormat("int3 (x%d)", int3_count));
+				if (offsets)
+					offsets->push_back(int3_offset);
 				int3_count = 0;
 			}
 			lines.push_back(str);
+			if (offsets)
+				offsets->push_back(offset);
 		}
 	}
 	if (int3_count) {
 		lines.push_back(StringFromFormat("int3 (x%d)", int3_count));
+		if (offsets)
+			offsets->push_back(int3_offset);
 	}
 	return lines;
 }

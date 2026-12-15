@@ -123,18 +123,12 @@ void DrawEngineGLES::ApplyDrawState(int prim) {
 		return;
 	}
 
-	// Start profiling here to skip SetTexture which is already accounted for
-	PROFILE_THIS_SCOPE("applydrawstate");
-
 	uint64_t dirtyRequiresRecheck_ = 0;
 	bool useBufferedRendering = framebufferManager_->UseBufferedRendering();
 
 	if (gstate_c.IsDirty(DIRTY_BLEND_STATE)) {
 		if (gstate.isModeClear()) {
-			// Color Test
-			bool colorMask = gstate.isClearModeColorMask();
-			bool alphaMask = gstate.isClearModeAlphaMask();
-			renderManager->SetNoBlendAndMask((colorMask ? 7 : 0) | (alphaMask ? 8 : 0));
+			renderManager->SetNoBlendAndMask(ClearModeChannelMask());
 		} else {
 			pipelineState_.Convert(draw_->GetShaderLanguageDesc().bitwiseOps, gstate_c.Use(GPU_USE_SHADER_BLENDING));
 			GenericMaskState &maskState = pipelineState_.maskState;
@@ -150,13 +144,16 @@ void DrawEngineGLES::ApplyDrawState(int prim) {
 				// We copy the framebuffer here, as doing so will wipe any blend state if we do it later.
 				// fboTexNeedsBind_ won't be set if we can read directly from the target.
 				if (fboTexBindState == FBO_TEX_COPY_BIND_TEX) {
+					// A copy drawn with a shader binds its source to slot 0, which the draw's own texture is already in.
+					const GLRTextureBinding drawTexture = renderManager->GetTextureBinding(TEX_SLOT_PSP_TEXTURE);
 					// Note that this is positions, not UVs, that we need the copy from.
-					framebufferManager_->BindFramebufferAsColorTexture(1, framebufferManager_->GetCurrentRenderVFB(), BINDFBCOLOR_MAY_COPY | BINDFBCOLOR_UNCACHED, 0);
+					framebufferManager_->BindFramebufferAsColorTexture(1, framebufferManager_->GetCurrentRenderVFB(), ShaderReadBindFlags(), 0);
 					// If we are rendering at a higher resolution, linear is probably best for the dest color.
 					renderManager->SetTextureSampler(1, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_LINEAR, GL_LINEAR, 0.0f);
 					fboTexBound_ = true;
 
 					framebufferManager_->RebindFramebuffer("RebindFramebuffer - ApplyDrawState");
+					renderManager->RestoreTextureBinding(TEX_SLOT_PSP_TEXTURE, drawTexture);
 					// Must dirty blend state here so we re-copy next time.  Example: Lunar's spell effects.
 					dirtyRequiresRecheck_ |= DIRTY_BLEND_STATE;
 					gstate_c.Dirty(DIRTY_BLEND_STATE);
@@ -183,9 +180,8 @@ void DrawEngineGLES::ApplyDrawState(int prim) {
 					gstate_c.Dirty(DIRTY_SHADERBLEND);
 				}
 				if (blendState.useBlendColor) {
-					uint32_t color = blendState.blendColor;
 					float col[4];
-					Uint8x4ToFloat4(col, color);
+					blendState.blendColorToFloat4(col);
 					renderManager->SetBlendFactor(col);
 				}
 			}
@@ -245,7 +241,7 @@ void DrawEngineGLES::ApplyDrawState(int prim) {
 		} else {
 			// Depth Test
 			bool depthTestUsed = !IsDepthTestEffectivelyDisabled();
-			renderManager->SetDepth(depthTestUsed, gstate.isDepthWriteEnabled(), compareOps[gstate.getDepthTestFunction()]);
+			renderManager->SetDepth(depthTestUsed, gstate.isDepthWriteEnabled(), compareOps[DepthTestFunctionForDraw()]);
 			if (depthTestUsed)
 				UpdateEverUsedEqualDepth(gstate.getDepthTestFunction());
 

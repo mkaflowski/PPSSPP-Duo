@@ -34,7 +34,7 @@ void RotateRectToDisplayImpl(DisplayRect<T> &rect, T curRTWidth, T curRTHeight) 
 		T origX = rect.x;
 		T origY = rect.y;
 		T rth = curRTWidth;
-		rect.x = clamp_value(rth - rect.h - origY, T{}, curRTHeight);
+		rect.x = clamp_value(rth - rect.h - origY, T{}, curRTWidth);
 		rect.y = origX;
 		T temp = rect.w;
 		rect.w = rect.h;
@@ -46,7 +46,8 @@ void RotateRectToDisplayImpl(DisplayRect<T> &rect, T curRTWidth, T curRTHeight) 
 		T origY = rect.y;
 		T rtw = curRTHeight;
 		rect.x = origY;
-		rect.y = clamp_value(rtw - rect.w - origX, T{}, curRTWidth);
+		// y runs along the physical height. Clamping it to the width broke scissors on the left of the screen (#15773).
+		rect.y = clamp_value(rtw - rect.w - origX, T{}, curRTHeight);
 		T temp = rect.w;
 		rect.w = rect.h;
 		rect.h = temp;
@@ -95,6 +96,15 @@ bool DisplayProperties::Recalculate(int new_pixel_xres, int new_pixel_yres, floa
 
 	int new_dp_xres = (int)(pixel_xres * dpi_scale_x);
 	int new_dp_yres = (int)(pixel_yres * dpi_scale_y);
+	// The UI projection stretches the whole dp resolution across the screen, so the truncation
+	// above changes the actual scale slightly. Match it, or snapping to pixels (and the scissor)
+	// ends up as much as a pixel off towards the right and bottom.
+	if (new_dp_xres > 0 && new_dp_yres > 0) {
+		dpi_scale_x = (float)new_dp_xres / (float)pixel_xres;
+		dpi_scale_y = (float)new_dp_yres / (float)pixel_yres;
+		pixel_in_dps_x = 1.0f / dpi_scale_x;
+		pixel_in_dps_y = 1.0f / dpi_scale_y;
+	}
 	if (new_dp_xres != dp_xres || new_dp_yres != dp_yres || px_changed) {
 		dp_xres = new_dp_xres;
 		dp_yres = new_dp_yres;
@@ -119,7 +129,7 @@ void DisplayProperties::Print() {
 }
 
 // Y-flip compensation is done elsewhere now.
-Lin::Matrix4x4 ComputeOrthoMatrix(float xres, float yres, CoordConvention coordConvention) {
+Lin::Matrix4x4 ComputeOrthoMatrix(float xres, float yres, CoordConvention coordConvention, bool rotateToDisplay) {
 	using namespace Lin;
 	Matrix4x4 ortho;
 	switch (coordConvention) {
@@ -133,7 +143,7 @@ Lin::Matrix4x4 ComputeOrthoMatrix(float xres, float yres, CoordConvention coordC
 		break;
 	}
 	// Compensate for rotated display if needed.
-	if (g_display.rotation != DisplayRotation::ROTATE_0) {
+	if (rotateToDisplay && g_display.rotation != DisplayRotation::ROTATE_0) {
 		ortho = ortho * g_display.rot_matrix;
 	}
 	return ortho;

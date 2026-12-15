@@ -1,3 +1,6 @@
+#include "ppsspp_config.h"
+
+#include <atomic>
 #include <thread>
 #include <vector>
 #include <cstdio>
@@ -46,20 +49,20 @@ bool TestParallelLoop(ThreadManager *threadMan) {
 	printf("tester thread ID: %d\n", GetCurrentThreadIdForDebug());
 
 	printf("waitable test\n");
-	WaitableCounter *waitable = ParallelRangeLoopWaitable(threadMan, rangeFunc, 0, 7, 1, TaskPriority::HIGH);
+	WaitableCounter *waitable = ParallelRangeLoopWaitable(threadMan, rangeFunc, 0, 7, 1, 0, TaskPriority::HIGH);
 	// Can do stuff here if we like.
 	waitable->WaitAndRelease();
 	// Now it's done.
 
 	// Try a loop with stragglers.
 	printf("blocking test #1 [0-65)\n");
-	ParallelRangeLoop(threadMan, rangeFunc, 0, 65, 1);
+	ParallelRangeLoop(threadMan, rangeFunc, 0, 65, 1, 0);
 	// Try a loop with a relatively large minimum size.
 	printf("blocking test #2 [0-100)\n");
-	ParallelRangeLoop(threadMan, rangeFunc, 0, 100, 40);
+	ParallelRangeLoop(threadMan, rangeFunc, 0, 100, 40, 0);
 	// Try a loop with minimum size larger than range.
 	printf("waitable test [10-30)\n");
-	WaitableCounter *waitable2 = ParallelRangeLoopWaitable(threadMan, rangeFunc, 10, 30, 40, TaskPriority::LOW);
+	WaitableCounter *waitable2 = ParallelRangeLoopWaitable(threadMan, rangeFunc, 10, 30, 40, 0, TaskPriority::LOW);
 	waitable2->WaitAndRelease();
 	return true;
 }
@@ -124,7 +127,57 @@ bool TestMultithreadedScheduling() {
 	return true;
 }
 
+// Stands in for an IO task stuck in a slow system call. On Android it outlives the manager, as one can at shutdown.
+class SlowIOTask : public Task {
+public:
+	SlowIOTask(std::atomic<bool> *started, std::atomic<bool> *done) : started_(started), done_(done) {}
+	TaskType Type() const override { return TaskType::IO_BLOCKING; }
+	TaskPriority Priority() const override { return TaskPriority::NORMAL; }
+	void Run() override {
+		*started_ = true;
+		sleep_ms(2500, "test-slow-io");
+		*done_ = true;
+	}
+private:
+	std::atomic<bool> *started_;
+	std::atomic<bool> *done_;
+};
+
+static bool TestTeardownWithStuckTask() {
+	static std::atomic<bool> started{ false };
+	static std::atomic<bool> done{ false };
+	ThreadManager *manager = new ThreadManager();
+	manager->Init(1, 1);
+	manager->EnqueueTask(new SlowIOTask(&started, &done));
+	while (!started) {
+		sleep_ms(1, "test-teardown");
+	}
+	const double start = time_now_d();
+	manager->Teardown();
+	const double elapsed = time_now_d() - start;
+	delete manager;
+	printf("Teardown with a stuck task took %0.2f s\n", elapsed);
+#if PPSSPP_PLATFORM(ANDROID)
+	// Only Android gives up on it.
+	EXPECT_TRUE(elapsed < 2.4);
+	EXPECT_FALSE(done.load());
+#else
+	EXPECT_TRUE(done.load());
+#endif
+	// The thread it left behind finishes the task, and exits.
+	const double waitStart = time_now_d();
+	while (!done && time_now_d() - waitStart < 5.0) {
+		sleep_ms(50, "test-teardown");
+	}
+	EXPECT_TRUE(done.load());
+	return true;
+}
+
 bool TestThreadManager() {
+	if (!TestTeardownWithStuckTask()) {
+		return false;
+	}
+
 	ThreadManager manager;
 	manager.Init(8, 1);
 
@@ -143,6 +196,12 @@ bool TestThreadManager() {
 	}
 
 	delete object;
+
+	Promise<ResultObject *> *dedicated(Promise<ResultObject *>::Spawn(&manager, &ResultProducer, TaskType::DEDICATED_THREAD));
+	result = dedicated->BlockUntilReady();
+	EXPECT_TRUE(result && result->ok);
+	delete result;
+	delete dedicated;
 
 	if (!TestMailbox()) {
 		return false;

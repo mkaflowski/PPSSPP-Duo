@@ -59,7 +59,7 @@ private:
 class LogConfigScreen : public UITwoPaneBaseDialogScreen {
 public:
 	LogConfigScreen() : UITwoPaneBaseDialogScreen(Path(), TwoPaneFlags::ContentsCanScroll | TwoPaneFlags::SettingsInContextMenu) {}
-	void CreateSettingsViews(UI::ViewGroup *parent) override;
+	void CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) override;
 	void CreateContentViews(UI::ViewGroup *parent) override;
 
 	const char *tag() const override { return "LogConfig"; }
@@ -74,14 +74,17 @@ private:
 	void OnLogLevelChange(UI::EventParams &e);
 };
 
-class LogViewScreen : public UIBaseDialogScreen {
+class LogViewScreen : public UISimpleBaseDialogScreen {
 public:
-	void CreateViews() override;
+	LogViewScreen() : UISimpleBaseDialogScreen(Path(), SimpleDialogFlags::Default) {}
+	void CreateDialogViews(UI::ViewGroup *parent) override;
 	void update() override;
+	bool ReserveHiddenNavBar() const override { return true; }
 
 	const char *tag() const override { return "Log"; }
 
 private:
+	std::string_view GetTitle() const override;
 	void UpdateLog();
 
 	UI::LinearLayout *vert_ = nullptr;
@@ -148,15 +151,17 @@ public:
 	const char *tag() const override { return "FrameDumpTest"; }
 
 private:
-	bool ShowSearchControls() const override { return false; }
 
 	std::vector<std::string> files_;
 	std::shared_ptr<http::Request> listing_;
+	bool listingHandled_ = false;
 	std::shared_ptr<http::Request> dumpDownload_;
 };
 
 class TouchTestScreen : public UIBaseDialogScreen {
 public:
+	// Shows touches where they are on the screen.
+	bool LimitContentArea() const override { return false; }
 	TouchTestScreen(const Path &gamePath) : UIBaseDialogScreen(gamePath) {
 		for (int i = 0; i < MAX_TOUCH_POINTS; i++) {
 			touches_[i].id = -1;
@@ -195,11 +200,23 @@ protected:
 	void CreateViews() override;
 	void UpdateLogView();
 
-	void OnImmersiveModeChange(UI::EventParams &e);
 	void OnRenderingBackend(UI::EventParams &e);
-	void OnRecreateActivity(UI::EventParams &e);
+};
+
+// Ramps, steps, hue wheels and a gamma check, to compare how outputs (window, VR headset, backends)
+// show the same values.
+class ColorTestScreen : public UIBaseDialogScreen {
+public:
+	bool LimitContentArea() const override { return false; }
+	void CreateViews() override;
+	bool ReserveHiddenNavBar() const override { return true; }
+	const char *tag() const override { return "ColorTest"; }
 };
 
 void DrawProfile(UIContext &ui);
 
 void AddOverlayList(UI::ViewGroup *items, ScreenManager *screenManager);
+
+// Tells the user where the dump went. With openNow, shows it in its folder (or shares it, where
+// folders can't be shown) right away, otherwise when the message is clicked. Callable from any thread.
+void OnFrameDumpCreated(const Path &dumpPath, bool openNow);

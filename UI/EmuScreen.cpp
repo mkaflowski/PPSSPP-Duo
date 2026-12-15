@@ -61,6 +61,7 @@ using namespace std::placeholders;
 #include "Core/Reporting.h"
 #include "Core/Util/PathUtil.h"
 #include "Core/System.h"
+#include "GPU/Common/FramebufferManagerCommon.h"
 #include "GPU/Common/PresentationCommon.h"
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
@@ -85,8 +86,11 @@ using namespace std::placeholders;
 #include "UI/MainScreen.h"
 #include "UI/Background.h"
 #include "UI/EmuScreen.h"
+#include "UI/ImposeHome.h"
+#include "UI/GameBootAnimation.h"
 #include "UI/DevScreens.h"
 #include "UI/GameInfoCache.h"
+#include "Core/Util/DarwinFileSystemServices.h"
 #include "UI/BaseScreens.h"
 #include "UI/ControlMappingScreen.h"
 #include "UI/DisplayLayoutScreen.h"
@@ -105,7 +109,29 @@ using namespace std::placeholders;
 static AVIDump avi;
 #endif
 
-extern bool g_TakeScreenshot;
+class FadingChatButton : public UI::ChoiceWithValueDisplay {
+public:
+	using UI::ChoiceWithValueDisplay::ChoiceWithValueDisplay;
+
+	void Draw(UIContext &dc) override {
+		float opacity = g_Config.bShowTouchControls ? GamepadGetOpacity() : 1.0f;
+		dc.Draw()->PushAlpha(opacity);
+		UI::ChoiceWithValueDisplay::Draw(dc);
+		dc.Draw()->PopAlpha();
+	}
+};
+
+// Touch only: a controller's input is the game's, even while it's shown on a TV. Outlined, since the item
+// background doesn't show on the black screen it's on.
+class TouchOnlyButton : public UI::Button {
+public:
+	using UI::Button::Button;
+	bool CanBeFocused() const override { return false; }
+	void Draw(UIContext &dc) override {
+		UI::Button::Draw(dc);
+		dc.Draw()->DrawRoundRect(bounds_, dc.GetTheme().choiceRoundRadius * 0.5f, 0xFF808080, RoundRectStyle::OutlineThin, roundCorners_);
+	}
+};
 
 // Handles control rotation due to internal screen rotation.
 void EmuScreen::UpdatePSPButtons(uint32_t bitsToSet, uint32_t bitsToClear) {
@@ -150,8 +176,8 @@ void EmuScreen::SetPSPAnalog(int iInternalScreenRotation, int stick, float x, fl
 	__CtrlSetAnalogXY(stick, x, y);
 }
 
-EmuScreen::EmuScreen(const Path &filename)
-	: gamePath_(filename) {
+EmuScreen::EmuScreen(const Path &filename, const Path &mountIso, std::optional<bool> umdAutoboot)
+	: gamePath_(filename), mountIso_(mountIso), umdAutoboot_(umdAutoboot), imposeHome_(std::make_unique<ImposeHomeScreen>()) {
 	saveStateSlot_ = SaveState::GetCurrentSlot();
 	g_controlMapper.AddListener(this);
 
@@ -219,6 +245,10 @@ void EmuScreen::ProcessGameBoot(const Path &filename) {
 	}
 
 	if (readyToFinishBoot_) {
+		if (gameBoot_ && gameBoot_->IsPlaying()) {
+			// The game waits for the PSP's intro to finish, as on a PSP.
+			return;
+		}
 		// Finish booting.
 		bootComplete();
 		readyToFinishBoot_ = false;
@@ -253,16 +283,50 @@ void EmuScreen::ProcessGameBoot(const Path &filename) {
 
 		if (PSP_CoreParameter().startBreak) {
 			coreState = CORE_STEPPING_CPU;
+			// Gives the debugger's cpu.stepping a reason, and makes it one even after a reset.
+			Core_ReportBreakWithoutRunning(BreakReason::BreakOnBoot, currentMIPS ? currentMIPS->pc : 0);
 			System_Notify(SystemNotification::DEBUG_MODE_CHANGE);
 		} else {
 			coreState = CORE_RUNNING_CPU;
 		}
+		// A reset boots with the same parameters, and a game.reset with break=true only means that one.
+		PSP_CoreParameter().startBreak = !g_Config.bAutoRun;
 
 		Achievements::Initialize();
 
 		readyToFinishBoot_ = true;
 		return;
 	case BootState::Off:
+#ifdef DARWIN_CLOUD_DOWNLOADS
+	{
+		// The loader would block until it's downloaded, without a word.
+		std::string error;
+		const CloudFileState cloudState = waitedForCloudDownload_ ? DarwinCloudDownloadState(gamePath_, &error) : DarwinStartCloudDownload(gamePath_, &error);
+		switch (cloudState) {
+		case CloudFileState::Downloading:
+			waitedForCloudDownload_ = true;
+			return;
+		case CloudFileState::Busy:
+		case CloudFileState::Failed:
+			waitedForCloudDownload_ = false;
+			bootPending_ = false;
+			errorMessage_ = error;
+			return;
+		case CloudFileState::Cancelled:
+			waitedForCloudDownload_ = false;
+			bootPending_ = false;
+			screenManager()->switchScreen(new MainScreen());
+			return;
+		case CloudFileState::Local:
+			if (waitedForCloudDownload_) {
+				waitedForCloudDownload_ = false;
+				g_gameInfoCache->Forget(gamePath_);
+			}
+			DropCloudLaunch();
+			break;
+		}
+	}
+#endif
 		// Gotta start the boot process! Continue below.
 		break;
 	}
@@ -272,10 +336,31 @@ void EmuScreen::ProcessGameBoot(const Path &filename) {
 		g_OSD.Show(OSDType::MESSAGE_WARNING, "Shader cache is disabled (developer)");
 	}
 
+	if (!g_Config.bHardwareTransform) {
+		// Only developers should ever see this.
+		g_OSD.Show(OSDType::MESSAGE_WARNING, "Hardware transform is disabled (developer)");
+	}
+
+	if (!g_Config.bFastMemory) {
+		// Only developers should ever see this.
+		g_OSD.Show(OSDType::MESSAGE_WARNING, "Fast memory is disabled (developer)");
+	}
+
 	if (g_Config.bTiltInputEnabled && g_Config.iTiltInputType != 0 && System_GetPropertyBool(SYSPROP_HAS_ACCELEROMETER)) {
 		auto co = GetI18NCategory(I18NCat::CONTROLS);
 		auto di = GetI18NCategory(I18NCat::DIALOG);
 		g_OSD.Show(OSDType::MESSAGE_INFO, ApplySafeSubstitutions("%1: %2", co->T("Tilt control"), di->T("Enabled")), "", "I_CONTROLLER", 2.5f, "tilt");
+	}
+
+	// The PSP's game start intro, while the game boots: for games not started from the XMB (which
+	// plays it itself), not the XMB itself, and not on a reset.
+	if (g_Config.bGameBootAnimation && !bootIsReset_ && !launchedFromVSH_ && vshmainArgs_.empty() &&
+		!equalsNoCase(filename.GetFilename(), "vshmain.prx") && filename.GetFileExtension() != ".ppdmp" &&
+		filename.GetFileExtension() != ".ppst" && GameBootAnimation::Available()) {
+		if (!gameBoot_) {
+			gameBoot_ = std::make_unique<GameBootAnimation>();
+		}
+		gameBoot_->Start();
 	}
 
 	currentMIPS = &mipsr4k;
@@ -288,26 +373,39 @@ void EmuScreen::ProcessGameBoot(const Path &filename) {
 	case GPUBackend::DIRECT3D11:
 		coreParam.gpuCore = GPUCORE_DIRECTX11;
 		break;
-#if !PPSSPP_PLATFORM(UWP)
-#if PPSSPP_API(ANY_GL)
 	case GPUBackend::OPENGL:
 		coreParam.gpuCore = GPUCORE_GLES;
 		break;
-#endif
+#if !PPSSPP_PLATFORM(UWP)
 	case GPUBackend::VULKAN:
 		coreParam.gpuCore = GPUCORE_VULKAN;
 		break;
 #endif
+	case GPUBackend::METAL:
+		coreParam.gpuCore = GPUCORE_METAL;
+		break;
 	}
 
 	// Preserve the existing graphics context.
 	coreParam.graphicsContext = PSP_CoreParameter().graphicsContext;
 	coreParam.enableSound = g_Config.bEnableSound;
 	coreParam.fileToStart = filename;
-	coreParam.mountIso.clear();
+	coreParam.mountIso = mountIso_;
+	coreParam.umdAutoboot = umdAutoboot_;
+	coreParam.launchedFromVSH = launchedFromVSH_;
+	coreParam.vshmainArgs = vshmainArgs_;
 	coreParam.mountRoot = g_Config.mountRoot;
 	coreParam.startBreak = !g_Config.bAutoRun;
+	coreParam.updateRecent = !g_emuScreenAutomation.noRecent;
 	coreParam.headLess = false;
+#ifdef _DEBUG
+	if (filename.GetFileExtension() == ".ppst") {
+		// Runs without the game, for debugging graphics in games we don't have. See docs/debugging.md.
+		coreParam.bootFromState = true;
+		// Release builds can't boot it, and share the list.
+		coreParam.updateRecent = false;
+	}
+#endif
 
 	if (g_Config.iInternalResolution == 0) {
 		coreParam.renderWidth = g_display.pixel_xres;
@@ -375,9 +473,19 @@ void EmuScreen::bootComplete() {
 	System_Notify(SystemNotification::DISASSEMBLY);
 
 	NOTICE_LOG(Log::Boot, "Booted %s...", PSP_CoreParameter().fileToStart.c_str());
-	if (!Achievements::HardcoreModeActive() && !bootIsReset_) {
+	bool stateLoadStarted = false;
+	if (PSP_CoreParameter().bootFromState) {
+		// On a reset too, there's nothing else to run.
+		stateLoadStarted = SaveState::Load(PSP_CoreParameter().fileToStart, -1, [this](SaveState::Status status, std::string_view message, std::string_view metadata) {
+			SetAutomationReady();
+			ShowMessageAfterSaveStateAction(status, message, metadata);
+		});
+	} else if (!Achievements::HardcoreModeActive() && !bootIsReset_) {
 		// Don't auto-load savestates in hardcore mode.
-		AutoLoadSaveState();
+		stateLoadStarted = AutoLoadSaveState();
+	}
+	if (!stateLoadStarted) {
+		SetAutomationReady();
 	}
 
 #ifndef MOBILE_DEVICE
@@ -441,13 +549,8 @@ EmuScreen::~EmuScreen() {
 	g_Config.TimeTracker().Stop(gameID);
 
 	if (bootPending_) {
-		// We probably quit during boot, got blocked in lostdevice, and then didn't end up in update again to call PSP_InitUpdate.
-		// So we need to finish and join the boot thread before we can exit.
-		_dbg_assert_(PollBootState() != BootState::Booting);
-		// Make sure we join the boot thread, by calling PSP_InitUpdate.
-		std::string error_string = "(unknown error)";
-		PSP_InitUpdate(&error_string);
-		ERROR_LOG(Log::G3D, "Quit during boot, not good. %s", error_string.c_str());
+		// We quit during boot (maybe from the background). PSP_Shutdown below waits for the loader thread.
+		ERROR_LOG(Log::G3D, "Quit during boot");
 		bootPending_ = false;
 	}
 
@@ -503,8 +606,10 @@ void EmuScreen::dialogFinished(const Screen *dialog, DialogResult result) {
 	// TODO: improve the way with which we got commands from PauseMenu.
 	// DR_CANCEL/DR_BACK means clicked on "continue", DR_OK means clicked on "back to menu",
 	// DR_YES means a message sent to PauseMenu by System_PostUIMessage.
-	if ((result == DR_OK || quit_) && !bootPending_) {
-		screenManager()->switchScreen(new MainScreen());
+	// Other popups shown over the game finish with DR_OK too, which says nothing about leaving.
+	const bool pauseExit = tag == "GamePause" && result == DR_OK;
+	if ((pauseExit || quit_) && !bootPending_) {
+		leaveGame();
 		quit_ = false;
 	} else {
 		RecreateViews();
@@ -514,7 +619,7 @@ void EmuScreen::dialogFinished(const Screen *dialog, DialogResult result) {
 }
 
 void EmuScreen::focusChanged(ScreenFocusChange focusChange) {
-	Screen::focusChanged(focusChange);
+	UIScreen::focusChanged(focusChange);
 
 	std::string gameID = g_paramSFO.GetValueString("DISC_ID");
 	if (gameID.empty()) {
@@ -536,6 +641,11 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 	// This happens on the main thread.
 	if (message == UIMessage::REQUEST_GAME_PAUSE && screenManager()->topScreen() == this) {
 		screenManager()->push(new GamePauseScreen(gamePath_, bootPending_));
+	} else if (message == UIMessage::REQUEST_GAME_STOP && value && !strcmp(value, "confirm")) {
+		// From a menu or shortcut (like Ctrl+W): ask the way the pause screen's Exit does.
+		if (!bootPending_) {
+			ConfirmAndStopGame(screenManager());
+		}
 	} else if (message == UIMessage::REQUEST_GAME_STOP) {
 		// We will push MainScreen in update().
 		if (bootPending_) {
@@ -551,7 +661,12 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 			INFO_LOG(Log::Loader, "REQUEST_GAME_STOP: running exit callback before shutdown.");
 		} else {
 			// No callback (or already in flight, or core not running) - the destructor will take care of shutting down.
-			screenManager()->switchScreen(new MainScreen());
+			leaveGame();
+		}
+	} else if (message == UIMessage::REQUEST_GAME_RESET && value && !strcmp(value, "confirm")) {
+		// From a menu or shortcut (like Ctrl+B on Windows): ask the way the pause screen does.
+		if (!bootPending_) {
+			ConfirmAndResetGame(screenManager());
 		}
 	} else if (message == UIMessage::REQUEST_GAME_RESET) {
 		if (bootPending_) {
@@ -576,7 +691,8 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 	} else if (message == UIMessage::REQUEST_GAME_BOOT) {
 		INFO_LOG(Log::Loader, "EmuScreen received REQUEST_GAME_BOOT: %s", value);
 
-		if (bootPending_) {
+		// Waiting for iCloud to download a game hasn't started anything, so another game can replace it.
+		if (bootPending_ && !waitedForCloudDownload_) {
 			ERROR_LOG(Log::Loader, "Can't boot a new game during a pending boot");
 			return;
 		}
@@ -589,7 +705,8 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 		// TODO: Create a path first and
 		Path newGamePath(value);
 
-		if (newGamePath.GetFileExtension() == ".ppst") {
+		// When running from a state without its game, another state is likely from another game, so boot that one.
+		if (newGamePath.GetFileExtension() == ".ppst" && !PSP_CoreParameter().bootFromState) {
 			// TODO: Should verify that it's for the correct game....
 			INFO_LOG(Log::Loader, "New game is a save state - just load it.");
 			SaveState::Load(newGamePath, -1, [](SaveState::Status status, std::string_view message, std::string_view metadata) {
@@ -598,7 +715,10 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 			});
 		} else {
 			Achievements::UnloadGame();
-			PSP_Shutdown(true);
+			if (PSP_GetBootState() != BootState::Off) {
+				PSP_Shutdown(true);
+			}
+			waitedForCloudDownload_ = false;
 
 			// OK, now pop any open settings screens and stuff that are running above us.
 			// Otherwise, we can get strange results with game-specific settings.
@@ -607,6 +727,10 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 			bootPending_ = true;
 			bootIsReset_ = false;
 			gamePath_ = newGamePath;
+			mountIso_.clear();
+			umdAutoboot_.reset();
+			launchedFromVSH_.reset();
+			vshmainArgs_.clear();
 		}
 	} else if (message == UIMessage::CONFIG_LOADED) {
 		// In case we need to position touch controls differently.
@@ -638,14 +762,15 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 		}
 	} else if (message == UIMessage::SHOW_CHAT_SCREEN) {
 		if (g_Config.bEnableNetworkChat && !g_Config.bShowImDebugger) {
-			if (!chatButton_)
+			// The chat menu is there whenever chat is enabled, also with the button set to None.
+			if (!chatMenu_)
 				RecreateViews();
 
 			if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_DESKTOP) {
 				// temporary workaround for hotkey its freeze the ui when open chat screen using hotkey and native keyboard is enable
 				if (g_Config.bBypassOSKWithKeyboard) {
 					// TODO: Make translatable.
-					g_OSD.Show(OSDType::MESSAGE_INFO, "Disable \"Use system native keyboard\" to use chat hotkey", 2.0f);
+					g_OSD.Show(OSDType::MESSAGE_INFO, "Disable \"Use system native keyboard\" to use chat hotkey", 2.0f, "chatHotKey");
 				} else {
 					OpenChat(true);
 				}
@@ -653,19 +778,16 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 				OpenChat(false);
 			}
 		} else if (!g_Config.bEnableNetworkChat) {
-			if (chatButton_) {
+			if (chatMenu_) {
 				RecreateViews();
 			}
 		}
 	} else if (message == UIMessage::APP_RESUMED && screenManager()->topScreen() == this) {
 		if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_TV) {
-			if (!KeyMap::IsKeyMapped(DEVICE_ID_PAD_0, VIRTKEY_PAUSE) || !KeyMap::IsKeyMapped(DEVICE_ID_PAD_1, VIRTKEY_PAUSE)) {
-				// If it's a TV (so no built-in back button), and there's no back button mapped to a pad,
-				// use this as the fallback way to get into the menu.
-				// Don't do it on the first resume though, in case we launch directly into emuscreen, like from a frontend - see #18926
-				if (!equals(value, "first")) {
-					screenManager()->push(new GamePauseScreen(gamePath_, bootPending_));
-				}
+			// A TV has no built-in back button, so this is the fallback way to get into the menu.
+			// Don't do it on the first resume though, in case we launch directly into emuscreen, like from a frontend - see #18926
+			if (!equals(value, "first")) {
+				screenManager()->push(new GamePauseScreen(gamePath_, bootPending_));
 			}
 		}
 	} else if (message == UIMessage::REQUEST_PLAY_SOUND) {
@@ -684,14 +806,14 @@ void EmuScreen::sendMessage(UIMessage message, const char *value) {
 
 // TODO: We should replace the "fpsLimit" system with a speed factor.
 static void ShowFpsLimitNotice() {
-	int fpsLimit = 60;
+	int percent = 100;
 
 	switch (PSP_CoreParameter().fpsLimit) {
 	case FPSLimit::CUSTOM1:
-		fpsLimit = g_Config.iFpsLimit1;
+		percent = g_Config.iAltSpeedPercent1;
 		break;
 	case FPSLimit::CUSTOM2:
-		fpsLimit = g_Config.iFpsLimit2;
+		percent = g_Config.iAltSpeedPercent2;
 		break;
 	default:
 		break;
@@ -700,7 +822,7 @@ static void ShowFpsLimitNotice() {
 	// Now display it.
 
 	char temp[51];
-	snprintf(temp, sizeof(temp), "%d%%", (int)((float)fpsLimit / 60.0f * 100.0f));
+	snprintf(temp, sizeof(temp), "%d%%", percent);
 	g_OSD.Show(OSDType::STATUS_ICON, temp, "", "I_FAST_FORWARD", 1.5f, "altspeed");
 	g_OSD.SetFlags("altspeed", OSDMessageFlags::Transparent);
 }
@@ -746,6 +868,18 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 		}
 		break;
 
+	case VIRTKEY_CREATE_FRAME_DUMP:
+		if (down) {
+			if (!gpu) {
+				return;
+			}
+			// Not opened right away, which would interrupt the game.
+			gpu->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
+				OnFrameDumpCreated(dumpPath, false);
+			});
+		}
+		break;
+
 	case VIRTKEY_TOGGLE_TILT:
 		if (down) {
 			g_Config.bTiltInputEnabled = !g_Config.bTiltInputEnabled;
@@ -753,7 +887,10 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 				// Reset whatever got tilted.
 				switch (g_Config.iTiltInputType) {
 				case TILT_ANALOG:
-					__CtrlSetAnalogXY(0, 0, 0);
+					__CtrlSetAnalogXY(CTRL_STICK_LEFT, 0, 0);
+					break;
+				case TILT_ANALOG_RIGHT:
+					__CtrlSetAnalogXY(CTRL_STICK_RIGHT, 0, 0);
 					break;
 				case TILT_ACTION_BUTTON:
 					__CtrlUpdateButtons(0, CTRL_CROSS | CTRL_CIRCLE | CTRL_SQUARE | CTRL_TRIANGLE);
@@ -773,6 +910,8 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 			if (g_Config.bEnableNetworkChat && !g_Config.bShowImDebugger) {
 				UI::EventParams e{};
 				g_controlMapper.ForceReleaseVKey(VIRTKEY_OPENCHAT);
+				// The key press that opens the chat also arrives as a character, right after.
+				ignoreCharsUntil_ = time_now_d() + 0.2;
 				OpenChat(true);
 			}
 		}
@@ -828,27 +967,28 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 		}
 		break;
 
+	// These change the layout the game is shown with, which on a TV isn't the device orientation's.
 	case VIRTKEY_SCREEN_ROTATION_VERTICAL:
 		if (down) {
-			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GetDeviceOrientation());
+			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GameLayoutOrientation());
 			config.iInternalScreenRotation = ROTATION_LOCKED_VERTICAL;
 		}
 		break;
 	case VIRTKEY_SCREEN_ROTATION_VERTICAL180:
 		if (down) {
-			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GetDeviceOrientation());
+			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GameLayoutOrientation());
 			config.iInternalScreenRotation = ROTATION_LOCKED_VERTICAL180;
 		}
 		break;
 	case VIRTKEY_SCREEN_ROTATION_HORIZONTAL:
 		if (down) {
-			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GetDeviceOrientation());
+			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GameLayoutOrientation());
 			config.iInternalScreenRotation = ROTATION_LOCKED_HORIZONTAL;
 		}
 		break;
 	case VIRTKEY_SCREEN_ROTATION_HORIZONTAL180:
 		if (down) {
-			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GetDeviceOrientation());
+			DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(GameLayoutOrientation());
 			config.iInternalScreenRotation = ROTATION_LOCKED_HORIZONTAL180;
 		}
 		break;
@@ -860,6 +1000,9 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 				auto n = GetI18NCategory(I18NCat::NETWORKING);
 				auto di = GetI18NCategory(I18NCat::DIALOG);
 				g_Config.bEnableWlan = !g_Config.bEnableWlan;
+				if (g_Config.bEnableWlan) {
+					System_RequestLocalNetworkPermission();
+				}
 				// Try to avoid adding more strings so we piece together a message from existing ones.
 				g_OSD.Show(OSDType::MESSAGE_INFO, StringFromFormat(
 					"%s: %s", n->T_cstr("Enable networking"), g_Config.bEnableWlan ? di->T_cstr("Enabled") : di->T_cstr("Disabled")), 2.0, "toggle_wlan");
@@ -867,13 +1010,7 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 		}
 		break;
 
-	case VIRTKEY_TOGGLE_FULLSCREEN:
-		if (down) {
-			// TODO: Limit to platforms that can support fullscreen.
-			g_Config.bFullScreen = !g_Config.bFullScreen;
-			System_ApplyFullscreenState();
-		}
-		break;
+	// VIRTKEY_TOGGLE_FULLSCREEN is handled by GlobalListener in NativeApp.cpp, so it also works in the menus.
 
 	case VIRTKEY_TOGGLE_TOUCH_CONTROLS:
 		if (down) {
@@ -899,7 +1036,7 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 				if (SaveState::CanRewind()) {
 					SaveState::Rewind(&ShowMessageAfterSaveStateAction);
 				} else {
-					g_OSD.Show(OSDType::MESSAGE_WARNING, sc->T("norewind", "No rewind save states available"), 2.0);
+					g_OSD.Show(OSDType::MESSAGE_WARNING, sc->T("norewind", "No rewind save states available"), 2.0, "norewind");
 				}
 			}
 		}
@@ -958,9 +1095,9 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 		if (down) {
 			if (!NetworkWarnUserIfOnlineAndCantSpeed()) {
 				// Cycle through enabled speeds.
-				if (PSP_CoreParameter().fpsLimit == FPSLimit::NORMAL && g_Config.iFpsLimit1 >= 0) {
+				if (PSP_CoreParameter().fpsLimit == FPSLimit::NORMAL && g_Config.iAltSpeedPercent1 >= 0) {
 					PSP_CoreParameter().fpsLimit = FPSLimit::CUSTOM1;
-				} else if (PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM1 && g_Config.iFpsLimit2 >= 0) {
+				} else if (PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM1 && g_Config.iAltSpeedPercent2 >= 0) {
 					PSP_CoreParameter().fpsLimit = FPSLimit::CUSTOM2;
 				} else if (PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM1 || PSP_CoreParameter().fpsLimit == FPSLimit::CUSTOM2) {
 					PSP_CoreParameter().fpsLimit = FPSLimit::NORMAL;
@@ -973,7 +1110,8 @@ void EmuScreen::ProcessVKey(VirtKey virtKey, bool down) {
 
 	case VIRTKEY_RESET_EMULATION:
 		if (down) {
-			System_PostUIMessage(UIMessage::REQUEST_GAME_RESET);
+			// Asks first, like the menus' Reset.
+			System_PostUIMessage(UIMessage::REQUEST_GAME_RESET, "confirm");
 		}
 		break;
 
@@ -1109,7 +1247,7 @@ void EmuScreen::OnVKeyAnalog(VirtKey virtualKeyCode, float value) {
 	if (limitMode != FPSLimit::NORMAL && limitMode != FPSLimit::ANALOG)
 		return;
 	// Don't even try if the limit is invalid.
-	if (g_Config.iAnalogFpsLimit <= 0)
+	if (g_Config.iAnalogAltSpeedPercent <= 0)
 		return;
 
 	// Apply a small deadzone (against the resting position.)
@@ -1117,7 +1255,7 @@ void EmuScreen::OnVKeyAnalog(VirtKey virtualKeyCode, float value) {
 
 	// If target is above 60, value is how much to speed up over 60.  Otherwise, it's how much slower.
 	// So normalize the target.
-	int target = g_Config.iAnalogFpsLimit - 60;
+	int target = AltSpeedPercentToFps(g_Config.iAnalogAltSpeedPercent) - 60;
 	PSP_CoreParameter().analogFpsLimit = 60 + (int)(target * value);
 
 	// If we've reset back to normal, turn it off.
@@ -1134,6 +1272,17 @@ InputMode EmuScreen::PassInputToMapper() const {
 }
 
 bool EmuScreen::key(const KeyInput &key) {
+	// Any key skips the PSP's intro.
+	if (gameBoot_ && gameBoot_->IsPlaying()) {
+		if (key.flags & KeyInputFlags::DOWN) {
+			gameBoot_->Stop();
+		}
+		return true;
+	}
+	// Don't type the chat hotkey into the chat it just opened.
+	if ((key.flags & KeyInputFlags::CHAR) && time_now_d() < ignoreCharsUntil_) {
+		return true;
+	}
 	bool retval = UIScreen::key(key);
 
 	if (!retval && (key.flags & KeyInputFlags::DOWN) != 0 && UI::IsEscapeKey(key)) {
@@ -1150,6 +1299,14 @@ bool EmuScreen::key(const KeyInput &key) {
 
 bool EmuScreen::touch(const TouchInput &touch) {
 	System_Notify(SystemNotification::ACTIVITY);
+
+	// A tap skips the PSP's intro.
+	if (gameBoot_ && gameBoot_->IsPlaying()) {
+		if (touch.flags & TouchInputFlags::DOWN) {
+			gameBoot_->Stop();
+		}
+		return true;
+	}
 
 	bool ignoreGamepad = false;
 
@@ -1221,7 +1378,9 @@ void EmuScreen::CreateViews() {
 
 	root_ = CreatePadLayout(touch, bounds.w, bounds.h, &pauseTrigger_, &g_controlMapper);
 	if (g_Config.bShowDeveloperMenu) {
-		root_->Add(new Button(dev->T("DevMenu")))->OnClick.Handle(this, &EmuScreen::OnDevTools);
+		Button *devMenuButton = root_->Add(new Button(dev->T("DevMenu"), new AnchorLayoutParams(12, 12, NONE, NONE)));
+		devMenuButton->OnClick.Handle(this, &EmuScreen::OnDevTools);
+		devMenuButton->SetRoundCorners();
 	}
 
 	LinearLayout *buttons = new LinearLayout(Orientation::ORIENT_HORIZONTAL, new AnchorLayoutParams(bounds.centerX(), NONE, NONE, 60, Centering::Both));
@@ -1233,6 +1392,7 @@ void EmuScreen::CreateViews() {
 		if (coreState == CoreState::CORE_RUNTIME_ERROR) {
 			// Force it!
 			Memory::MemFault_IgnoreLastCrash();
+			Core_ResetException();
 			coreState = CoreState::CORE_RUNNING_CPU;
 		}
 	});
@@ -1252,6 +1412,25 @@ void EmuScreen::CreateViews() {
 	});
 	backButton_->SetVisibility(V_GONE);
 
+	auto rp = GetI18NCategory(I18NCat::REPORTING);
+	reportCrashButton_ = buttons->Add(new Button(rp->T("Report crash")));
+	reportCrashButton_->OnClick.Add([this](UI::EventParams &) {
+		if (crashSeen_ && !crashReported_) {
+			Reporting::ReportCrash(Core_GetExceptionInfo(), true);
+			crashReported_ = true;
+			auto rp = GetI18NCategory(I18NCat::REPORTING);
+			g_OSD.Show(OSDType::MESSAGE_SUCCESS, rp->T("Crash report sent"));
+		}
+	});
+	reportCrashButton_->SetVisibility(V_GONE);
+
+	reportCrashBlocked_ = root_->Add(new TextView(rp->T("CrashReportCheatsPlugins", "Cheats and plugins can change the game's code in unpredictable ways, so crashes with them enabled can't be reported."),
+		ALIGN_HCENTER | FLAG_WRAP_TEXT, true, new AnchorLayoutParams(bounds.w - 40.0f, WRAP_CONTENT, bounds.centerX(), NONE, NONE, 10.0f, Centering::Horizontal)));
+	reportCrashBlocked_->SetShadow(true);
+	reportCrashBlocked_->SetVisibility(V_GONE);
+
+	buttons->SetRoundCorners();
+
 	cardboardDisableButton_ = root_->Add(new Button(sc->T("Cardboard VR OFF"), new AnchorLayoutParams(bounds.centerX(), NONE, NONE, 30, Centering::Both)));
 	DeviceOrientation orientation = GetDeviceOrientation();
 	cardboardDisableButton_->OnClick.Add([deviceOrientation](UI::EventParams &) {
@@ -1261,13 +1440,34 @@ void EmuScreen::CreateViews() {
 	cardboardDisableButton_->SetVisibility(V_GONE);
 	cardboardDisableButton_->SetScale(0.65f);  // make it smaller - this button can be in the way otherwise.
 
+	// Under "Playing on TV" (drawGameOnOutputMessage), for anyone who didn't expect the game to move there.
+	auto gr = GetI18NCategory(I18NCat::GRAPHICS);
+	auto ms = GetI18NCategory(I18NCat::MAINSETTINGS);
+	LinearLayout *playHere = root_->Add(new LinearLayout(ORIENT_VERTICAL, new AnchorLayoutParams(bounds.w - 40.0f, WRAP_CONTENT, bounds.centerX(), bounds.centerY() + 40.0f, NONE, NONE, Centering::Horizontal)));
+	playHere->SetSpacing(10.0f);
+	// In a row of its own, so it's as wide as its text (a vertical layout makes it as wide as itself).
+	LinearLayout *playHereRow = playHere->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	playHereRow->SetContentGravity(Gravity::G_HCENTER);
+	Button *playHereButton = playHereRow->Add(new TouchOnlyButton(di->T("Play on this screen"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)));
+	playHereButton->SetRoundCorners();
+	playHereButton->OnClick.Add([](UI::EventParams &) {
+		g_Config.iExternalDisplay = (int)ExternalDisplayMode::MIRROR;
+		g_Config.Save("EmuScreen::PlayOnThisScreen");
+		System_Notify(SystemNotification::EXTERNAL_DISPLAY_CHANGED);
+	});
+	TextView *playHereHint = playHere->Add(new TextView(ApplySafeSubstitutions(di->T("PlayOnThisScreenHint", "You can change this back in %1 settings, under %2."), ms->T("Graphics"), gr->T("External display")),
+		ALIGN_HCENTER | FLAG_WRAP_TEXT, true, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	playHereHint->SetTextColor(0xFF808080);
+	playHereView_ = playHere;
+	playHereView_->SetVisibility(V_GONE);
+
 	chatButton_ = nullptr;
 	chatMenu_ = nullptr;
 	if (g_Config.bEnableNetworkChat) {
 		if (g_Config.iChatButtonPosition != 8) {
 			auto n = GetI18NCategory(I18NCat::NETWORKING);
 			AnchorLayoutParams *layoutParams = AnchorInCorner(bounds, g_Config.iChatButtonPosition, 80.0f, 50.0f);
-			chatButton_ = root_->Add(new ChoiceWithValueDisplay(&newChatMessages_, n->T("Chat"), layoutParams));
+			chatButton_ = root_->Add(new FadingChatButton(&newChatMessages_, n->T("Chat"), layoutParams));
 			chatButton_->OnClick.Add([this](UI::EventParams &e) {
 				// Really, the check here should be "has a hard keyboard".
 				bool focus = System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_DESKTOP;
@@ -1296,6 +1496,11 @@ void EmuScreen::CreateViews() {
 
 	Spinner *loadingSpinner = root_->Add(new Spinner(symbols, ARRAY_SIZE(symbols), new AnchorLayoutParams(NONE, NONE, 70, 70, Centering::Both)));
 	loadingSpinner_ = loadingSpinner;
+
+	// The same spinner in the same place, without the background.
+	saveStateSpinner_ = root_->Add(new Spinner(symbols, ARRAY_SIZE(symbols), new AnchorLayoutParams(NONE, NONE, 70, 70, Centering::Both)));
+	saveStateSpinner_->SetColor(alphaMul(0xFFFFFFFF, 0.7f));
+	saveStateSpinner_->SetVisibility(V_GONE);
 
 	loadingBG->SetTag("LoadingBG");
 	loadingSpinner->SetTag("LoadingSpinner");
@@ -1327,14 +1532,12 @@ void EmuScreen::CreateViews() {
 }
 
 void EmuScreen::deviceLost() {
-	// If we are currently in the middle of boot, we have to block here!
-	// Otherwise the boot thread will encounter draw_ == nullptr and weird stuff like that.
-	// We're doing this in a very ugly way for now.
-	while (PollBootState() == BootState::Booting) {
-		sleep_ms(100, "device-lost-during-boot");
-	}
-
+	// A boot in progress only creates the GPU from PSP_InitUpdate, which doesn't run while the device is lost.
 	UIScreen::deviceLost();
+	imposeHome_->DeviceLost();
+	if (gameBoot_) {
+		gameBoot_->DeviceLost();
+	}
 }
 
 void EmuScreen::deviceRestored(Draw::DrawContext *draw) {
@@ -1349,13 +1552,24 @@ void EmuScreen::OnDevTools(UI::EventParams &params) {
 }
 
 void EmuScreen::OpenChat(bool focus) {
+	if (!chatMenu_ && g_Config.bEnableNetworkChat) {
+		// Opened in update(), once the views have been recreated with one.
+		RecreateViews();
+		openChatAfterCreate_ = true;
+		openChatFocus_ = focus;
+		return;
+	}
 	if (chatButton_ != nullptr && chatButton_->GetVisibility() == UI::V_VISIBLE) {
 		chatButton_->SetVisibility(UI::V_GONE);
 	}
 	if (chatMenu_ != nullptr) {
 		chatMenu_->SetVisibility(UI::V_VISIBLE);
+		// Not here: this can run from the control mapper's own key handler, under its lock.
+		releaseMapperInput_ = true;
 
 		if (focus) {
+			// Drop keys and stick directions held in-game, or they'd start moving the focus.
+			UI::EnableFocusMovement(false);
 			UI::EnableFocusMovement(true);
 			root_->SetDefaultFocusView(chatMenu_);
 
@@ -1372,18 +1586,91 @@ void EmuScreen::OpenChat(bool focus) {
 int GetChatMessageCount();
 
 ViewLayoutMode EmuScreen::LayoutMode() const {
-	return ViewLayoutMode::ApplyInsets;
+	return TouchControlsLayoutMode();
 }
 
 void EmuScreen::update() {
+	// The emulated system asking for a reboot: the XMB starting a game, or a game going back to it.
+	BootRequest request;
+	if (coreState == CORE_POWERDOWN && PSP_GetBootState() == BootState::Complete && !bootPending_ && PSP_TakeBootRequest(&request)) {
+		Achievements::UnloadGame();
+		PSP_Shutdown(true);
+		screenManager()->cancelScreensAbove(this);
+		bootPending_ = true;
+		bootIsReset_ = false;
+		gamePath_ = request.fileToStart;
+		mountIso_ = request.mountIso;
+		// Coming back to the XMB mustn't auto-start the disc again.
+		umdAutoboot_.reset();
+		launchedFromVSH_ = request.launchedFromVSH;
+		vshmainArgs_ = request.vshmainArgs;
+		RecreateViews();
+	}
+
+	if (gameBoot_) {
+		gameBoot_->Update();
+	}
+
+	// The HOME button's quit screen.
+	const bool gameRunning = PSP_IsInited() && !bootPending_ && coreState == CORE_RUNNING_CPU && !PSP_HasBootRequest();
+	if (gameRunning) {
+		g_Config.TimeTracker().Update();
+	}
+	if (imposeHome_->Update(gameRunning, IsOnTop()) == ImposeHomeScreen::Action::LEAVE_GAME) {
+		leaveGame();
+	}
+
 	using namespace UI;
 
 	// This is where views are recreated.
 	UIScreen::update();
 
+	// Chat was asked for before its menu existed (chat enabled with the game already running).
+	if (openChatAfterCreate_ && chatMenu_) {
+		openChatAfterCreate_ = false;
+		OpenChat(openChatFocus_);
+	}
+
+	if (releaseMapperInput_) {
+		// Otherwise a stick let go inside the chat would stay pushed for the game.
+		g_controlMapper.ReleaseAll();
+		releaseMapperInput_ = false;
+	}
+
+	// Only once a savestate operation has taken a while, or it'd flash up on every quick save.
+	if (SaveState::IsBusy()) {
+		if (saveStateBusySince_ < 0.0) {
+			saveStateBusySince_ = time_now_d();
+		}
+	} else {
+		saveStateBusySince_ = -1.0;
+	}
+	const bool showSaveStateSpinner = saveStateBusySince_ >= 0.0 && time_now_d() - saveStateBusySince_ > 0.25 && loadingSpinner_->GetVisibility() != V_VISIBLE;
+	saveStateSpinner_->SetVisibility(showSaveStateSpinner ? V_VISIBLE : V_GONE);
+
 	resumeButton_->SetVisibility(coreState == CoreState::CORE_RUNTIME_ERROR && Memory::MemFault_MayBeResumable() ? V_VISIBLE : V_GONE);
+	playHereView_->SetVisibility(gameOnOutput_ ? V_VISIBLE : V_GONE);
 	resetButton_->SetVisibility(coreState == CoreState::CORE_RUNTIME_ERROR ? V_VISIBLE : V_GONE);
 	backButton_->SetVisibility(coreState == CoreState::CORE_RUNTIME_ERROR ? V_VISIBLE : V_GONE);
+
+	// The same condition as drawing the crash screen.
+	const bool crashed = (coreState == CoreState::CORE_RUNTIME_ERROR || coreState == CoreState::CORE_STEPPING_CPU) && Core_GetExceptionInfo().type != MIPSExceptionType::NONE;
+	if (crashed && !crashSeen_) {
+		crashSeen_ = true;
+		crashReported_ = Reporting::CrashAlreadyReported(Core_GetExceptionInfo());
+		if (Reporting::IsEnabled()) {
+			Reporting::ReportCrash(Core_GetExceptionInfo(), false);
+			crashReported_ = true;
+		}
+	} else if (!crashed) {
+		crashSeen_ = false;
+	}
+	// With cheats or plugins, the button stays up but disabled, to say why there's no report.
+	const bool reportBlocked = Reporting::CheatsOrPluginsInEffect();
+	const bool showReportButton = crashed && !crashReported_ && !Reporting::CrashReportsOff() && (reportBlocked || Reporting::CanReportCrashManually());
+	reportCrashButton_->SetVisibility(showReportButton ? V_VISIBLE : V_GONE);
+	reportCrashButton_->SetEnabled(!reportBlocked);
+	reportCrashBlocked_->SetVisibility(showReportButton && reportBlocked ? V_VISIBLE : V_GONE);
 
 	if (chatButton_ && chatMenu_) {
 		if (chatMenu_->GetVisibility() != V_GONE) {
@@ -1426,6 +1713,13 @@ void EmuScreen::update() {
 	}
 
 	if (g_controlMapper.PollPauseTrigger()) {
+		pauseTrigger_ = true;
+	}
+
+	// --pause-screen-after
+	if (g_emuScreenAutomation.pauseScreenAfter >= 0.0 && g_emuScreenAutomation.readyTime != 0.0 && g_emuScreenAutomation.screenshotClockStart == 0.0 &&
+		time_now_d() - g_emuScreenAutomation.readyTime >= g_emuScreenAutomation.pauseScreenAfter && screenManager()->topScreen() == this) {
+		g_emuScreenAutomation.screenshotClockStart = time_now_d();
 		pauseTrigger_ = true;
 	}
 
@@ -1479,11 +1773,24 @@ bool EmuScreen::checkPowerDown() {
 	// This is for handling things like sceKernelExitGame().
 	// Also for REQUEST_STOP.
 	if (coreState == CORE_POWERDOWN && PSP_GetBootState() == BootState::Complete && !bootPending_) {
+		if (PSP_HasBootRequest()) {
+			// Not powering down: update() boots what it asks for.
+			return false;
+		}
 		INFO_LOG(Log::System, "SELF-POWERDOWN!");
-		screenManager()->switchScreen(new MainScreen());
+		leaveGame();
 		return true;
 	}
 	return false;
+}
+
+void EmuScreen::leaveGame() {
+	// Switch screens even when exiting, so the game gets shut down the usual way.
+	screenManager()->switchScreen(new MainScreen());
+	if (g_Config.bPauseMenuExitsEmulator) {
+		INFO_LOG(Log::System, "Game ended, exiting (--pause-menu-exit)");
+		System_ExitApp();
+	}
 }
 
 ScreenRenderRole EmuScreen::renderRole(bool isTop) const {
@@ -1510,6 +1817,17 @@ ScreenRenderRole EmuScreen::renderRole(bool isTop) const {
 		role |= ScreenRenderRole::CAN_BE_BACKGROUND;
 	}
 	return role;
+}
+
+// In place of the game, while it's on another output.
+void EmuScreen::drawGameOnOutputMessage() {
+	UIContext &dc = *screenManager()->getUIContext();
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	const Bounds &bounds = dc.GetBounds();
+	dc.Begin();
+	// The same grey as the hint under "Play on this screen".
+	dc.DrawText(dc.GetTheme().uiFont, di->T("Playing on TV"), bounds.centerX(), bounds.centerY(), 0xFF808080, ALIGN_CENTER);
+	dc.Flush();
 }
 
 void EmuScreen::darken() {
@@ -1558,20 +1876,35 @@ bool EmuScreen::ShouldRunEmulation(ScreenRenderMode mode) const {
 	return true;
 }
 
+// The GPU only applies a changed Skip Buffer Effects setting in BeginHostFrame, so while emulation is
+// paused it can still be in non-buffered mode. Then it draws directly to the backbuffer, which isn't
+// bound yet in PreRender.
+static bool GPUIsBuffered() {
+	FramebufferManagerCommon *framebufferManager = gpu->GetFramebufferManagerCommon();
+	return !framebufferManager || framebufferManager->UseBufferedRendering();
+}
+
 ScreenRenderFlags EmuScreen::PreRender(ScreenRenderMode mode) {
 	// If a boot is in progress, update it.
 	ProcessGameBoot(gamePath_);
 
+	if (PSP_IsInited() && !ShouldRunEmulation(mode) && !Achievements::IsBlockingExecution()) {
+		// Paused under a screen on top, like the pause menu. A state loaded from there should be in
+		// place before the game resumes, not a few frames into it, so savestate operations still run.
+		SaveState::Process(false);
+	}
+
 	using namespace Draw;
-	skipBufferEffects_ = g_Config.bSkipBufferEffects;
+	// The software renderer always renders buffered (see System.cpp), so it can't run inside the backbuffer pass.
+	skipBufferEffects_ = g_Config.bSkipBufferEffects && !g_Config.bSoftwareRendering;
+	UpdateGameOutput();
 	if (!skipBufferEffects_ && PSP_IsInited()) {
 		if (ShouldRunEmulation(mode)) {
 			// We need to run emulation here, and perform all the normal render passes.
 			return RunEmulation(false);
-		} else if (gpu) {
+		} else if (gpu && GPUIsBuffered()) {
 			// Need to check for gpu here, we might be in reset.
-			const DeviceOrientation orientation = GetDeviceOrientation();
-			const DisplayLayoutConfig &displayLayoutConfig = g_Config.GetDisplayLayoutConfig(orientation);
+			const DisplayLayoutConfig &displayLayoutConfig = GameLayoutConfig();
 			// We run just the post shaders.
 			gpu->PrepareCopyDisplayToOutput(displayLayoutConfig);
 			// Screens on top like reporting might want to take screenshots of existing framebuffers.
@@ -1579,6 +1912,64 @@ ScreenRenderFlags EmuScreen::PreRender(ScreenRenderMode mode) {
 		}
 	}
 	return ScreenRenderFlags::NONE;
+}
+
+// Sends the game to a Game output, if there is one. Not in non-buffered mode, which draws straight
+// into the backbuffer during emulation.
+static DeviceOrientation OutputOrientation(int width, int height) {
+	return height > width * 1.1f ? DeviceOrientation::Portrait : DeviceOrientation::Landscape;
+}
+
+bool GetGameOutputOrientation(ScreenManager *screenManager, DeviceOrientation *orientation) {
+	const OutputDisplay *output = screenManager->FindOutput(OutputRole::Game);
+	if (!output || !output->swapchain) {
+		return false;
+	}
+	int width, height;
+	screenManager->getDrawContext()->GetFramebufferDimensions(output->swapchain, &width, &height);
+	*orientation = OutputOrientation(width, height);
+	return true;
+}
+
+void EmuScreen::UpdateGameOutput() {
+	const OutputDisplay *output = screenManager()->FindOutput(OutputRole::Game);
+	gameOnOutput_ = output && gpu && !skipBufferEffects_ && GPUIsBuffered();
+	if (!gpu) {
+		return;
+	}
+	if (!gameOnOutput_) {
+		gpu->SetPresentationOutput(nullptr);
+		return;
+	}
+	OutputParams params;
+	screenManager()->getDrawContext()->GetFramebufferDimensions(output->swapchain, &params.pixelWidth, &params.pixelHeight);
+	params.orientation = OutputOrientation(params.pixelWidth, params.pixelHeight);
+	gameOutputOrientation_ = params.orientation;
+	gpu->SetPresentationOutput(&params);
+}
+
+DeviceOrientation EmuScreen::GameLayoutOrientation() const {
+	return gameOnOutput_ ? gameOutputOrientation_ : GetDeviceOrientation();
+}
+
+const DisplayLayoutConfig &EmuScreen::GameLayoutConfig() const {
+	return g_Config.GetDisplayLayoutConfig(GameLayoutOrientation());
+}
+
+Bounds EmuScreen::PSPScreenBounds() const {
+	const DisplayLayoutConfig &config = GameLayoutConfig();
+	FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, g_display.pixel_xres, g_display.pixel_yres);
+	FRect rc;
+	CalculateDisplayOutputRect(config, &rc, 480.0f, 272.0f, frame, config.iInternalScreenRotation);
+	return Bounds(rc.x * g_display.dpi_scale_x, rc.y * g_display.dpi_scale_y, rc.w * g_display.dpi_scale_x, rc.h * g_display.dpi_scale_y);
+}
+
+bool EmuScreen::renderOutput(const OutputDisplay &output) {
+	if (output.role != OutputRole::Game || !gameOnOutput_ || !PSP_IsInited()) {
+		return false;
+	}
+	gpu->CopyDisplayToOutput(GameLayoutConfig());
+	return true;
 }
 
 ScreenRenderFlags EmuScreen::render(ScreenRenderMode mode) {
@@ -1598,13 +1989,14 @@ ScreenRenderFlags EmuScreen::render(ScreenRenderMode mode) {
 		System_Notify(SystemNotification::KEEP_SCREEN_AWAKE);
 	}
 
-	const DeviceOrientation orientation = GetDeviceOrientation();
-	const DisplayLayoutConfig &displayLayoutConfig = g_Config.GetDisplayLayoutConfig(orientation);
+	const DisplayLayoutConfig &displayLayoutConfig = GameLayoutConfig();
 	// We might have a bad viewport after RunEmulation, reset.
 	Viewport viewport{0.0f, 0.0f, (float)g_display.pixel_xres, (float)g_display.pixel_yres, 0.0f, 1.0f};
 
 	if (!skipBufferEffects_ && !ShouldRunEmulation(mode)) {
-		if (gpu) {
+		if (gameOnOutput_) {
+			drawGameOnOutputMessage();
+		} else if (gpu) {
 			gpu->CopyDisplayToOutput(displayLayoutConfig);
 		}
 		draw->SetViewport(viewport);
@@ -1637,7 +2029,9 @@ ScreenRenderFlags EmuScreen::render(ScreenRenderMode mode) {
 	const bool skipBufferEffects = skipBufferEffects_;
 
 	// Gotta copy the output at some point. Also this is where we take the screenshot if needed.
-	if (gpu) {
+	if (gameOnOutput_) {
+		drawGameOnOutputMessage();
+	} else if (gpu) {
 		gpu->CopyDisplayToOutput(displayLayoutConfig);
 	}
 
@@ -1692,8 +2086,7 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 
 	g_OSD.NudgeIngameNotifications();
 
-	const DeviceOrientation orientation = GetDeviceOrientation();
-	const DisplayLayoutConfig &displayLayoutConfig = g_Config.GetDisplayLayoutConfig(orientation);
+	const DisplayLayoutConfig &displayLayoutConfig = GameLayoutConfig();
 	__DisplaySetDisplayLayoutConfig(displayLayoutConfig);
 
 	DrawContext *draw = screenManager()->getDrawContext();
@@ -1706,6 +2099,25 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 		// We process savestates before running the frame.
 		SaveState::Process();
 
+		// A savestate that failed to load halfway leaves a reset as the only option. Do it before the frame
+		// draws anything: the GPU can't shut down while its pipelines are bound in the open backbuffer pass.
+		if (SaveState::PollRestartNeeded() && !bootPending_) {
+			Achievements::UnloadGame();
+			PSP_Shutdown(true);
+
+			// Restart the boot process
+			bootPending_ = true;
+			bootIsReset_ = true;
+			RecreateViews();
+			_dbg_assert_(coreState == CORE_POWERDOWN);
+			if (!PSP_InitStart(PSP_CoreParameter())) {
+				bootPending_ = false;
+				WARN_LOG(Log::Loader, "Error resetting");
+				screenManager()->switchScreen(new MainScreen());
+			}
+			return flags;
+		}
+
 		if (gpu) {
 			gpu->BeginHostFrame(displayLayoutConfig);
 		}
@@ -1717,6 +2129,10 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 		if (Achievements::HardcoreModeActive()) {
 			PSP_CoreParameter().freezeNext = false;
 			PSP_CoreParameter().frozen = false;
+		} else if (coreState == CORE_STEPPING_GE || coreState == CORE_RUNNING_GE) {
+			// A display list stopped in the GE debugger still belongs to the sceGe call that started
+			// it. Loading over that, or saving it mid-list, leaves them out of step. SaveState::Process()
+			// waits this out too.
 		} else if (PSP_CoreParameter().freezeNext) {
 			PSP_CoreParameter().frozen = true;
 			PSP_CoreParameter().freezeNext = false;
@@ -1724,7 +2140,7 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 		} else if (PSP_CoreParameter().frozen) {
 			std::string errorString;
 			if (CChunkFileReader::ERROR_NONE != SaveState::LoadFromRam(freezeState_, &errorString)) {
-				ERROR_LOG(Log::SaveState, "Failed to load freeze state (%s). Unfreezing.", errorString.c_str());
+				ERROR_LOG(Log::SaveState, "Failed to load freeze state (failure at %s). Unfreezing.", errorString.c_str());
 				PSP_CoreParameter().frozen = false;
 			}
 		}
@@ -1776,23 +2192,7 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 			// The right time to run this
 			if (ScreenshotNotifyPostGameRender(draw) && skipBufferEffects) {
 				// Need to restore the backbuffer render pass, it probably got destroyed.
-				draw->BindFramebufferAsRenderTarget(nullptr, {RPAction::CLEAR, RPAction::CLEAR, RPAction::CLEAR}, "BackBuffer");
-			}
-		}
-
-		if (SaveState::PollRestartNeeded() && !bootPending_) {
-			Achievements::UnloadGame();
-			PSP_Shutdown(true);
-
-			// Restart the boot process
-			bootPending_ = true;
-			bootIsReset_ = true;
-			RecreateViews();
-			_dbg_assert_(coreState == CORE_POWERDOWN);
-			if (!PSP_InitStart(PSP_CoreParameter())) {
-				bootPending_ = false;
-				WARN_LOG(Log::Loader, "Error resetting");
-				screenManager()->switchScreen(new MainScreen());
+				draw->BindFramebufferAsRenderTarget(draw->GetPrimarySwapchain(), {RPAction::CLEAR, RPAction::CLEAR, RPAction::CLEAR}, "BackBuffer");
 			}
 		}
 	}
@@ -1808,8 +2208,15 @@ ScreenRenderFlags EmuScreen::RunEmulation(bool skipBufferEffects) {
 }
 
 bool EmuScreen::hasVisibleUI() {
+	if (gameBoot_ && gameBoot_->IsPlaying())
+		return true;
+	if (imposeHome_->IsVisible())
+		return true;
+	// "Play on this screen".
+	if (gameOnOutput_)
+		return true;
 	// Regular but uncommon UI.
-	if (saveStatePreview_->GetVisibility() != UI::V_GONE || loadingSpinner_->GetVisibility() == UI::V_VISIBLE)
+	if (saveStatePreview_->GetVisibility() != UI::V_GONE || loadingSpinner_->GetVisibility() == UI::V_VISIBLE || saveStateSpinner_->GetVisibility() == UI::V_VISIBLE)
 		return true;
 	if (!g_OSD.IsEmpty() || g_Config.bShowTouchControls || g_Config.iShowStatusFlags != 0)
 		return true;
@@ -1839,6 +2246,16 @@ void EmuScreen::renderUI() {
 	// This sets up some important states but not the viewport.
 	ctx->Begin();
 
+	if (imposeHome_->IsVisible() && PSP_IsInited()) {
+		// Over the PSP screen, wherever the layout puts it.
+		imposeHome_->Draw(*ctx, PSPScreenBounds());
+	}
+
+	if (gameBoot_ && gameBoot_->IsPlaying()) {
+		// With the movie where the PSP's screen goes.
+		gameBoot_->Draw(*ctx, PSPScreenBounds());
+	}
+
 	if (root_) {
 		UI::LayoutViewHierarchy(*ctx, RootMargins(), root_, LayoutMode(), UseImmersiveMode());
 		root_->Draw(*ctx);
@@ -1846,18 +2263,17 @@ void EmuScreen::renderUI() {
 
 	if (PSP_IsInited()) {
 		if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::CONTROL) {
-			DrawControlMapperOverlay(ctx, GetLayoutBounds(*ctx), g_controlMapper);
+			DrawControlMapperOverlay(ctx, ctx->GetLayoutBounds(ViewLayoutMode::ApplyInsets, UseImmersiveMode()), g_controlMapper);
 		}
 		if (g_Config.iShowStatusFlags) {
-			DrawFPS(ctx, GetLayoutBounds(*ctx));
+			// Top right, so it can't skip the side insets like the controls can.
+			DrawFPS(ctx, ctx->GetLayoutBounds(ViewLayoutMode::ApplyInsets, UseImmersiveMode()));
 		}
 	}
 
-#ifdef USE_PROFILER
 	if ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::FRAME_PROFILE && PSP_IsInited()) {
 		DrawProfile(*ctx);
 	}
-#endif
 
 	if (g_Config.bShowGPOLEDs) {
 		// Draw a vertical strip of LEDs at the right side of the screen.
@@ -1893,19 +2309,34 @@ void EmuScreen::renderUI() {
 	ctx->Flush();
 }
 
-void EmuScreen::AutoLoadSaveState() {
-	if (autoLoadFailed_) {
+void EmuScreen::SetAutomationReady() {
+	if (g_emuScreenAutomation.readyTime != 0.0) {
 		return;
+	}
+	g_emuScreenAutomation.readyTime = time_now_d();
+	if (g_emuScreenAutomation.pauseScreenAfter < 0.0) {
+		g_emuScreenAutomation.screenshotClockStart = g_emuScreenAutomation.readyTime;
+	}
+}
+
+bool EmuScreen::AutoLoadSaveState() {
+	if (autoLoadFailed_) {
+		return false;
 	}
 
 	int autoSlot = -1;
 
 	std::string gamePrefix = SaveState::GetGamePrefix(g_paramSFO);
 
+	int autoLoadMode = g_Config.iAutoLoadSaveState;
+	if (g_emuScreenAutomation.loadNewestState) {
+		autoLoadMode = (int)AutoLoadSaveState::NEWEST;
+	}
+
 	//check if save state has save, if so, load
-	switch (g_Config.iAutoLoadSaveState) {
+	switch (autoLoadMode) {
 	case (int)AutoLoadSaveState::OFF: // "AutoLoad Off"
-		return;
+		return false;
 	case (int)AutoLoadSaveState::OLDEST: // "Oldest Save"
 		autoSlot = SaveState::GetOldestSlot(gamePrefix);
 		break;
@@ -1917,24 +2348,40 @@ void EmuScreen::AutoLoadSaveState() {
 		break;
 	}
 
-	if (g_Config.iAutoLoadSaveState && autoSlot != -1) {
+	if (autoLoadMode && autoSlot != -1) {
 		SaveState::LoadSlot(gamePrefix, autoSlot, [this, autoSlot](SaveState::Status status, std::string_view message, std::string_view metadata) {
-			ShowMessageAfterSaveStateAction(status, message, metadata);
-			auto sy = GetI18NCategory(I18NCat::SYSTEM);
+			SetAutomationReady();
 			if (status == SaveState::Status::FAILURE) {
 				autoLoadFailed_ = true;
-			} else {
-				std::string msg = std::string(sy->T("Auto Load Savestate")) + ": " + StringFromFormat("%d", autoSlot);
+			}
+			if (g_emuScreenAutomation.loadNewestState) {
+				// Taking screenshots: keep the messages out of them.
+				if (status == SaveState::Status::FAILURE) {
+					ERROR_LOG(Log::SaveState, "--load-newest-state: Failed to load slot %d: %.*s", autoSlot, STR_VIEW(message));
+				}
+				return;
+			}
+			ShowMessageAfterSaveStateAction(status, message, metadata);
+			if (status != SaveState::Status::FAILURE) {
+				auto sy = GetI18NCategory(I18NCat::SYSTEM);
+				std::string msg = std::string(sy->T("Auto load savestate")) + ": " + StringFromFormat("%d", autoSlot);
 				g_OSD.Show(OSDType::MESSAGE_SUCCESS, msg, 2.0f, "autoload");
 			}
 		});
 		g_Config.iCurrentStateSlot = autoSlot;
+		return true;
 	}
+	if (g_emuScreenAutomation.loadNewestState) {
+		WARN_LOG(Log::SaveState, "--load-newest-state: This game has no savestates");
+	}
+	return false;
 }
 
 void EmuScreen::resized() {
 	RecreateViews();
 }
+
+EmuScreenAutomation g_emuScreenAutomation;
 
 bool MustRunBehind() {
 	return IsNetworkConnected();

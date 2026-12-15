@@ -16,13 +16,12 @@
 #include "Common/Render/AtlasGen.h"
 
 UIContext::UIContext() {
-	fontStyle_ = new FontStyle();
 	bounds_ = Bounds(0, 0, g_display.dp_xres, g_display.dp_yres);
 }
 
 UIContext::~UIContext() {
-	sampler_->Release();
-	delete fontStyle_;
+	if (sampler_)
+		sampler_->Release();
 	delete textDrawer_;
 	if (uitexture_)
 		uitexture_->Release();
@@ -141,7 +140,7 @@ Bounds UIContext::GetScissorBounds() {
 		return bounds_;
 }
 
-Bounds UIContext::GetLayoutBounds(ViewLayoutMode layoutMode, bool immersiveMode) const {
+Bounds UIContext::GetLayoutBounds(ViewLayoutMode layoutMode, bool immersiveMode, bool reserveHiddenNavBar) const {
 	float left = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_LEFT);
 	float right = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_RIGHT);
 	float top = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_TOP);
@@ -162,13 +161,24 @@ Bounds UIContext::GetLayoutBounds(ViewLayoutMode layoutMode, bool immersiveMode)
 	case ViewLayoutMode::IgnoreBottomInset:
 		bottom = 0.0f;
 		break;
+	case ViewLayoutMode::IgnoreSideInsets:
+		left = 0.0f;
+		right = 0.0f;
+		break;
 	}
+
+	// The side insets are only evened out in landscape. In portrait, a camera cutout is at the top, so a
+	// side inset is a real edge (like the sensor bar on the iPhone Duo's cover screen) and stays as is.
+	const Bounds screenBounds = GetBounds();
+	const bool landscape = screenBounds.w > screenBounds.h;
 
 	if (immersiveMode) {
 		if (!hasCameraCutout) {
 			// No cutout, so if the nav bar is hidden, we can use the full width of the screen.
 			left = 0.0f;
 			right = 0.0f;
+		} else if (!landscape) {
+			// Keep the insets.
 		} else if (left > 0 && right > 0) {
 			// Navigation bar is available, so insets leave space for it
 			// even if it's hidden.
@@ -181,11 +191,23 @@ Bounds UIContext::GetLayoutBounds(ViewLayoutMode layoutMode, bool immersiveMode)
 			right = sideWidth;
 		}
 	} else {
-		if ((left > 0) != (right > 0)) {
+		if (landscape && (left > 0) != (right > 0)) {
 			// Only one side has a cutout (surely the camera, which is usually smaller than the nav bar), so use the larger of the two for both sides.
 			int sideWidth = std::max(left, right);
 			left = sideWidth;
 			right = sideWidth;
+		}
+	}
+
+	if (reserveHiddenNavBar && layoutMode != ViewLayoutMode::IgnoreInsets) {
+		// Platforms without a navigation bar return -1, which leaves the insets alone.
+		if (layoutMode != ViewLayoutMode::IgnoreSideInsets) {
+			left = std::max(left, System_GetPropertyFloat(SYSPROP_DISPLAY_NAVBAR_INSET_LEFT));
+			right = std::max(right, System_GetPropertyFloat(SYSPROP_DISPLAY_NAVBAR_INSET_RIGHT));
+		}
+		top = std::max(top, System_GetPropertyFloat(SYSPROP_DISPLAY_NAVBAR_INSET_TOP));
+		if (layoutMode != ViewLayoutMode::IgnoreBottomInset) {
+			bottom = std::max(bottom, System_GetPropertyFloat(SYSPROP_DISPLAY_NAVBAR_INSET_BOTTOM));
 		}
 	}
 
@@ -221,27 +243,23 @@ void UIContext::ActivateTopScissor() {
 		float scale_x = g_display.pixel_in_dps_x;
 		float scale_y = g_display.pixel_in_dps_y;
 		bounds = scissorStack_.back();
-		int x = floorf(scale_x * bounds.x);
-		int y = floorf(scale_y * bounds.y);
-		int w = std::max(0.0f, ceilf(scale_x * bounds.w));
-		int h = std::max(0.0f, ceilf(scale_y * bounds.h));
-		if (x < 0 || y < 0 || x + w > g_display.pixel_xres || y + h > g_display.pixel_yres) {
-			DEBUG_LOG(Log::G3D, "UI scissor out of bounds: %d,%d-%d,%d / %d,%d", x, y, w, h, g_display.pixel_xres, g_display.pixel_yres);
-			if (x < 0) { w += x; x = 0; }
-			if (y < 0) { h += y; y = 0; }
-			if (x >= g_display.pixel_xres) { x = g_display.pixel_xres - 1; }
-			if (y >= g_display.pixel_yres) { y = g_display.pixel_yres - 1; }
-			if (x + w > g_display.pixel_xres) { w = std::min(w, g_display.pixel_xres - x); }
-			if (y + w > g_display.pixel_yres) { h = std::min(h, g_display.pixel_yres - y); }
-			if (w == 0) w = 1;
-			if (h == 0) h = 1;
-			draw_->SetScissorRect(x, y, w, h);
-		} else {
-			// Avoid invalid rects
-			if (w == 0) w = 1;
-			if (h == 0) h = 1;
-			draw_->SetScissorRect(x, y, w, h);
+		// Round each edge outwards, keeping any pixel the bounds touch (antialiased edges included).
+		// Rounding the size separately from the position can lose the last row or column.
+		int x1 = (int)floorf(scale_x * bounds.x);
+		int y1 = (int)floorf(scale_y * bounds.y);
+		int x2 = (int)ceilf(scale_x * bounds.x2());
+		int y2 = (int)ceilf(scale_y * bounds.y2());
+		if (x1 < 0 || y1 < 0 || x2 > g_display.pixel_xres || y2 > g_display.pixel_yres) {
+			DEBUG_LOG(Log::G3D, "UI scissor out of bounds: %d,%d-%d,%d / %d,%d", x1, y1, x2, y2, g_display.pixel_xres, g_display.pixel_yres);
 		}
+		x1 = std::clamp(x1, 0, g_display.pixel_xres - 1);
+		y1 = std::clamp(y1, 0, g_display.pixel_yres - 1);
+		x2 = std::clamp(x2, x1, g_display.pixel_xres);
+		y2 = std::clamp(y2, y1, g_display.pixel_yres);
+		// Avoid invalid rects
+		int w = std::max(1, x2 - x1);
+		int h = std::max(1, y2 - y1);
+		draw_->SetScissorRect(x1, y1, w, h);
 	} else {
 		// Avoid rounding errors
 		draw_->SetScissorRect(0, 0, g_display.pixel_xres, g_display.pixel_yres);
@@ -251,14 +269,6 @@ void UIContext::ActivateTopScissor() {
 void UIContext::SetFontScale(float scaleX, float scaleY) {
 	fontScaleX_ = scaleX;
 	fontScaleY_ = scaleY;
-}
-
-void UIContext::SetFontStyle(const FontStyle &fontStyle) {
-	*fontStyle_ = fontStyle;
-	if (textDrawer_) {
-		textDrawer_->SetFontScale(fontScaleX_, fontScaleY_);
-		textDrawer_->SetOrCreateFont(fontStyle);
-	}
 }
 
 static FontID AtlasFontFromStyle(const FontStyle &style) {
@@ -273,10 +283,7 @@ void UIContext::MeasureText(const FontStyle &style, float scaleX, float scaleY, 
 		Draw()->SetFontScale(scaleX * sizeFactor, scaleY * sizeFactor);
 		Draw()->MeasureText(AtlasFontFromStyle(style), str, x, y);
 	} else {
-		textDrawer_->SetOrCreateFont(style);
-		textDrawer_->SetFontScale(scaleX, scaleY);
-		textDrawer_->MeasureString(str, x, y);
-		textDrawer_->SetOrCreateFont(*fontStyle_);
+		textDrawer_->MeasureString(style, scaleX, scaleY, str, x, y);
 	}
 }
 
@@ -287,94 +294,119 @@ void UIContext::MeasureTextRect(const FontStyle &style, float scaleX, float scal
 		Draw()->SetFontScale(scaleX * sizeFactor, scaleY * sizeFactor);
 		Draw()->MeasureTextRect(AtlasFontFromStyle(style), str, maxWidth, x, y, align);
 	} else {
-		textDrawer_->SetOrCreateFont(style);
-		textDrawer_->SetFontScale(scaleX, scaleY);
-		textDrawer_->MeasureStringRect(str, maxWidth, x, y, align);
-		textDrawer_->SetOrCreateFont(*fontStyle_);
+		textDrawer_->MeasureStringRect(style, scaleX, scaleY, str, maxWidth, x, y, align);
 	}
 }
 
-void UIContext::DrawText(std::string_view str, float x, float y, uint32_t color, int align) {
+void UIContext::DrawText(const FontStyle &style, std::string_view str, float x, float y, uint32_t color, int align) {
 	_dbg_assert_(str.data() != nullptr);
 	if (!textDrawer_ || (align & FLAG_DYNAMIC_ASCII)) {
 		// Use the font texture if this font is in that texture instead.
-		bool useFontTexture = Draw()->GetFontAtlas()->getFont(AtlasFontFromStyle(*fontStyle_)) != nullptr;
+		bool useFontTexture = Draw()->GetFontAtlas()->getFont(AtlasFontFromStyle(style)) != nullptr;
 		if (useFontTexture) {
 			Flush();
 			BindFontTexture();
 		}
-		float sizeFactor = (float)fontStyle_->sizePts / 24.0f;
+		float sizeFactor = (float)style.sizePts / 24.0f;
 		Draw()->SetFontScale(fontScaleX_ * sizeFactor, fontScaleY_ * sizeFactor);
-		Draw()->DrawText(AtlasFontFromStyle(*fontStyle_), str, x, y, color, align);
+		Draw()->DrawText(AtlasFontFromStyle(style), str, x, y, color, align);
 		if (useFontTexture)
 			Flush();
 	} else {
-		textDrawer_->SetFontScale(fontScaleX_, fontScaleY_);
-		textDrawer_->DrawString(*Draw(), str, x, y, color, align);
+		textDrawer_->DrawString(*Draw(), style, fontScaleX_, fontScaleY_, str, x, y, color, align);
 	}
 	RebindTexture();
 }
 
-void UIContext::DrawTextShadow(std::string_view str, float x, float y, uint32_t color, int align) {
+void UIContext::DrawTextShadow(const FontStyle &style, std::string_view str, float x, float y, uint32_t color, int align) {
 	uint32_t alpha = (color >> 1) & 0xFF000000;
-	DrawText(str, x + 2, y + 2, alpha, align);
-	DrawText(str, x, y, color, align);
+	DrawText(style, str, x + 2, y + 2, alpha, align);
+	DrawText(style, str, x, y, color, align);
 }
 
-void UIContext::DrawTextRect(std::string_view str, const Bounds &bounds, uint32_t color, int align) {
+void UIContext::DrawTextRect(const FontStyle &style, std::string_view str, const Bounds &bounds, uint32_t color, int align) {
 	if (!textDrawer_ || (align & FLAG_DYNAMIC_ASCII)) {
 		// Use the font texture if this font is in that texture instead.
-		bool useFontTexture = Draw()->GetFontAtlas()->getFont(AtlasFontFromStyle(*fontStyle_)) != nullptr;
+		bool useFontTexture = Draw()->GetFontAtlas()->getFont(AtlasFontFromStyle(style)) != nullptr;
 		if (useFontTexture) {
 			Flush();
 			BindFontTexture();
 		}
-		float sizeFactor = (float)fontStyle_->sizePts / 24.0f;
+		float sizeFactor = (float)style.sizePts / 24.0f;
 		Draw()->SetFontScale(fontScaleX_ * sizeFactor, fontScaleY_ * sizeFactor);
-		Draw()->DrawTextRect(AtlasFontFromStyle(*fontStyle_), str, bounds.x, bounds.y, bounds.w, bounds.h, color, align);
+		Draw()->DrawTextRect(AtlasFontFromStyle(style), str, bounds.x, bounds.y, bounds.w, bounds.h, color, align);
 		if (useFontTexture)
 			Flush();
 	} else {
-		textDrawer_->SetFontScale(fontScaleX_, fontScaleY_);
 		Bounds rounded = bounds;
 		rounded.x = floorf(rounded.x);
 		rounded.y = floorf(rounded.y);
-		textDrawer_->DrawStringRect(*Draw(), str, rounded, color, align);
+		textDrawer_->DrawStringRect(*Draw(), style, fontScaleX_, fontScaleY_, str, rounded, color, align);
 	}
 	RebindTexture();
 }
 
 static constexpr float MIN_TEXT_SCALE = 0.7f;
 
-float UIContext::CalculateTextScale(std::string_view str, float availWidth) const {
+float UIContext::CalculateTextScale(const FontStyle &style, std::string_view str, float availWidth) const {
 	float actualWidth, actualHeight;
-	MeasureTextRect(theme->uiFont, 1.0f, 1.0f, str, availWidth, &actualWidth, &actualHeight, ALIGN_VCENTER);
+	MeasureTextRect(style, 1.0f, 1.0f, str, availWidth, &actualWidth, &actualHeight, ALIGN_VCENTER);
 	if (actualWidth > availWidth) {
 		// TODO: Return feedback that wrapping was needed.
-		return std::max(MIN_TEXT_SCALE, availWidth / actualWidth);
+		// Shave off a little, since float rounding can otherwise leave the scaled text a hair
+		// wider than availWidth, and then it gets wrapped anyway.
+		return std::max(MIN_TEXT_SCALE, availWidth / actualWidth * 0.999f);
 	}
 	return 1.0f;
 }
 
-void UIContext::DrawTextRectSqueeze(std::string_view str, const Bounds &bounds, uint32_t color, int align) {
+void UIContext::DrawTextRectSqueeze(const FontStyle &style, std::string_view str, const Bounds &bounds, uint32_t color, int align) {
 	if (bounds.w <= 0 || bounds.h <= 0) {
 		// Probably mid-layout.
 		return;
 	}
 	float origScaleX = fontScaleX_;
 	float origScaleY = fontScaleY_;
-	float scale = CalculateTextScale(str, bounds.w / origScaleX);
+	float scale = CalculateTextScale(style, str, bounds.w / origScaleX);
 	SetFontScale(scale * origScaleX, scale * origScaleY);
 	Bounds textBounds(bounds.x, bounds.y, bounds.w, bounds.h);
-	DrawTextRect(str, textBounds, color, align);
+	DrawTextRect(style, str, textBounds, color, align);
 	SetFontScale(origScaleX, origScaleY);
 }
 
-void UIContext::DrawTextShadowRect(std::string_view str, const Bounds &bounds, uint32_t color, int align) {
+void UIContext::DrawTextShadowRect(const FontStyle &style, std::string_view str, const Bounds &bounds, uint32_t color, int align) {
 	uint32_t alpha = (color >> 1) & 0xFF000000;
 	Bounds shadowBounds(bounds.x+2, bounds.y+2, bounds.w, bounds.h);
-	DrawTextRect(str, shadowBounds, alpha, align);
-	DrawTextRect(str, bounds, color, align);
+	DrawTextRect(style, str, shadowBounds, alpha, align);
+	DrawTextRect(style, str, bounds, color, align);
+}
+
+void UIContext::FillRoundRect(const UI::Drawable &drawable, const Bounds &bounds, float radius) {
+	FillRoundRect(drawable, bounds, radius, RoundCorners::All);
+}
+
+void UIContext::FillRoundRect(const UI::Drawable &drawable, const Bounds &bounds, float radius, RoundCorners corners) {
+	// Only draw if alpha is non-zero.
+	if ((drawable.color & 0xFF000000) == 0)
+		return;
+	switch (drawable.type) {
+	case UI::DRAW_SOLID_COLOR:
+		uidrawbuffer_->DrawRoundRect(bounds, radius, drawable.color, RoundRectStyle::Filled, corners);
+		break;
+	default:
+		// Not supported, draw it square.
+		FillRect(drawable, bounds);
+		break;
+	}
+}
+
+void UIContext::DrawRoundRectMask(const UI::Drawable &drawable, const Bounds &bounds, float radius, RoundCorners corners) {
+	// Only draw if alpha is non-zero.
+	if ((drawable.color & 0xFF000000) == 0)
+		return;
+	if (drawable.type == UI::DRAW_SOLID_COLOR) {
+		uidrawbuffer_->DrawRoundRect(bounds, radius, drawable.color, RoundRectStyle::Mask, corners);
+	}
 }
 
 void UIContext::FillRect(const UI::Drawable &drawable, const Bounds &bounds) {

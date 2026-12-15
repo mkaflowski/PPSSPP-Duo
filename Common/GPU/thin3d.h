@@ -326,6 +326,9 @@ public:
 	void Infest(uint32_t bug) {
 		flags_ |= (1 << bug);
 	}
+	void Cure(uint32_t bug) {
+		flags_ &= ~(1 << bug);
+	}
 	uint32_t MaxBugIndex() const {
 		return (uint32_t)MAX_BUG;
 	}
@@ -339,15 +342,22 @@ public:
 		BROKEN_NAN_IN_CONDITIONAL = 4,
 		COLORWRITEMASK_BROKEN_WITH_DEPTHTEST = 5,
 		BROKEN_FLAT_IN_SHADER = 6,
-		EQUAL_WZ_CORRUPTS_DEPTH = 7,
+		EQUAL_WZ_CORRUPTS_DEPTH = 7,  // Dead: set, but nothing reads it since its workaround was removed (013fc094de).
 		RASPBERRY_SHADER_COMP_HANG = 8,
 		MALI_CONSTANT_LOAD_BUG = 9,
-		SUBPASS_FEEDBACK_BROKEN = 10,
+		SUBPASS_FEEDBACK_BROKEN = 10,  // Dead: set, but nothing reads it since subpass feedback was removed (6d8069dfd1).
 		ADRENO_RESOURCE_DEADLOCK = 12,
 		UNIFORM_INDEXING_BROKEN = 13,  // not a properly diagnosed issue, a workaround attempt: #17386
 		PVR_BAD_16BIT_TEXFORMATS = 14,
 		NO_DEPTH_CANNOT_DISCARD_STENCIL_MALI = 15,
-		EMPTY_RENDERPASS_BROKEN_MALI = 16,
+		EMPTY_RENDERPASS_BROKEN_MALI = 16,  // Dead: set, but VulkanQueueRunner checks for the driver version itself.
+		PVR_UNUSED_DYNAMIC_UBO_OVERRUN = 17,
+		ADRENO_DISCARD_DEPTH_REJECTED = 18,
+		RASTER_DEPTH_COPY_INEXACT = 19,
+		EQUAL_DEPTH_TEST_BROKEN = 20,
+		ADRENO_SAMPLE_SHADING_BROKEN = 21,
+		PVR_MISSING_PASS_DEPENDENCY = 22,
+		PVR_SHADER_COMPILE_RACE = 23,
 		MAX_BUG,
 	};
 
@@ -450,12 +460,42 @@ public:
 	int Height() const { return height_; }
 	int Layers() const { return layers_; }
 	int MultiSampleLevel() const { return multiSampleLevel_; }
+	bool HasDepthStencil() const { return hasDepthStencil_; }
 
 	virtual void UpdateTag(const char *tag) {}
 	virtual const char *Tag() const { return "(no name)"; }
+	virtual bool IsSwapchain() const { return false; }
 
 protected:
 	int width_ = -1, height_ = -1, layers_ = 1, multiSampleLevel_ = 0;
+	bool hasDepthStencil_ = false;
+};
+
+// Something we present to other than the primary backbuffer, like a second window or an external display.
+// Render to it and read it back like a Framebuffer, but don't texture or blit from it. Its size follows
+// the surface (see ResizeSwapchain). Created and destroyed through the DrawContext.
+class Swapchain : public Framebuffer {
+public:
+	bool IsSwapchain() const override { return true; }
+};
+
+// The backbuffer, which every DrawContext has. The backends keep its size.
+class PrimarySwapchain : public Swapchain {
+public:
+	void SetSize(int width, int height) {
+		width_ = width;
+		height_ = height;
+	}
+	const char *Tag() const override { return "BackBuffer"; }
+};
+
+struct SwapchainDesc {
+	WindowSystem winsys;
+	void *data1;  // Like GraphicsContext::InitSurface. For WINDOWSYSTEM_METAL_EXT, the CAMetalLayer.
+	void *data2;
+	int width;  // In pixels.
+	int height;
+	const char *tag;
 };
 
 class Buffer : public RefCountedObject {
@@ -600,7 +640,6 @@ struct DeviceCaps {
 
 	bool anisoSupported;
 	bool depthRangeMinusOneToOne;  // OpenGL style depth
-	bool tesselationShaderSupported;
 	bool dualSourceBlend;
 	bool logicOpSupported;
 	bool depthClampSupported;
@@ -608,6 +647,7 @@ struct DeviceCaps {
 	bool framebufferBlitSupported;
 	bool framebufferDepthCopySupported;
 	bool framebufferSeparateDepthCopySupported;
+	bool framebufferSampleReadSupported = false;  // BindFramebufferSamplesAsTexture works.
 	bool framebufferDepthBlitSupported;
 	bool framebufferStencilBlitSupported;
 	bool framebufferFetchSupported;
@@ -628,6 +668,7 @@ struct DeviceCaps {
 	bool verySlowShaderCompiler;
 	bool fullScreenExclusiveSupported;
 	bool samplerLodControl;
+	bool samplerLodBias = true;  // False if a sampler's LOD bias is ignored (MoltenVK, the portability subset's samplerMipLodBias).
 
 	// Old style, for older GL or Direct3D 9.
 	u32 clipPlanesSupported;
@@ -636,6 +677,7 @@ struct DeviceCaps {
 	int presentMaxInterval; // 1 on many backends
 	bool presentInstantModeChange;
 	PresentMode presentModesSupported;
+	bool multipleSwapchains = false;  // CreateSwapchain works.
 
 	u32 multiSampleLevelsMask;  // Bit n is set if (1 << n) is a valid multisample level. Bit 0 is always set.
 	std::string deviceName;  // The device name to use when creating the thin3d context, to get the same one.
@@ -734,11 +776,16 @@ struct ClippedDraw {
 
 class DrawContext {
 public:
-	virtual ~DrawContext() = default;
+	DrawContext() : primarySwapchain_(new PrimarySwapchain()) {}
+	virtual ~DrawContext() {
+		primarySwapchain_->Release();
+	}
 	bool CreatePresets();
 	void DestroyPresets();
 
 	Bugs GetBugs() const { return bugs_; }
+	// Headless --ignore-gpu-bugs: drop a workaround, to check whether a GPU still needs it.
+	virtual void CureBug(uint32_t bug) { bugs_.Cure(bug); }
 
 	virtual void Wait() {}
 
@@ -746,6 +793,9 @@ public:
 	virtual uint32_t GetDataFormatSupport(DataFormat fmt) const = 0;
 	virtual std::vector<std::string> GetFeatureList() const { return std::vector<std::string>(); }
 	virtual std::vector<std::string> GetExtensionList(bool device, bool enabledOnly) const { return std::vector<std::string>(); }
+	// Installed layers, including implicit ones from other software (overlays, capture tools). With activeOnly,
+	// only those active in the instance; otherwise only the inactive ones.
+	virtual std::vector<std::string> GetLayerList(bool activeOnly) const { return std::vector<std::string>(); }
 	virtual std::vector<std::string> GetDeviceList() const { return std::vector<std::string>(); }
 	virtual std::vector<std::string> GetPresentModeList(std::string_view currentMarkerString) const { return std::vector<std::string>(); }
 	virtual std::vector<std::string> GetSurfaceFormatList() const { return std::vector<std::string>(); }
@@ -817,13 +867,30 @@ public:
 		return DataFormat::R8G8B8A8_UNORM;
 	}
 
+	// The backbuffer. Bind it, measure it and read it back like any other swapchain. Where a Framebuffer
+	// is taken, nullptr also means the backbuffer.
+	Swapchain *GetPrimarySwapchain() const { return primarySwapchain_; }
+
+	// Additional swapchains, presented along with the backbuffer by Present(). Create and destroy them
+	// between frames, on the thread that renders. Check caps.multipleSwapchains.
+	virtual Swapchain *CreateSwapchain(const SwapchainDesc &desc, std::string *error) {
+		*error = "Not supported";
+		return nullptr;
+	}
+	virtual void DestroySwapchain(Swapchain *swapchain) {}
+	virtual void ResizeSwapchain(Swapchain *swapchain, int width, int height) {}
+
 	// These functions should be self explanatory.
-	// Binding a zero render target means binding the backbuffer.
+	// A Swapchain (the backbuffer included) can be bound like a framebuffer, once per frame, and is presented
+	// by Present().
 	// If an fbo has two layers, we bind for stereo rendering ALWAYS. There's no rendering to one layer anymore.
 	virtual void BindFramebufferAsRenderTarget(Framebuffer *fbo, const RenderPassInfo &rp, const char *tag) = 0;
 
 	// binding must be < MAX_TEXTURE_SLOTS (0, 1 are okay if it's 2).
 	virtual void BindFramebufferAsTexture(Framebuffer *fbo, int binding, Aspect aspect, int layer) = 0;
+	// Binds a multisampled framebuffer's color samples, for texelFetch from a sampler with SamplerFlags::MULTISAMPLE.
+	// Check framebufferSampleReadSupported.
+	virtual void BindFramebufferSamplesAsTexture(Framebuffer *fbo, int binding, int layer) {}
 
 	// Framebuffer fetch / input attachment support, needs to be explicit in Vulkan.
 	virtual void BindCurrentFramebufferForColorInput() {}
@@ -835,6 +902,13 @@ public:
 	// In Vulkan, this sets the LOAD_OP or the STORE_OP (depending on stage) of the current render pass instance to DONT_CARE.
 	// channels is a bitwise combination of Aspect::COLOR, DEPTH and STENCIL.
 	virtual void InvalidateFramebuffer(FBInvalidationStage stage, Aspect aspects) {}
+
+	// Draws so far in the current render pass, or -1 if the backend doesn't know. Zero means starting another
+	// pass here costs no store and reload of the current target on a tiled GPU.
+	virtual int GetCurrentPassDrawCount() const { return -1; }
+
+	// Makes the GPU finish the passes before the current one first. For Bugs::PVR_MISSING_PASS_DEPENDENCY.
+	virtual void WaitForPreviousPasses() {}
 
 	// Dynamic state
 	virtual void SetScissorRect(int left, int top, int width, int height) = 0;
@@ -927,6 +1001,12 @@ public:
 	}
 
 protected:
+	// The backends' backbuffer code goes by nullptr.
+	Framebuffer *PrimaryToNull(Framebuffer *fb) const {
+		return fb == primarySwapchain_ ? nullptr : fb;
+	}
+
+	PrimarySwapchain *primarySwapchain_;
 	HistoryBuffer<FrameTimeData, FRAME_TIME_HISTORY_LENGTH> frameTimeHistory_;
 
 	ShaderModule *vsPresets_[VS_MAX_PRESET]{};

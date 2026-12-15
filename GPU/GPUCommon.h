@@ -27,6 +27,7 @@
 
 class FramebufferManagerCommon;
 class TextureCacheCommon;
+struct OutputParams;
 class DrawEngineCommon;
 class VertexDecoder;
 class GraphicsContext;
@@ -81,8 +82,8 @@ public:
 	bool GetCurrentDrawAsDebugVertices(GECommand cmd, GEPrimitiveType prim, GEPrimitiveType *outPrim, int count, std::vector<GPUDebugVertex> *vertices, std::vector<u16> *indices, int *lowerIndexBound, TransformStats *stats, DebugVertexFlags flags) const;
 	int GetCurrentPrim(GEPrimitiveType *prim, GECommand *outCmd) const;  // Return value has the count.
 
-	// FinishInitOnMainThread runs on the main thread, of course.
-	virtual void FinishInitOnMainThread() {}
+	// True while pipelines from the shader cache are still being created, in the background.
+	virtual bool IsLoadingShaderCache() const { return false; }
 
 	Draw::DrawContext *GetDrawContext() {
 		return draw_;
@@ -101,6 +102,7 @@ public:
 	virtual void EndHostFrame();
 
 	void InterruptStart(int listid);
+	void WaitForSubmittedDepth();
 	void InterruptEnd(int listid);
 	void SyncEnd(GPUSyncType waitType, int listid, bool wokeThreads);
 	void EnableInterrupts(bool enable) {
@@ -128,7 +130,13 @@ public:
 	int GetStack(int index, u32 stackPtr);
 	virtual bool GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits);
 	virtual void ResetMatrices();
+	// Whether matrixVisible follows every matrix load. Only the software renderer's does; the others read
+	// gstate's matrices directly.
+	virtual bool TracksVisibleMatrices() const { return false; }
+	void CopyMatricesToVisible();
 	virtual void DoState(PointerWrap &p);
+	// Finishes drawing still queued for PSP memory (the software renderer can hold some past a stall).
+	virtual void FlushPendingDrawing() {}
 	bool BusyDrawing();
 	u32 Continue(bool *runList);
 	u32 Break(int mode);
@@ -142,7 +150,7 @@ public:
 	// For example, a debugger is active.
 	bool ShouldSplitOverGe() const;
 
-	uint32_t SetAddrTranslation(uint32_t value);
+	virtual uint32_t SetAddrTranslation(uint32_t value);
 	uint32_t GetAddrTranslation();
 
 	virtual void SetDisplayFramebuffer(u32 framebuf, u32 stride, GEBufferFormat format) = 0;
@@ -150,6 +158,11 @@ public:
 	virtual void PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config) = 0;
 	virtual void CopyDisplayToOutput(const DisplayLayoutConfig &config) = 0;
 	virtual bool PresentedThisFrame() const = 0;
+	// Presents the display to another output than the primary one, until called with nullptr. Set it
+	// before PrepareCopyDisplayToOutput, which lays out for it.
+	virtual void SetPresentationOutput(const OutputParams *output) {}
+	// Whether the game goes to another output than the primary (SetPresentationOutput), like a TV.
+	virtual bool PresentsToOtherOutput() const { return false; }
 
 	// Invalidate any cached content sourced from the specified range.
 	// If size = -1, invalidate everything.
@@ -160,10 +173,20 @@ public:
 	virtual bool PerformMemorySet(u32 dest, u8 v, int size);
 
 	virtual bool PerformReadbackToMemory(u32 dest, int size);
+	// Reads back the rows covering size bytes from the start of the framebuffer at dest, without waiting for the GPU:
+	// the data can be a frame or so old.
+	bool PerformDelayedReadbackToMemory(u32 dest, int size);
 	virtual bool PerformWriteColorFromMemory(u32 dest, int size);
 
-	virtual void PerformWriteFormattedFromMemory(u32 addr, int size, int width, GEBufferFormat format);
+	// width is the stride. rectWidth, if set, is how many pixels of each row were written, which lets
+	// a write that starts partway into a framebuffer row be uploaded without clobbering the rest.
+	virtual void PerformWriteFormattedFromMemory(u32 addr, int size, int width, GEBufferFormat format, int rectWidth = 0);
+	// The CPU has written a width x height rectangle of pixels at addr, rows stride pixels apart.
+	virtual void PerformWriteRectFromMemory(u32 addr, int stride, int width, int height, GEBufferFormat format);
 	virtual bool PerformWriteStencilFromMemory(u32 dest, int size, WriteStencil flags);
+	// Reads the stencil of whole framebuffer rows into the alpha bytes in RAM, leaving the color alone.
+	// For games that test stencil with the CPU. Only 8888 for now.
+	virtual bool PerformReadbackStencilToMemory(u32 dest, int size);
 
 	// Tells the texture cache that a block copy moved pixels, so it can carry "this is video" from
 	// the source to the destination. Cheap and safe to call for any copy.
@@ -187,6 +210,18 @@ public:
 
 	void Execute_ImmVertexAlphaPrim(u32 op, u32 diff);
 
+	// Matrix loads, with a fast path for the DATA commands following a NUM. SoftGPU has its own.
+	void Execute_WorldMtxNum(u32 op, u32 diff);
+	void Execute_WorldMtxData(u32 op, u32 diff);
+	void Execute_ViewMtxNum(u32 op, u32 diff);
+	void Execute_ViewMtxData(u32 op, u32 diff);
+	void Execute_ProjMtxNum(u32 op, u32 diff);
+	void Execute_ProjMtxData(u32 op, u32 diff);
+	void Execute_TgenMtxNum(u32 op, u32 diff);
+	void Execute_TgenMtxData(u32 op, u32 diff);
+	void Execute_BoneMtxNum(u32 op, u32 diff);
+	void Execute_BoneMtxData(u32 op, u32 diff);
+
 	void Execute_Unknown(u32 op, u32 diff);
 
 	static int EstimatePerVertexCost();
@@ -201,8 +236,15 @@ public:
 		u32 addr;
 		u32 size;
 		int flips;
+		// How much of each row the frame covers from addr on, 0 if not known.
+		u32 rowBytes;
 	};
 	bool IsVideo(u32 addr) const;
+	// How many bytes of video frame there are from addr on, 0 if addr isn't in one.
+	u32 VideoBytesFrom(u32 addr) const;
+	// How much of the first row of a texture at addr the video frames written there cover, in bytes,
+	// counting from addr. 0 if not known.
+	u32 VideoRowBytesFrom(u32 addr, u32 rowBytes) const;
 	bool VideoIsPlaying() const {
 		return !videos_.empty();
 	}
@@ -210,7 +252,7 @@ public:
 		return videos_;
 	}
 
-	virtual void Flush();
+	void Flush();
 
 #ifdef USE_CRT_DBG
 #undef new
@@ -252,6 +294,9 @@ public:
 
 	DisplayList* getList(int listid) {
 		return &dls[listid];
+	}
+	bool IsValidListId(int listid) const {
+		return listid >= 0 && listid < DisplayListMaxCount;
 	}
 
 	const std::list<int> &GetDisplayListQueue() {
@@ -337,11 +382,17 @@ protected:
 	virtual void FastRunLoop(DisplayList &list) = 0;
 
 	bool SlowRunLoop(DisplayList &list);  // Returns false on breakpoint.
+	// Counts the cycles of the commands run since the last update, up to currentPC, and continues at newPC: the
+	// commands between are skipped (a jump), not run. Commands consumed by hand go before currentPC.
 	void UpdatePC(u32 currentPC, u32 newPC);
 	void UpdateState(GPURunState state);
 	void FastLoadBoneMatrix(u32 target);
 	void FlushImm();
 	void DoBlockTransfer(u32 skipDrawReason);
+	// Does a block transfer's copy itself and returns true, when the backend needs to.
+	virtual bool CopyBlockTransfer(u32 srcBasePtr, u32 srcStride, int srcX, int srcY, u32 dstBasePtr, u32 dstStride, int dstX, int dstY, int width, int height, int bpp) {
+		return false;
+	}
 
 	// TODO: Unify this. Vulkan and OpenGL are different due to how they buffer data.
 	virtual void FinishDeferred() {}
@@ -378,7 +429,7 @@ protected:
 	u64 drawCompleteTicks;
 	u64 busyTicks;
 
-	void NoteVideoRange(u32 addr, u32 size);
+	void NoteVideoRange(u32 addr, u32 size, u32 rowBytes = 0);
 	void DecimateVideos();
 	std::vector<VideoInfo> videos_;
 
@@ -386,6 +437,8 @@ protected:
 	u64 startingTicks;
 	u32 cycleLastPC;
 	int cyclesExecuted;
+	// For the 30fps limit: when the last list started. Not saved.
+	u64 paceListStartTicks_ = 0;
 
 	bool resumingFromDebugBreak_ = false;
 	bool dumpNextFrame_ = false;

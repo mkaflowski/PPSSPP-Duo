@@ -17,6 +17,10 @@ You need this whenever the answer to "what does the hardware actually do?" isn't
   On macOS it lives in `~/pspdev` by default and is *not* on `PATH`, so prefix commands with
   `PATH="$HOME/pspdev/bin:$PATH"` or export it once per shell. On macOS you also need
   `brew install libusb-compat`; on Windows, the libusbK driver via Zadig.
+- **On Windows, all of it runs in WSL**, not in Git Bash or PowerShell: the toolchain is in WSL's
+  `~/pspdev`, and the PSP is passed through to WSL with usbipd-win (see "Under WSL" below). Run
+  `gentest.py`, `pspsh` and `make` with `wsl.exe bash -lc '...'` from the repo's `/mnt/c/...` path.
+  `usbipd.exe list` on the Windows side shows whether the PSP ("PSP Type B") is attached to WSL.
 
 Ask the user to connect the PSP and start PSPLink - you can't do it for them. To confirm it's
 there before touching anything else:
@@ -57,6 +61,26 @@ pspsh -p 3000 -e ls                 # sanity check - should list the pspautotest
 
 If `ls` shows `host0:/` contents you have a working chain. If it hangs or shows nothing, PSPLink
 isn't running or the USB driver didn't bind.
+
+**Under WSL** the PSP first has to be passed through from Windows with usbipd-win (steps 10-12 of
+<https://pspdev.github.io/psplink/windows.html>). `Tools/psplink_wsl.sh` does that and then starts
+`usbhostfs_pc` in the current directory, so run it from `pspautotests` in place of the
+`usbhostfs_pc` line above. It asks for a UAC prompt the first time a PSP is shared, and re-attaches
+after a PSPLink reset or a move to another USB port. Running it again is safe, and fixes whatever
+has dropped.
+
+**Two PSPs** (one on 6.60, one on 6.61) can be connected at once. The script then starts a second
+bridge on port 4000 serving `tests/`, and ends by printing which firmware is on which port:
+
+```
+Port 3000: firmware 6.6.0, host0: is /mnt/c/dev/ppsspp/pspautotests
+Port 4000: firmware 6.6.1, host0: is /mnt/c/dev/ppsspp/pspautotests/tests
+```
+
+`gentest.py -p 4000` records on the second PSP. Which PSP gets which port can change after a
+reconnect, so check that output (or `pspsh -p PORT -e pspver`) before recording. Record on 6.61 (see
+below), and when a result might depend on the firmware, run it on both. The one-test-at-a-time rule
+holds across the two PSPs too, except for the paired tests below, whose `record.py` runs both sides.
 
 ## How a test reports its results
 
@@ -182,6 +206,18 @@ python3 test.py --graphics=software io/shortname/shortname
 - **A test that hangs leaves the PSP wedged.** `gentest.py` issues `pspsh -e reset` after a
   timeout, but if you ran the PRX by hand, do that yourself. Default timeout is 10s; raise it with
   `-t SECONDS`.
+- **Bound every wait on the PSP, including the whole command.** A test that hasn't finished in 10
+  seconds is hung; a longer timeout only delays finding out which call blocks. To check whether the
+  PSP is alive, run `pspsh -p 3000 -e ls` in the background and give up after 10 seconds (macOS has
+  no `timeout` command). `gentest.py -t` doesn't cap the run either: its recovery `pspsh -e reset`
+  blocks forever if the PSP is really gone, so put a limit on the shell command as well.
+- **A PSP that doesn't answer may only need the host side restarted.** If it still enumerates over
+  USB (`ioreg -p IOUSB -l -w 0 | grep -i "USB Product Name"` shows "PSP Type B" on macOS), kill
+  `usbhostfs_pc`, start it again from the pspautotests root, and probe once more. Otherwise someone has
+  to restart PSPLink or reconnect the cable.
+- **Never let a test exit with a utility dialog still active.** A dialog left in INIT, RUNNING or
+  FINISHED keeps the utility module busy, and the next `reset` hangs PSPLink until it's restarted by
+  hand. In utility tests, bound every wait, and run a case that might not finish last and alone.
 - **`tests_to_generate` in `gentest.py`** - the list used when you pass no arguments - is stale;
   several paths in it no longer exist. Always name the test you want.
 - **`--sdkver` matters for some APIs.** `gentest.py --sdkver=6060010 --sdkver-func=606` makes the
@@ -189,6 +225,10 @@ python3 test.py --graphics=software io/shortname/shortname
   known version reporting which ones behave differently - a fast way to find version-gated
   behavior. A test can also call `sceKernelSetCompiledSdkVersion*()` mid-run to cover several
   versions in one `.expected`.
+- **On a PSP, printed output is also drawn on the screen**, into the display framebuffer. A GPU test that
+  renders into that framebuffer and prints between draws reads its own text back: each line changed the
+  alpha of a few pixels under it in the next draw, deterministically on the PSP and never in PPSSPP. Set
+  `HAS_DISPLAY = 0` (`extern "C" int HAS_DISPLAY;`, from `common.c`) after setting up the display.
 - **The module must be named `TESTMODULE`** (`common.c` does this) or `gentest.py` prints the load
   line as an unexpected result.
 
@@ -271,12 +311,54 @@ hardware preserves the original case in `d_name` (`readme.txt`) where PPSSPP upp
 uppercase 8.3 (`readme.txt` -> `README~1.TXT`, `MiXeD.txt` -> `MIXED~1.TXT`) where PPSSPP only does
 so on a collision.
 
+## Tests that need two PSPs
+
+The ad hoc tests in `tests/net/adhoc/pair` and `tests/net/inet/pair` need two consoles talking to each
+other. Each test is two programs, `X_host` and `X_client`, built from one `X.inc`, each with its own
+`.expected`. They print only relative facts ("peer", "local"), so the files don't depend on which
+console ran which side.
+
+Both PSPs are connected over USB, each with its own bridge, and the second bridge needs its own base
+port (a bridge takes 8 ports from its base, so 3001 is taken) and its own root, so the two consoles'
+`__testoutput.txt` don't collide. Under WSL, `Tools/psplink_wsl.sh` sets that up (see above).
+Elsewhere:
+
+```bash
+cd pspautotests && usbhostfs_pc -b 3000 &
+cd pspautotests/tests && usbhostfs_pc -b 4000 . &
+```
+
+Which console each bridge claims isn't up to you, and can change after a reconnect; check with
+`pspsh -p 3000 -e pspver`. Then record both sides at once:
+
+```bash
+python3 tests/net/adhoc/pair/record.py --host-port 3000 basic
+python3 tests/net/adhoc/pair/record.py --host-port 3000 net/inet/pair/lan
+```
+
+This is the one case where two test programs run at once - one per console, never two on one PSP.
+Things learned the hard way:
+
+- **Sync the two sides, don't sleep.** `pair.h` has `pairSync(step)`, which exchanges step numbers over a
+  PDP port until both sides have reached the same point. Anything that depends on how fast the other
+  side gets somewhere is a flaky test.
+- **Print buckets, not counts or times.** Radio loss and timing vary: print "45 or more of 50", "1-2s".
+- **Run each pair test twice** and diff the results before believing them.
+- **make doesn't track `.inc` and header dependencies by itself**; the Makefiles here add them. Without
+  that, a change to `pair.h` silently runs the old binary.
+- **Real access points need slack.** The first unicast to a new IP can be lost while ARP resolves, and a
+  weak signal stalls TCP for seconds.
+
+To run the same tests on several PPSSPP instances, see `Tools/adhoc_multi.py` and
+[pspautotests.md](pspautotests.md#multi-console-ad-hoc-tests).
+
 ## Committing
 
 `pspautotests` is a git submodule, so a new test is two commits:
 
-1. Commit and push inside `pspautotests/` (the new test directory, including the built `.prx` and
-   the generated `.expected`).
+1. Commit inside `pspautotests/` (the new test directory, including the built `.prx` and the
+   generated `.expected`), rebase it onto `origin/master`, and push it straight to `master` - no
+   branch, no PR, and no need to ask first.
 2. Commit in the PPSSPP repo, including **both** the `test.py` change and the bumped submodule
    pointer (`git add pspautotests`) - otherwise CI checks out the old submodule and the test
    doesn't exist.

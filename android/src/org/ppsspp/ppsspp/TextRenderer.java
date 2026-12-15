@@ -18,6 +18,8 @@ public class TextRenderer {
 	private static int idGen = 1;
 
 	private static final HashMap<java.lang.Integer, Typeface> fontMap = new HashMap<>();
+	// The native side asks again for every font each time graphics are brought up (every resume).
+	private static final HashMap<String, java.lang.Integer> fontIds = new HashMap<>();
 
 	private static boolean highContrastFontsEnabled = false;
 
@@ -29,6 +31,10 @@ public class TextRenderer {
 	@Keep
 	public static int allocFont(Context ctx, String ttfFile) {
 		try {
+			java.lang.Integer existing = fontIds.get(ttfFile);
+			if (existing != null) {
+				return existing;
+			}
 			Typeface typeFace = Typeface.createFromAsset(ctx.getAssets(), ttfFile);
 			if (typeFace != null) {
 				Log.i(TAG, "Successfully loaded typeface from " + ttfFile);
@@ -37,6 +43,7 @@ public class TextRenderer {
 			}
 			int id = idGen++;
 			fontMap.put(id, typeFace);
+			fontIds.put(ttfFile, id);
 			return id;
 		} catch (Exception e) {
 			Log.e(TAG, "Exception when loading typeface. shouldn't happen but is reported. We just fall back." + e);
@@ -47,12 +54,17 @@ public class TextRenderer {
 	@Keep
 	public static void freeAllFonts() {
 		fontMap.clear();
+		fontIds.clear();
 	}
 
 	public static void init(Context ctx) {
 		Log.i(TAG, "initializing TextDrawerAndroid java side");
-		textPaint = new Paint(Paint.SUBPIXEL_TEXT_FLAG | Paint.ANTI_ALIAS_FLAG);
-		textPaint.setColor(Color.WHITE);
+		// Called for every new activity. With OpenGL the emu thread lives on across those and may be
+		// drawing text with the paint right now, so don't swap it out from under it.
+		if (textPaint == null) {
+			textPaint = new Paint(Paint.SUBPIXEL_TEXT_FLAG | Paint.ANTI_ALIAS_FLAG);
+			textPaint.setColor(Color.WHITE);
+		}
 		highContrastFontsEnabled = Settings.Secure.getInt(ctx.getContentResolver(), "high_text_contrast_enabled", 0) == 1;
 	}
 
@@ -78,7 +90,9 @@ public class TextRenderer {
 			Point sz = measureLine(line, font, textSize);
 			total.x = Math.max(sz.x, total.x);
 		}
-		total.y = (int) (textPaint.descent() - textPaint.ascent()) * lines.length + 2;
+		// Round the total, not the line height: renderText advances by the unrounded height,
+		// and truncating it first cut off the bottom of the last lines of long text.
+		total.y = (int) Math.ceil((textPaint.descent() - textPaint.ascent()) * lines.length) + 2;
 		// Returning a 0 size can create problems when the caller
 		// uses the measurement to create a texture.
 		// Also, clamp to a reasonable maximum size.
@@ -100,7 +114,14 @@ public class TextRenderer {
 		Point s = measure(string, font, textSize);
 		return (s.x << 16) | s.y;
 	}
-	public static int[] renderText(String string, int font, double textSize, int w, int h) {
+
+	public static final int ALIGN_LEFT = 0;
+	public static final int ALIGN_CENTER = 1;
+	public static final int ALIGN_RIGHT = 2;
+
+	// align is one of the ALIGN_ constants above, and only matters for multi-line text.
+	@Keep
+	public static int[] renderText(String string, int font, double textSize, int w, int h, int align) {
 		textPaint.setTypeface(fontMap.get(font));
 		textPaint.setTextSize((float) textSize);
 
@@ -114,6 +135,13 @@ public class TextRenderer {
 		Path path = null;
 		for (String line : lines) {
 			if (!line.isEmpty()) {
+				// measureLine pads every line the same way, so this lines them up with the widest.
+				float x = 1.0f;
+				if (align == ALIGN_CENTER) {
+					x = (w - textPaint.measureText(line)) * 0.5f;
+				} else if (align == ALIGN_RIGHT) {
+					x = w - 1.0f - textPaint.measureText(line);
+				}
 				if (highContrastFontsEnabled) {
 					// This is a workaround for avoiding "High Contrast Fonts" screwing up our
 					// single-channel font rendering.
@@ -121,11 +149,11 @@ public class TextRenderer {
 					if (path == null) {
 						path = new Path();
 					}
-					textPaint.getTextPath(line, 0, line.length(), 1, -textPaint.ascent() + y, path);
+					textPaint.getTextPath(line, 0, line.length(), x, -textPaint.ascent() + y, path);
 					canvas.drawPath(path, textPaint);
 				} else {
 					// Standard text rendering, including emoji. Fine if high contrast fonts are not enabled.
-					canvas.drawText(line, 1, -textPaint.ascent() + y, textPaint);
+					canvas.drawText(line, x, -textPaint.ascent() + y, textPaint);
 				}
 			}
 			y += textPaint.descent() - textPaint.ascent();

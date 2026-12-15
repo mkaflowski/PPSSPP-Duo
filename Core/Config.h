@@ -47,6 +47,7 @@ public:
 	struct PlayTime {
 		int totalTimePlayed;
 		double startTime;  // time_now_d() time
+		double lastUpdateTime;  // time_now_d() time
 		uint64_t lastTimePlayed;  // UTC Unix time for portability.
 	};
 
@@ -54,6 +55,8 @@ public:
 	void Start(std::string_view gameId);
 	void Stop(std::string_view gameId);
 	void Reset(std::string_view gameId);
+	// Call every frame while playing. A long gap between calls (the computer asleep) isn't counted.
+	void Update();
 
 	void Load(const Section *section);
 	void Save(Section *section);
@@ -62,9 +65,11 @@ public:
 
 private:
 	std::map<std::string, PlayTime, std::less<>> tracker_;
+	std::string activeGameId_;
 };
 
 struct ConfigSetting;
+struct ConfigSettingRef;
 
 struct ConfigSectionMeta {
 	ConfigBlock *configBlock;
@@ -85,6 +90,7 @@ struct DisplayLayoutConfig : public ConfigBlock {
 	int iInternalScreenRotation = ROTATION_LOCKED_HORIZONTAL;  // The internal screen rotation angle. Useful for vertical SHMUPs and similar.
 	bool bRotateControlsWithScreen = true;  // Rotate gamepad controls along with the internal screen rotation.
 	bool bIgnoreScreenInsets = true;  // Android: Center screen disregarding insets if this is enabled.
+	std::string sOverlay;  // Overlay (bezel) image id, see GPU/Common/Overlay.h. Empty means off.
 
 	// Deprecated
 	bool bEnableCardboardVR = false; // Cardboard Master Switch
@@ -96,6 +102,7 @@ struct DisplayLayoutConfig : public ConfigBlock {
 	bool InternalRotationIsPortrait() const;
 	bool CanResetToDefault() const override { return true; }
 	bool ResetToDefault(std::string_view blockName) override;
+	std::unique_ptr<ConfigBlock> NewDefault(std::string_view blockName) const override;
 	size_t Size() const override { return sizeof(DisplayLayoutConfig); }  // For sanity checks
 };
 
@@ -103,6 +110,7 @@ struct TouchControlConfig : public ConfigBlock {
 	constexpr TouchControlConfig() {
 		// Hide all extras and custom buttons by default.
 		touchRightAnalogStick.show = false;
+		touchHomeKey.show = false;
 		for (size_t i = 0; i < CUSTOM_BUTTON_COUNT; i++) {
 			touchCustom[i].show = false;
 		}
@@ -118,6 +126,7 @@ struct TouchControlConfig : public ConfigBlock {
 
 	ConfigTouchPos touchStartKey;
 	ConfigTouchPos touchSelectKey;
+	ConfigTouchPos touchHomeKey;
 	ConfigTouchPos touchFastForwardKey;
 	ConfigTouchPos touchLKey;
 	ConfigTouchPos touchRKey;
@@ -143,6 +152,7 @@ struct TouchControlConfig : public ConfigBlock {
 
 	bool CanResetToDefault() const override { return true; }
 	bool ResetToDefault(std::string_view blockName) override;
+	std::unique_ptr<ConfigBlock> NewDefault(std::string_view blockName) const override;
 	size_t Size() const override { return sizeof(TouchControlConfig); }  // For sanity checks
 };
 
@@ -156,11 +166,12 @@ struct GestureControlConfig : public ConfigBlock {
 	float fSwipeSensitivity = 1.0f;
 	float fSwipeSmoothing = 0.5f;
 	int iDoubleTapGesture = 0;
-	bool bAnalogGesture = false;
+	int iAnalogGesture = (int)AnalogGestureStick::OFF;
 	float fAnalogGestureSensitivity = 1.0f;
 
 	bool CanResetToDefault() const override { return true; }
 	bool ResetToDefault(std::string_view blockName) override;
+	std::unique_ptr<ConfigBlock> NewDefault(std::string_view blockName) const override;
 	size_t Size() const override { return sizeof(GestureControlConfig); }  // For sanity checks
 };
 
@@ -179,13 +190,23 @@ public:
 
 	int iRunCount; // To be used to for example check for updates every 10 runs and things like that.
 
+	// Use dev-store.ppsspp.org for the Homebrew Store (--dev-store). Not saved.
+	bool bDevStore = false;
+	// Shown on the main and About screens instead of PPSSPP_GIT_VERSION (--version-override). Not saved.
+	std::string sVersionOverride;
+	// No Exit button on the main screen, like the iOS App Store build (--no-exit-button). Not saved.
+	bool bHideExitButton = false;
+
 	// Debugger
 	bool bAutoRun;  // start immediately
 	bool bBreakOnFrameTimeout;  // not saved
+	// Sample the JIT and write a report of the hottest blocks to this file. Not saved.
+	std::string sJitProfileFile;
+	// After this many flips, time recompiling the whole JIT cache (--jit-bench). Not saved.
+	int iJitBenchFlip = 0;
 
 	// General
 	bool bScreenshotsAsPNG;
-	bool bUseFFV1;
 	bool bDumpFrames;
 	bool bDumpVideoOutput;
 	bool bDumpAudio;
@@ -231,6 +252,8 @@ public:
 
 	bool bFastMemory;
 	int iCpuCore;
+	// Run homebrew's Media Engine code (Core/MIPS/MeCore.h). Global for now, in developer settings.
+	bool bEmulateMediaEngine;
 	bool bCheckForNewVersion;
 	bool bWow64WarningDismissed;
 	bool bForceLagSync;
@@ -242,13 +265,16 @@ public:
 	bool bDisableHTTPS;
 
 	bool bShrinkIfWindowSmall;
-	bool bSeparateSASThread;
+	bool bSASMixingThread;
 	int iIOTimingMethod;
 	int iLockedCPUSpeed;
 	bool bAutoSaveSymbolMap;
 	bool bCompressSymbols;
 	bool bCacheFullIsoInRam;
 	bool bAutoUpgradeFirmware;
+	// The game screen's "Compress game" (UI/GamePacker.h).
+	int iCSOPreset;  // CSOCompress::Preset: 0 = Best, 1 = PSP Compatible
+	bool bPackKeepOriginal;
 	int iRemoteISOPort; // Also used for serving a local remote debugger.
 	std::string sLastRemoteISOServer;
 	int iLastRemoteISOPort;
@@ -266,12 +292,19 @@ public:
 	int iAskForExitConfirmationAfterSeconds;
 	int iUIScaleFactor;  // In 8ths of powers of two.
 	int iDisableHLE;
+	bool bLLEUtilityDialogs;  // Experimental: run the firmware's utility.prx for MsgDialog and OSK.
 	int iForceEnableHLE;  // The opposite of DisableHLE: puts the HLE back for a module that has graduated to always running for real. Saved as ForceEnableHLEFlags, and the way out if one of those turns out to break a game.
 
 	int iScreenRotation;  // Screen rotation lock. Only supported on Android and possibly other mobile platforms.
 
 	std::string sReportHost;
 	std::vector<std::string> vPinnedPaths;
+	// Android: the content URIs that home screen shortcuts were most recently created for or launched with, newest
+	// first. Their file grants are never released (see ContentUri.manageUriGrants).
+	std::vector<std::string> vShortcutUris;
+	static constexpr int MAX_SHORTCUT_URIS = 64;  // An eighth of Android's limit on persisted URI grants.
+	// Moves the URI to the front. Returns true if it wasn't in the list before.
+	bool AddShortcutUri(std::string_view uri);
 	std::string sLanguageIni;
 
 	std::string sIgnoreCompatSettings;
@@ -280,7 +313,9 @@ public:
 
 	// GFX
 	int iGPUBackend;
+	int iExternalDisplay;  // ExternalDisplayMode
 	std::string sCustomDriver;
+	int iAdrenoEnvVars;  // AdrenoEnvVars
 	std::string sFailedGPUBackends;  // NOT stored in ppsspp.ini anymore!
 	std::string sDisabledGPUBackends;
 	// We have separate device parameters for each backend so it doesn't get erased if you switch backends.
@@ -301,7 +336,6 @@ public:
 	bool bLowLatencyPresent;
 
 	bool bSoftwareRendering;
-	bool bSoftwareRenderingJit;
 	bool bSoftwareDisableDithering;
 	bool bHardwareTransform;
 	bool bVendorBugChecksEnabled;
@@ -356,13 +390,21 @@ public:
 	int iTexScalingType; // 0 = xBRZ, 1 = Hybrid
 	bool bTexDeposterize;
 	bool bTexHardwareScaling;
-	int iFpsLimit1;
-	int iFpsLimit2;
-	int iAnalogFpsLimit;
+	// In percent of normal speed. 0 means unlimited, and negative (not for analog) disabled.
+	int iAltSpeedPercent1;
+	int iAltSpeedPercent2;
+	int iAnalogAltSpeedPercent;
+	// The old frame rate based settings. Only read, to migrate them.
+	int iLegacyFpsLimit1;
+	int iLegacyFpsLimit2;
+	int iLegacyAnalogFpsLimit;
 	int iMaxRecent;
 	int iCurrentStateSlot;
 	int iRewindSnapshotInterval;
 	bool bUISound;
+	int iUISoundStyle;  // UISoundStyle
+	int iHomeScreenStyle;  // HomeScreenStyle
+	bool bGameBootAnimation;
 	bool bEnableStateUndo;
 	bool bConfirmLoadState;
 	std::string sStateLoadUndoGame;
@@ -381,8 +423,9 @@ public:
 	float fRemoteScrollPosition;
 	bool bReportAccurateFreeStorageSpace;
 	int iBloomHack; //0 = off, 1 = safe, 2 = balanced, 3 = aggressive
+	float fFieldOfViewPercentage;
+	float fProjectionAspectRatio;  // Relative to 480:272.
 	int iSkipGPUReadbackMode;  // 0 = off, 1 = skip, 2 = to texture
-	int iSplineBezierQuality; // 0 = low , 1 = Intermediate , 2 = High
 	bool bShaderCache;  // Hidden ini-only setting, useful for debugging shader compile times.
 	bool bUberShaderVertex;
 	int iDefaultTab;
@@ -403,6 +446,7 @@ public:
 	bool bGfxDebugOutput;
 	int iInflightFrames;
 	bool bRenderDuplicateFrames;
+	int iLimitFrameRateTo30;  // FrameRateLimit30
 	bool bRenderMultiThreading;
 
 	// HW debug
@@ -428,7 +472,14 @@ public:
 	int iAchievementVolume;
 	int iAltSpeedVolume;
 
+	// Filter the SAS reverb's rate conversions to and from 22khz. Off gives the hardware's
+	// unfiltered decimation and zero-stuffing. No UI.
+	bool bReverbFilter;
+
 	bool bExtraAudioBuffering;  // For bluetooth
+	// Android only.
+	int iAndroidAudioApi;  // AndroidAudioApi
+	bool bAndroidAudioMMap;
 	std::string sAudioDevice;
 	bool bAutoSwitchAudioDevice;
 	bool bUseOldAtrac;
@@ -436,6 +487,7 @@ public:
 	// iOS only for now
 	bool bAudioMixWithOthers;
 	bool bAudioRespectSilentMode;
+	bool bMuteOnLostFocus;  // Desktop only, see AudioCommon.h.
 
 	// UI
 	bool bShowDebuggerOnLoad;
@@ -443,10 +495,10 @@ public:
 	bool bShowRegionOnGameIcon;
 	bool bShowIDOnGameIcon;
 	float fGameGridScale;
+	float fGameListScale;
 	int iBackgroundAnimation;  // enum BackgroundAnimation
 	bool bTransparentBackground;
 	int iSettingsCurrentTab;
-	int iDeveloperSettingsCurrentTab;
 
 	std::string sThemeName;
 
@@ -470,12 +522,15 @@ public:
 	// 0 - no tilt, 1 - analog stick, 2 - D-Pad, 3 - Action Buttons (Tri, Cross, Square, Circle)
 	int iTiltInputType;
 	bool bTiltInputEnabled;
+	bool bTiltUseGyro;
 
-	// The four tabs (including Remote last)
-	bool bGridView1;
-	bool bGridView2;
-	bool bGridView3;
-	bool bGridView4;
+	// The four tabs (including Remote last). Values from GameBrowserViewMode.
+	int iGameBrowserView1;
+	int iGameBrowserView2;
+	int iGameBrowserView3;
+	int iGameBrowserView4;
+	// The old GridView bool, only read, to migrate to iGameBrowserView4. -1 if missing.
+	int iLegacyGridView4;
 
 	// Right analog binding
 	int iRightAnalogUp;
@@ -574,29 +629,65 @@ public:
 	// Risky JIT optimizations
 	bool bDiscardRegsOnJRRA;
 
-	// SystemParam
+	// SystemParam settings - well, they are queries by systemparam but they're actually stored in the registry.
+	// So now, we mirror these out into the actual registry.
+	int iSceRegCategoryVersion;  // The version of the registry. Resets to 1 if you install an older firmware. The system will reject too-new regs and rewrite too-old ones.
+
 	std::string sNickName;  // AdHoc and system nickname
 	std::string sMACAddress;
+	// The Fuse ID of the PSP a game patch was installed on (12 hex digits), to decrypt it with.
+	std::string sFuseID;
 
 	int iLanguage;
 	int iTimeFormat;
 	int iDateFormat;
-	int iTimeZone;
+	int iTimeZoneOffset;
+	std::string sTimeZoneArea;
 	bool bDayLightSavings;
 	int iButtonPreference;
 	int iLockParentalLevel;
 	bool bEncryptSave;
+	// /CONFIG/SYSTEM/umd_autoboot: whether the VSH starts an inserted disc by itself.
+	bool bVshUmdAutoboot;
+	int iXmbDiscImageSource;  // XmbDiscImageSource
+	// /CONFIG/SYSTEM/XMB (language and button_assign are iLanguage and iButtonPreference).
+	int iXmbThemeType;
+	int iXmbThemeColorMode;
+	int iXmbThemeWallpaperMode;
+	int iXmbThemeSystemColor;
+	int iXmbThemeCustomThemeMode;
+	// /CONFIG/VIDEO (UMD Video). The languages are two-letter codes, "00" meaning the disc's own.
+	std::string sXmbVideoMenuLanguage;
+	std::string sXmbVideoAudioLanguage;
+	std::string sXmbVideoSubtitleLanguage;
+	int iXmbVideoAppendedVolume;
+	bool bXmbVideoLRButtonEnable;
+	bool bXmbVideoListPlayMode;
+	int iXmbVideoTitleDisplayMode;
+	// /CONFIG/PHOTO/slideshow_speed
+	int iXmbPhotoSlideshowSpeed;
+	// /CONFIG/SYSTEM/CHARACTER_SET: code page indices, for file names and for text in files.
+	int iXmbCharsetOem;
+	int iXmbCharsetAnsi;
+	// /CONFIG/SYSTEM/LOCK/password: four digits.
+	std::string sXmbLockPassword;
 
 	// Networking
 	bool bEnableAdhocServer;
 	std::string sProAdhocServer;
 	int iAdhocServerRelayMode;
+	bool bAdhocUseUdp;
+	bool bAdhocRelayModeEnetPdpReliable;
 	bool bAdhocServerShowPlayerPorts;
 	std::string sInfrastructureDNSServer;
 	std::string sInfrastructureUsername;  // Username used for Infrastructure play. Different restrictions.
 	bool bInfrastructureAutoDNS;
 	bool bAllowSavestateWhileConnected;  // Developer option, ini-only. No normal users need this, it's always wrong to save/load state when online.
 	bool bAllowSpeedControlWhileConnected;  // Useful in some games but not recommended.
+	// Developer options, ini-only: simulate a slower network for the ad hoc datagrams received.
+	int iAdhocSimDelayMs;  // Added to every datagram's delivery, in emulated time.
+	int iAdhocSimJitterMs;  // Up to this much more, at random (order is kept).
+	int iAdhocSimLossPercent;  // Datagrams dropped.
 
 	std::string sAdhocServerListUrl;
 	std::vector<std::string> vCustomAdhocServerList;
@@ -629,9 +720,9 @@ public:
 	bool bEnableVR;
 	bool bEnable6DoF;
 	bool bEnableStereo;
+	bool bSwapStereoEyes;
 	bool bEnableImmersiveVR;
 	bool bForce72Hz;
-	bool bForceVR;
 	bool bManualForceVR;
 	bool bPassthrough;
 	bool bRescaleHUD;
@@ -641,7 +732,6 @@ public:
 	float fCameraPitch;
 	float fCanvasDistance;
 	float fCanvas3DDistance;
-	float fFieldOfViewPercentage;
 	float fHeadUpDisplayScale;
 
 	// Debugger
@@ -745,10 +835,13 @@ public:
 
 	bool HasGameConfig(std::string_view gameId);
 	bool IsGameSpecific() const { return !gameId_.empty(); }
+	// False if the last Load() couldn't read the ini (missing, or the memory stick isn't reachable) and fell back to defaults.
+	bool LoadedFromFile() const { return loadedFromFile_; }
 
 	void SetSearchPath(const Path &path);
 
 	void UpdateIniLocation(const char *iniFileName = nullptr, const char *controllerIniFilename = nullptr);
+	const Path &IniFilename() const { return iniFilename_; }
 
 	bool SupportsUpgradeCheck() const;
 	// PPSSPP Duo builds (tagged duo-v*) check the fork's GitHub releases instead of ppsspp.org.
@@ -763,7 +856,7 @@ public:
 	int NextValidBackend();
 	bool IsBackendEnabled(GPUBackend backend);
 
-	bool LoadAppendedConfig();
+	bool LoadAppendedConfig(bool save = true);
 	void SetAppendedConfigIni(const Path &path) { appendedConfigFileName_ = path; }
 	void UpdateAfterSettingAutoFrameSkip();
 	void NotifyUpdatedCpuCore();
@@ -783,11 +876,23 @@ public:
 		return orientation == DeviceOrientation::Portrait ? touchControlsPortrait : touchControlsLandscape;
 	}
 
-	static int GetDefaultValueInt(int *configSetting);
+	// Finds the setting a pointer into g_Config (or one of its blocks) points to. Null if it isn't one.
+	static const ConfigSettingRef *FindSetting(const void *ptr);
+	static int GetDefaultValueInt(const int *configSetting);
+	static float GetDefaultValueFloat(const float *configSetting);
+	// Sets the setting that ptr points to back to its default. Returns true if that changed it.
+	static bool RestoreSettingToDefault(void *ptr);
 
 	void DoNotSaveSetting(void *configSetting) {
 		settingsNotToSave_.push_back(configSetting);
 	}
+
+	// Sets every bool setting with this ini key (in any section) to value for the rest of the run, also
+	// over game-specific configs, and doesn't save it. False if there's no such setting.
+	bool ForceBoolSetting(std::string_view iniKey, bool value);
+	// Resets the touch control layouts (like the Reset button on the layout screen) for the rest of the
+	// run, also over game-specific configs, and doesn't save them.
+	void ForceDefaultTouchLayout();
 
 private:
 	void LoadStandardControllerIni();
@@ -798,7 +903,7 @@ private:
 
 	friend struct ConfigSetting;
 
-	static std::map<const void *, std::pair<const ConfigBlock *, const ConfigSetting *>> &getPtrLUT();
+	static std::map<const void *, ConfigSettingRef> &getPtrLUT();
 
 	// Applies defaults for missing settings.
 	void ReadAllSettings(const IniFile &iniFile);
@@ -813,18 +918,30 @@ private:
 	// Always the paths to the main configs, doesn't change with game-specific overlay.
 	Path iniFilename_;
 	Path controllerIniFilename_;
+	bool loadedFromFile_ = false;
 
 	Path searchPath_;
 	Path appendedConfigFileName_;
 	// A set make more sense, but won't have many entry, and I dont want to include the whole std::set header here
 	std::vector<std::string> appendedConfigUpdatedGames_;
 	std::vector<void *> settingsNotToSave_;
+	std::vector<std::pair<bool *, bool>> forcedBools_;
+	bool forceDefaultTouchLayout_ = false;
 
 	bool ShouldSaveSetting(const void *configSetting) const;
 };
 
 std::string CreateRandMAC();
 std::string DefaultProAdhocServer();
+
+// The frame rate limit for an alternative speed. Unlimited (0) and disabled (negative) stay as they are.
+inline int AltSpeedPercentToFps(int percent) {
+	if (percent <= 0) {
+		return percent;
+	}
+	int fps = (percent * 60 + 50) / 100;
+	return fps < 1 ? 1 : fps;
+}
 
 // TODO: Find a better place for this.
 extern http::RequestManager g_DownloadManager;

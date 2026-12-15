@@ -15,7 +15,11 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <string>
 #include <map>
@@ -388,6 +392,12 @@ public:
 	}
 
 	void DebugAnnotate(const char *annotation) override;
+	void CureBug(uint32_t bug) override {
+		DrawContext::CureBug(bug);
+		// The render manager and the context keep their own copies of these.
+		renderManager_.SetSampleShadingBroken(bugs_.Has(Bugs::ADRENO_SAMPLE_SHADING_BROKEN));
+		vulkan_->SetSerializeShaderCompiles(bugs_.Has(Bugs::PVR_SHADER_COMPILE_RACE));
+	}
 	void Wait() override {
 		vkDeviceWaitIdle(vulkan_->GetDevice());
 	}
@@ -457,9 +467,14 @@ public:
 	bool CopyFramebufferToMemory(Framebuffer *src, Aspect aspects, int x, int y, int w, int h, Draw::DataFormat format, void *pixels, int pixelStride, ReadbackMode mode, const char *tag) override;
 	DataFormat PreferredFramebufferReadbackFormat(Framebuffer *src) override;
 
+	Swapchain *CreateSwapchain(const SwapchainDesc &desc, std::string *error) override;
+	void DestroySwapchain(Swapchain *swapchain) override;
+	void ResizeSwapchain(Swapchain *swapchain, int width, int height) override;
+
 	// These functions should be self explanatory.
 	void BindFramebufferAsRenderTarget(Framebuffer *fbo, const RenderPassInfo &rp, const char *tag) override;
 	void BindFramebufferAsTexture(Framebuffer *fbo, int binding, Aspect channelBit, int layer) override;
+	void BindFramebufferSamplesAsTexture(Framebuffer *fbo, int binding, int layer) override;
 
 	void GetFramebufferDimensions(Framebuffer *fbo, int *w, int *h) override;
 
@@ -523,6 +538,10 @@ public:
 		return frameCount_;
 	}
 
+	int GetCurrentPassDrawCount() const override {
+		return renderManager_.GetCurrentPassDrawCount();
+	}
+
 	void FlushState() override {}
 
 	void ResetStats() override {
@@ -555,6 +574,7 @@ public:
 
 	std::vector<std::string> GetFeatureList() const override;
 	std::vector<std::string> GetExtensionList(bool device, bool enabledOnly) const override;
+	std::vector<std::string> GetLayerList(bool activeOnly) const override;
 
 	uint64_t GetNativeObject(NativeObject obj, void *srcObject) override;
 
@@ -744,7 +764,7 @@ VulkanTexture *VKContext::GetNullTexture() {
 		TextureCopyBatch batch;
 		nullTexture_->CopyBufferToMipLevel(cmdInit, &batch, 0, w, h, 0, bindBuf, bindOffset, w);
 		nullTexture_->FinishCopyBatch(cmdInit, &batch);
-		nullTexture_->EndCreate(cmdInit, false, VK_PIPELINE_STAGE_TRANSFER_BIT);
+		nullTexture_->EndCreate(cmdInit, VK_PIPELINE_STAGE_TRANSFER_BIT);
 	}
 	return nullTexture_;
 }
@@ -850,7 +870,7 @@ bool VKTexture::Create(VkCommandBuffer cmd, VulkanBarrierBatch *postBarriers, Vu
 			layout = VK_IMAGE_LAYOUT_GENERAL;
 		}
 	}
-	vkTex_->EndCreate(cmd, false, VK_PIPELINE_STAGE_TRANSFER_BIT, layout);
+	vkTex_->EndCreate(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, layout);
 	return true;
 }
 
@@ -943,6 +963,38 @@ static DataFormat DataFormatFromVulkanDepth(VkFormat fmt) {
 	return DataFormat::UNDEFINED;
 }
 
+// Rogue (Series6 to Series9) GPUs are named G, maybe a type letter, then four digits starting with the series:
+// G6200, GX6250, GE8320, GT7600, GM9446. Their Vulkan device names usually say Rogue too ("PowerVR Rogue
+// GE8320"). Series8XT and 9XT (GT8xxx, GT9xxx) are Furian, and the later families are named differently
+// (BXM-8-256). A GPU we don't recognize counts as not Rogue, so families yet to come don't get Rogue's
+// workarounds. Older drivers call B-Series GPUs Rogue too ("PowerVR Rogue BXE-4-32", in reports to
+// report.ppsspp.org from drivers 1.437 and 1.473), so a B, C or D-Series name rules Rogue out first.
+static bool IsPowerVRRogue(const char *deviceName) {
+	for (const char *p = deviceName; p[0] && p[1] && p[2]; p++) {
+		if ((p[0] == 'B' || p[0] == 'C' || p[0] == 'D') && p[1] == 'X' && isupper((unsigned char)p[2]) && p[3] == '-' &&
+			(p == deviceName || p[-1] == ' ')) {
+			return false;
+		}
+	}
+	if (strstr(deviceName, "Rogue")) {
+		return true;
+	}
+	for (const char *p = deviceName; *p; p++) {
+		if (p[0] != 'G' || (p != deviceName && p[-1] != ' ')) {
+			continue;
+		}
+		const char *d = p + 1;
+		const char type = *d;
+		if (type == 'X' || type == 'E' || type == 'T' || type == 'M') {
+			d++;
+		}
+		if (d[0] >= '6' && d[0] <= '9' && isdigit((unsigned char)d[1]) && isdigit((unsigned char)d[2]) && isdigit((unsigned char)d[3]) && !isdigit((unsigned char)d[4])) {
+			return !(type == 'T' && d[0] >= '8');
+		}
+	}
+	return false;
+}
+
 VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 	: vulkan_(vulkan), renderManager_(vulkan, useRenderThread, frameTimeHistory_) {
 	shaderLanguageDesc_.Init(GLSL_VULKAN);
@@ -956,7 +1008,6 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 	caps_.coordConvention = CoordConvention::Vulkan;
 	caps_.setMaxFrameLatencySupported = true;
 	caps_.anisoSupported = vulkan->GetDeviceFeatures().enabled.standard.samplerAnisotropy != 0;
-	caps_.tesselationShaderSupported = vulkan->GetDeviceFeatures().enabled.standard.tessellationShader != 0;
 	caps_.dualSourceBlend = vulkan->GetDeviceFeatures().enabled.standard.dualSrcBlend != 0;
 	caps_.depthClampSupported = vulkan->GetDeviceFeatures().enabled.standard.depthClamp != 0;
 
@@ -973,7 +1024,8 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 	caps_.framebufferDepthBlitSupported = vulkan->GetDeviceInfo().canBlitToPreferredDepthStencilFormat;
 	caps_.framebufferStencilBlitSupported = caps_.framebufferDepthBlitSupported;
 	caps_.framebufferDepthCopySupported = true;   // Will pretty much always be the case.
-	caps_.framebufferSeparateDepthCopySupported = true;   // Will pretty much always be the case.
+	caps_.framebufferSeparateDepthCopySupported = true;
+	caps_.framebufferSampleReadSupported = true;   // Will pretty much always be the case.
 	// This doesn't affect what depth/stencil format is actually used, see VulkanQueueRunner.
 	caps_.preferredDepthBufferFormat = DataFormatFromVulkanDepth(vulkan->GetDeviceInfo().preferredDepthStencilFormat);
 	caps_.texture3DSupported = true;
@@ -987,6 +1039,9 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 	caps_.sampleRateShadingSupported = vulkan->GetDeviceFeatures().enabled.standard.sampleRateShading != 0;
 	caps_.textureSwizzleSupported = true;
 	caps_.samplerLodControl = true;
+	if (vulkan->Extensions().KHR_portability_subset) {
+		caps_.samplerLodBias = vulkan->GetDeviceFeatures().available.portabilitySubset.samplerMipLodBias;
+	}
 
 	// Note that it must also be enabled on the pipelines (which we do).
 	caps_.provokingVertexLast = vulkan->GetDeviceFeatures().enabled.provokingVertex.provokingVertexLast;
@@ -996,6 +1051,8 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 	caps_.presentMaxInterval = 1;
 	caps_.presentInstantModeChange = false;  // TODO: Fix this with some work in VulkanContext
 	caps_.presentModesSupported = (PresentMode)0;
+	// Additional swapchains go with a real main one.
+	caps_.multipleSwapchains = vulkan->GetPresentation() == nullptr;
 
 	if (vulkan->GetPresentation()) {
 		// No real present modes exist in this model (the host, e.g. libretro, owns real presentation
@@ -1057,19 +1114,41 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
     caps_.deviceID = deviceProps.deviceID;
 
     if (caps_.vendor == GPUVendor::VENDOR_QUALCOMM) {
-		turnip = containsNoCase(deviceProps.deviceName, "turnip");
+		// Mesa's Turnip driver gets none of the Qualcomm driver's workarounds. Its device name doesn't always say
+		// Turnip ("Adreno 830 (git-62ac221a33)/unknown", "PurpleVK-public Adreno 740" in report.ppsspp.org), but its
+		// driver ID does.
+		turnip = vulkan->GetPhysicalDeviceProperties().driverID == VK_DRIVER_ID_MESA_TURNIP || containsNoCase(deviceProps.deviceName, "turnip");
 
-		if (caps_.deviceID < 0x6000000) { // On sub 6xx series GPUs, disallow multisample.
+		if (!turnip && caps_.deviceID < 0x6000000) { // On sub 6xx series GPUs, disallow multisample.
 			INFO_LOG(Log::G3D, "Multisampling was disabled due to old driver version (Adreno)");
 			multisampleAllowed = false;
 		}
 
 		// Adreno 5xx devices, all known driver versions, fail to discard stencil when depth write is off.
 		// See: https://github.com/hrydgard/ppsspp/pull/11684
-		if (deviceProps.deviceID >= 0x05000000 && deviceProps.deviceID < 0x06000000) {
+		if (!turnip && deviceProps.deviceID >= 0x05000000 && deviceProps.deviceID < 0x06000000) {
 			if (deviceProps.driverVersion < 0x80180000) {
 				bugs_.Infest(Bugs::NO_DEPTH_CANNOT_DISCARD_STENCIL_ADRENO);
 			}
+		}
+		// The bug is back on the 8xx and on the Snapdragon X laptops: Silent Hill: Origins lost its flashlight.
+		// Seen on Adreno 840 (driver 512.842.19) and Adreno X1-85 (Windows, 512.827.0); the 630 doesn't have it.
+		// Also set on the 7xx, which we haven't been able to check (the workaround is cheap). Newer device IDs
+		// are chip IDs (0x44050a31 on the 840, 0x36334330 on the X1-85), so go by the name ("Adreno (TM) 840",
+		// "Qualcomm(R) Adreno(TM) X1-85 GPU").
+		const char *adreno = strstr(deviceProps.deviceName, "Adreno");
+		const char *modelDigits = adreno ? strpbrk(adreno, "0123456789") : nullptr;
+		const int adrenoModel = modelDigits ? atoi(modelDigits) : 0;
+		const bool adrenoX = modelDigits && modelDigits[-1] == 'X';
+		if (!turnip && ((adrenoModel >= 700 && adrenoModel < 900) || adrenoX)) {
+			bugs_.Infest(Bugs::NO_DEPTH_CANNOT_DISCARD_STENCIL_ADRENO);
+		}
+		// With MSAA, per-sample shading (which we turn on for draws that can discard) corrupts the image in small
+		// blocks, in draws of all kinds: OutRun 2006's car, scenery and HUD, Colin McRae's trees. Seen on Adreno 840
+		// (driver 512.842.19) and the Quest 2's 650 (driver 819); the 630 (driver 415) was fine. The 7xx is unchecked,
+		// so it gets the same treatment as the rest.
+		if (!turnip && ((adrenoModel >= 600 && adrenoModel < 900) || adrenoX)) {
+			bugs_.Infest(Bugs::ADRENO_SAMPLE_SHADING_BROKEN);
 		}
 		// Color write mask not masking write in certain scenarios with a depth test, see #10421.
 		// Known still present on driver 0x80180000 and Adreno 5xx (possibly more.)
@@ -1077,10 +1156,22 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 		if (!turnip && (deviceProps.driverVersion < 0x801EA000 || deviceProps.deviceID < 0x06000000))
 			bugs_.Infest(Bugs::COLORWRITEMASK_BROKEN_WITH_DEPTHTEST);
 
+		// The light ubershader's loop over the lights gives wrong lighting (LittleBigPlanet's Sackboy and scenery came
+		// out pale). Seen on Adreno 506 with a Vulkan 1.0.20 driver; the per-light shaders are fine.
+		if (!turnip && deviceProps.deviceID >= 0x05000000 && deviceProps.deviceID < 0x06000000)
+			bugs_.Infest(Bugs::UNIFORM_INDEXING_BROKEN);
+
+		// A draw that can discard and writes depth gets rejected by the early depth test after one that tested
+		// the other way (GEQUAL, then LESS), though the depth buffer holds what it should. Hitman Reborn Battle
+		// Arena 2's HUD bars went missing. Seen on Adreno 630 with driver 415; the 506 is fine.
+		if (!turnip && deviceProps.deviceID >= 0x06000000 && deviceProps.deviceID < 0x07000000)
+			bugs_.Infest(Bugs::ADRENO_DISCARD_DEPTH_REJECTED);
+
 		// Trying to follow all the rules in https://registry.khronos.org/vulkan/specs/1.3/html/vkspec.html#synchronization-pipeline-barriers-subpass-self-dependencies
 		// and https://registry.khronos.org/vulkan/specs/1.3/html/vkspec.html#renderpass-feedbackloop, but still it doesn't
 		// quite work - artifacts on triangle boundaries on Adreno.
-		bugs_.Infest(Bugs::SUBPASS_FEEDBACK_BROKEN);
+		if (!turnip)
+			bugs_.Infest(Bugs::SUBPASS_FEEDBACK_BROKEN);
 	} else if (caps_.vendor == GPUVendor::VENDOR_AMD) {
 		// See issue #10074, and also #10065 (AMD) and #10109 for the choice of the driver version to check for.
 		if (deviceProps.driverVersion < 0x00407000) {
@@ -1102,7 +1193,8 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 
 		// Nearly identical to the the Adreno bug, see #13833 (Midnight Club map broken) and other issues.
 		// It has the additional caveat that combining depth writes with NEVER depth tests crashes the driver.
-		// Reported fixed in major version 40 - let's add a check once confirmed.
+		// Reported fixed in major version 40, but a Mali-G57 with driver r54 still has it (The Simpsons Game,
+		// OutRun 2006's water, Syphon Filter: Logan's Shadow), as does a G78 with r38.
 		bugs_.Infest(Bugs::NO_DEPTH_CANNOT_DISCARD_STENCIL_MALI);
 
 		// This started in driver 31 or 32, fixed in 40 - let's add a check once confirmed.
@@ -1130,6 +1222,30 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 	} else if (caps_.vendor == GPUVendor::VENDOR_IMGTEC) {
 		// Not sure about driver versions, so let's just ban, impact is tiny.
 		bugs_.Infest(Bugs::PVR_BAD_16BIT_TEXFORMATS);
+		// At draw time, the driver writes the address of every dynamic UBO in the bound descriptor set into a
+		// table it sized for the ones the shader stage uses, so a stage that skips one runs off the end of it.
+		// Seen on a BXM-8-256 (Moto G54): a page fault in vkCmdDrawIndexed every few seconds in F1 2009.
+		bugs_.Infest(Bugs::PVR_UNUSED_DYNAMIC_UBO_OVERRUN);
+		// Creating pipelines and shader modules on several threads at once crashes the driver's shader compiler
+		// (libufwriter, BILParseStream), or makes garbage colors. Only locking pipeline creation isn't enough. Seen on a
+		// BXM-8-256 (Moto G54, driver 1.15) and a GE8320 (Galaxy A21, driver 1.13), and in crash reports from several
+		// other Rogue GPUs.
+		bugs_.Infest(Bugs::PVR_SHADER_COMPILE_RACE);
+		// A shader that writes both clip and cull distances doesn't get culled (either one alone works), so
+		// geometry the PSP culls gets drawn. Seen on a BXM-8-256 (Moto G54) in DBZ Tenkaichi Tag Team and
+		// Monster Hunter 3rd. Without cull distances, draws reaching past the Z planes get clipped and culled on
+		// the CPU instead.
+		caps_.maxCullDistances = 0;
+		if (IsPowerVRRogue(deviceProps.deviceName)) {
+			// An EQUAL depth test fails on most fragments of a redraw, mostly when it blends with the destination, while
+			// GREATER_OR_EQUAL passes the same ones. Seen on a GE8320 (Redmi 9A) in the flashlight lighting of Silent Hill:
+			// Origins and Shattered Memories. A BXM-8-256 (Moto G54, driver 1.15) doesn't have it.
+			bugs_.Infest(Bugs::EQUAL_DEPTH_TEST_BROKEN);
+			// Depth drawn from a depth texture into another framebuffer comes out slightly off, so an EQUAL test against
+			// it fails. Seen on a GE8320 (Galaxy A21) in Colin McRae Rally and Sega Rally, which lost the passes they draw
+			// over the ground. Copying depth is exact. The BXM-8-256 doesn't have this either.
+			bugs_.Infest(Bugs::RASTER_DEPTH_COPY_INEXACT);
+		}
 	}
 
 	if (!vulkan->Extensions().KHR_depth_stencil_resolve) {
@@ -1162,6 +1278,9 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
 	} else {
 		caps_.multiSampleLevelsMask = 1;
 	}
+
+	renderManager_.SetSampleShadingBroken(bugs_.Has(Bugs::ADRENO_SAMPLE_SHADING_BROKEN));
+	vulkan_->SetSerializeShaderCompiles(bugs_.Has(Bugs::PVR_SHADER_COMPILE_RACE));
 
 	// Vulkan can support this through input attachments and various extensions, but not worth
 	// the trouble.
@@ -1301,13 +1420,13 @@ Pipeline *VKContext::CreateGraphicsPipeline(const PipelineDesc &desc, const char
 	_dbg_assert_((int)input->attributes.size() == (int)input->visc.vertexAttributeDescriptionCount);
 
 	pipeline->stride = input->binding.stride;
-	gDesc.ibd = input->binding;
+	gDesc.ibd[0] = input->binding;
 	for (size_t i = 0; i < input->attributes.size(); i++) {
 		gDesc.attrs[i] = input->attributes[i];
 	}
 	gDesc.vis.vertexAttributeDescriptionCount = input->visc.vertexAttributeDescriptionCount;
 	gDesc.vis.vertexBindingDescriptionCount = input->visc.vertexBindingDescriptionCount;
-	gDesc.vis.pVertexBindingDescriptions = &gDesc.ibd;
+	gDesc.vis.pVertexBindingDescriptions = gDesc.ibd;
 	gDesc.vis.pVertexAttributeDescriptions = gDesc.attrs;
 
 	gDesc.blend0 = blend->attachments[0];
@@ -1370,8 +1489,7 @@ void VKContext::SetViewport(const Viewport &viewport) {
 }
 
 void VKContext::SetBlendFactor(float color[4]) {
-	uint32_t col = Float4ToUint8x4(color);
-	renderManager_.SetBlendFactor(col);
+	renderManager_.SetBlendFactor(color);
 }
 
 void VKContext::SetStencilParams(uint8_t refValue, uint8_t writeMask, uint8_t compareMask) {
@@ -1791,6 +1909,44 @@ std::vector<std::string> VKContext::GetExtensionList(bool device, bool enabledOn
 	return extensions;
 }
 
+static std::vector<VkLayerProperties> EnumerateLayers(VkPhysicalDevice physicalDevice) {
+	std::vector<VkLayerProperties> props;
+	uint32_t count = 0;
+	VkResult res = physicalDevice ? vkEnumerateDeviceLayerProperties(physicalDevice, &count, nullptr) : vkEnumerateInstanceLayerProperties(&count, nullptr);
+	if (res != VK_SUCCESS || count == 0) {
+		return props;
+	}
+	props.resize(count);
+	res = physicalDevice ? vkEnumerateDeviceLayerProperties(physicalDevice, &count, props.data()) : vkEnumerateInstanceLayerProperties(&count, props.data());
+	if (res < 0) {
+		props.clear();
+		return props;
+	}
+	props.resize(count);
+	return props;
+}
+
+std::vector<std::string> VKContext::GetLayerList(bool activeOnly) const {
+	// vkEnumerateInstanceLayerProperties lists every installed layer, active or not. The loader answers
+	// the deprecated vkEnumerateDeviceLayerProperties with the layers it activated for the instance,
+	// implicit ones included.
+	std::vector<VkLayerProperties> active = EnumerateLayers(vulkan_->GetCurrentPhysicalDevice());
+	std::vector<VkLayerProperties> layers = activeOnly ? active : EnumerateLayers(VK_NULL_HANDLE);
+	std::vector<std::string> names;
+	for (const auto &layer : layers) {
+		if (!activeOnly) {
+			bool isActive = std::any_of(active.begin(), active.end(), [&](const VkLayerProperties &a) {
+				return !strcmp(a.layerName, layer.layerName);
+			});
+			if (isActive) {
+				continue;
+			}
+		}
+		names.push_back(StringFromFormat("%s (%s)", layer.layerName, layer.description));
+	}
+	return names;
+}
+
 uint32_t VKContext::GetDataFormatSupport(DataFormat fmt) const {
 	auto iter = dataFormatSupportCache_.find(fmt);
 	if (iter != dataFormatSupportCache_.end()) {
@@ -1827,6 +1983,24 @@ uint32_t VKContext::GetDataFormatSupport(DataFormat fmt) const {
 // It also has a reference to the command buffer that it was last rendered to with.
 // If it needs to be transitioned, and the frame number matches, use it, otherwise
 // use this frame's init command buffer.
+class VKSwapchain : public Swapchain {
+public:
+	VKSwapchain(VKRSwapchain *swapchain, const char *tag) : swapchain(swapchain), tag_(tag ? tag : "") {
+		UpdateSize();
+	}
+	// The render manager recreates it when it's out of date, possibly at another size.
+	void UpdateSize() {
+		width_ = swapchain->extent.width;
+		height_ = swapchain->extent.height;
+	}
+	const char *Tag() const override { return tag_.c_str(); }
+
+	VKRSwapchain *swapchain;
+
+private:
+	std::string tag_;
+};
+
 class VKFramebuffer : public Framebuffer {
 public:
 	VKFramebuffer(VKRFramebuffer *fb, int multiSampleLevel) : buf_(fb) {
@@ -1835,6 +2009,7 @@ public:
 		height_ = fb->height;
 		layers_ = fb->numLayers;
 		multiSampleLevel_ = multiSampleLevel;
+		hasDepthStencil_ = fb->HasDepth();
 	}
 	~VKFramebuffer() {
 		_assert_msg_(buf_, "Null buf_ in VKFramebuffer - double delete?");
@@ -1890,6 +2065,11 @@ bool VKContext::BlitFramebuffer(Framebuffer *srcfb, int srcX1, int srcY1, int sr
 }
 
 bool VKContext::CopyFramebufferToMemory(Framebuffer *srcfb, Aspect aspects, int x, int y, int w, int h, Draw::DataFormat format, void *pixels, int pixelStride, ReadbackMode mode, const char *tag) {
+	srcfb = PrimaryToNull(srcfb);
+	if (srcfb && srcfb->IsSwapchain()) {
+		// Not supported for additional swapchains.
+		return false;
+	}
 	VKFramebuffer *src = (VKFramebuffer *)srcfb;
 	if (!src && vulkan_->GetSwapchain() == VK_NULL_HANDLE) {
 		// No backbuffer to read, as in headless.
@@ -1905,6 +2085,7 @@ bool VKContext::CopyFramebufferToMemory(Framebuffer *srcfb, Aspect aspects, int 
 }
 
 DataFormat VKContext::PreferredFramebufferReadbackFormat(Framebuffer *src) {
+	src = PrimaryToNull(src);
 	if (src) {
 		return DrawContext::PreferredFramebufferReadbackFormat(src);
 	}
@@ -1916,18 +2097,29 @@ DataFormat VKContext::PreferredFramebufferReadbackFormat(Framebuffer *src) {
 }
 
 void VKContext::BindFramebufferAsRenderTarget(Framebuffer *fbo, const RenderPassInfo &rp, const char *tag) {
+	fbo = PrimaryToNull(fbo);
 	_dbg_assert_(fbo != nullptr || equals(tag, "BackBuffer"))
 
-	VKFramebuffer *fb = (VKFramebuffer *)fbo;
 	VKRRenderPassLoadAction color = (VKRRenderPassLoadAction)rp.color;
 	VKRRenderPassLoadAction depth = (VKRRenderPassLoadAction)rp.depth;
 	VKRRenderPassLoadAction stencil = (VKRRenderPassLoadAction)rp.stencil;
+
+	if (fbo && fbo->IsSwapchain()) {
+		VKSwapchain *swapchain = (VKSwapchain *)fbo;
+		swapchain->UpdateSize();
+		renderManager_.BindFramebufferAsRenderTarget(nullptr, color, depth, stencil, rp.clearColor, rp.clearDepth, rp.clearStencil, tag, swapchain->swapchain);
+		curFramebuffer_ = nullptr;
+		return;
+	}
+
+	VKFramebuffer *fb = (VKFramebuffer *)fbo;
 
 	renderManager_.BindFramebufferAsRenderTarget(fb ? fb->GetFB() : nullptr, color, depth, stencil, rp.clearColor, rp.clearDepth, rp.clearStencil, tag);
 	curFramebuffer_ = fb;
 }
 
 void VKContext::BindFramebufferAsTexture(Framebuffer *fbo, int binding, Aspect channelBit, int layer) {
+	_dbg_assert_(fbo && !fbo->IsSwapchain());
 	VKFramebuffer *fb = (VKFramebuffer *)fbo;
 	_assert_(binding >= 0 && binding < MAX_BOUND_TEXTURES);
 
@@ -1953,7 +2145,23 @@ void VKContext::BindFramebufferAsTexture(Framebuffer *fbo, int binding, Aspect c
 	boundImageView_[binding] = renderManager_.BindFramebufferAsTexture(fb->GetFB(), binding, aspect, layer);
 }
 
+void VKContext::BindFramebufferSamplesAsTexture(Framebuffer *fbo, int binding, int layer) {
+	_dbg_assert_(fbo && !fbo->IsSwapchain());
+	VKFramebuffer *fb = (VKFramebuffer *)fbo;
+	_assert_(binding >= 0 && binding < MAX_BOUND_TEXTURES);
+	_assert_(fb != curFramebuffer_);
+	boundTextures_[binding].reset(nullptr);
+	boundImageView_[binding] = renderManager_.BindFramebufferAsTexture(fb->GetFB(), binding, VK_IMAGE_ASPECT_COLOR_BIT, layer, true);
+}
+
 void VKContext::GetFramebufferDimensions(Framebuffer *fbo, int *w, int *h) {
+	fbo = PrimaryToNull(fbo);
+	if (fbo && fbo->IsSwapchain()) {
+		const VKRSwapchain *swapchain = ((VKSwapchain *)fbo)->swapchain;
+		*w = swapchain->extent.width;
+		*h = swapchain->extent.height;
+		return;
+	}
 	VKFramebuffer *fb = (VKFramebuffer *)fbo;
 	if (fb) {
 		*w = fb->GetFB()->width;
@@ -1964,6 +2172,30 @@ void VKContext::GetFramebufferDimensions(Framebuffer *fbo, int *w, int *h) {
 	}
 }
 
+Swapchain *VKContext::CreateSwapchain(const SwapchainDesc &desc, std::string *error) {
+	VKRSwapchain *swapchain = renderManager_.CreateExtraSwapchain(desc.winsys, desc.data1, desc.data2, desc.width, desc.height, error);
+	return swapchain ? new VKSwapchain(swapchain, desc.tag) : nullptr;
+}
+
+void VKContext::DestroySwapchain(Swapchain *swapchain) {
+	_dbg_assert_(swapchain && swapchain != primarySwapchain_);
+	VKSwapchain *vkSwapchain = (VKSwapchain *)swapchain;
+	renderManager_.DestroyExtraSwapchain(vkSwapchain->swapchain);
+	vkSwapchain->swapchain = nullptr;
+	// Nothing else may hold it, it no longer has a swapchain to be.
+	vkSwapchain->ReleaseAssertLast();
+}
+
+void VKContext::ResizeSwapchain(Swapchain *swapchain, int width, int height) {
+	if (swapchain == primarySwapchain_) {
+		// Goes through GraphicsContext::Resize.
+		return;
+	}
+	VKSwapchain *vkSwapchain = (VKSwapchain *)swapchain;
+	renderManager_.ResizeExtraSwapchain(vkSwapchain->swapchain, width, height);
+	vkSwapchain->UpdateSize();
+}
+
 void VKContext::HandleEvent(Event ev, int width, int height, void *param1, void *param2) {
 	switch (ev) {
 	case Event::LOST_BACKBUFFER:
@@ -1971,6 +2203,7 @@ void VKContext::HandleEvent(Event ev, int width, int height, void *param1, void 
 		break;
 	case Event::GOT_BACKBUFFER:
 		renderManager_.CreateBackbuffers();
+		primarySwapchain_->SetSize(vulkan_->GetBackbufferWidth(), vulkan_->GetBackbufferHeight());
 		break;
 	default:
 		_assert_(false);

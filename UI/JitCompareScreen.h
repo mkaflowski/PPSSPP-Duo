@@ -12,11 +12,11 @@ public:
 	const char *tag() const override { return "JitCompare"; }
 
 private:
-	bool ShowSearchControls() const override { return false; }
 	void UpdateDisasm();
 
 	// Uses the current ListType
 	void FillBlockList();
+	void SelectBlockNum(int blockNum);
 
 	UI::LinearLayout *leftDisasm_ = nullptr;
 	UI::LinearLayout *rightDisasm_ = nullptr;

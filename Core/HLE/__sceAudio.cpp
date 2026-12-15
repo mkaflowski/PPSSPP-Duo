@@ -43,6 +43,9 @@
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelInterrupt.h"
+#include "Core/HLE/sceSas.h"
+#include "Core/HW/MeMMIO.h"
+#include "Core/MIPS/MeCore.h"
 #include "Core/Util/AudioFormat.h"
 
 // Should be used to lock anything related to the outAudioQueue.
@@ -110,6 +113,8 @@ void __AudioInit() {
 		g_audioChans[i].clear();
 	}
 	g_audioSRC.clear();
+	__AudioRoutingInit();
+	audioInputInited = false;
 
 	mixBuffer = new s32[hwBlockSize * 2];
 	clampedMixBuffer = new s16[hwBlockSize * 2];
@@ -119,7 +124,7 @@ void __AudioInit() {
 }
 
 void __AudioDoState(PointerWrap &p) {
-	auto s = p.Section("sceAudio", 1, 4);
+	auto s = p.Section("sceAudio", 1, 5);
 	if (!s)
 		return;
 
@@ -129,6 +134,10 @@ void __AudioDoState(PointerWrap &p) {
 	CoreTiming::RestoreRegisterEvent(eventHostAudioUpdate, "AudioUpdateHost", &hleHostAudioUpdate);
 
 	Do(p, mixFrequency);
+	if (mixFrequency <= 0) {
+		// The SRC mixer divides by it.
+		mixFrequency = 44100;
+	}
 	if (s >= 2) {
 		Do(p, srcFrequency);
 	} else {
@@ -190,6 +199,12 @@ void __AudioDoState(PointerWrap &p) {
 		Do(p, mixerDMABusy);
 	} else {
 		mixerDMABusy = false;
+	}
+	if (s >= 5) {
+		Do(p, audioInputInited);
+	} else {
+		// A game that was already capturing had initialized it.
+		audioInputInited = true;
 	}
 	// For older states the routing modes were read back once per channel, above.
 
@@ -288,6 +303,21 @@ static void __AudioStartSRCDMA() {
 	CoreTiming::ScheduleEvent(audioIntervalCycles, eventAudioUpdate, 0);
 }
 
+// The mixer thread mixes one 64-sample block per DMA completion, and outranks the game's threads.
+// A buffer handed over while the DMA is idle starts it, so the mixer wakes at once and mixes the
+// first block before the caller runs again: that block is read now. Otherwise the first read is at
+// the next DMA completion, up to a block (1.45ms) later, and comes from memory as it is then.
+// Prince of Persia: Revelations relies on that: it outputs the same buffer over and over, and
+// rewrites it with the next 1024 samples as soon as the blocking call returns. The start read at
+// the handover was the previous contents, two clicks per buffer.
+static void __AudioLatchFirstBlock(AudioPrefetch &prefetch, u32 samplePtr, u32 numSamples, bool mono, bool startsDMA) {
+	if (startsDMA) {
+		prefetch.Latch(samplePtr, numSamples, AudioPrefetch::MIXER_SAMPLES, mono);
+	} else {
+		prefetch.Clear();
+	}
+}
+
 u32 __AudioEnqueue(AudioChannel &chan, u32 samplePtr, int leftVol, int rightVol) {
 	if (!chan.reserved) {
 		return SCE_ERROR_AUDIO_CHANNEL_NOT_INIT;
@@ -310,6 +340,8 @@ u32 __AudioEnqueue(AudioChannel &chan, u32 samplePtr, int leftVol, int rightVol)
 	// worth of remaining samples - which is the one case where the two rest-length calls
 	// disagree with each other.
 	chan.sampleAddress = samplePtr;
+	chan.bufferAddress = samplePtr;
+	__AudioLatchFirstBlock(chan.prefetch, samplePtr, chan.sampleCount, chan.format == PSP_AUDIO_FORMAT_MONO, startsDMA);
 	if (startsDMA) {
 		__AudioStartMixerDMA();
 	}
@@ -327,6 +359,8 @@ void __AudioEnqueueOneshot(AudioChannel &chan, u32 samplePtr, u32 sampleCount, u
 
 	const bool startsDMA = samplePtr != 0 && !__AudioAnyChannelPlaying() && !mixerDMABusy;
 	chan.sampleAddress = samplePtr;
+	chan.bufferAddress = samplePtr;
+	__AudioLatchFirstBlock(chan.prefetch, samplePtr, sampleCount, format == PSP_AUDIO_FORMAT_MONO, startsDMA);
 	if (startsDMA) {
 		__AudioStartMixerDMA();
 	}
@@ -392,6 +426,54 @@ int __AudioSRCCallCycles(const AudioSRCChannel &chan) {
 	return chan.Full() ? 10000 : 25000;
 }
 
+// The SRC DMA transfers ahead of the audio being heard (a descriptor retires about 100us before
+// its last sample plays), so by the time a game is woken for the next buffer, the start of the one
+// now playing is already out of memory. Games that mix in software can rely on that, writing a few
+// samples past the end of the buffer they refill, onto the start of the other one, which is
+// playing. The mixer channels are read ahead only when a buffer starts the DMA, see
+// __AudioLatchFirstBlock.
+void AudioPrefetch::Latch(u32 address, u32 numSamples, u32 maxSamples, bool mono) {
+	count = 0;
+	const u32 stride = mono ? 2 : 4;
+	const u32 n = std::min(std::min(numSamples, maxSamples), MIXER_SAMPLES);
+	if (address == 0 || !Memory::IsValidRange(address, n * stride)) {
+		return;
+	}
+	const s16_le *src = (const s16_le *)Memory::GetPointerUnchecked(address);
+	for (u32 s = 0; s < n; s++) {
+		samples[s * 2] = mono ? src[s] : src[s * 2];
+		samples[s * 2 + 1] = mono ? src[s] : src[s * 2 + 1];
+	}
+	count = n;
+}
+
+static void __AudioSRCPrefetch(AudioSRCChannel &chan) {
+	if (chan.bufferCount == 0) {
+		chan.prefetch.Clear();
+		return;
+	}
+	chan.prefetch.Latch(chan.buffers[0].address, chan.buffers[0].samples, AudioPrefetch::SRC_SAMPLES, chan.format == PSP_AUDIO_FORMAT_MONO);
+}
+
+// Reads one sample of a pending buffer, from the prefetch if the DMA has already taken it.
+static bool __AudioSRCReadSample(const AudioSRCChannel &chan, int bufIndex, u32 index, int &l, int &r) {
+	if (bufIndex == 0 && index < chan.prefetch.count) {
+		l = chan.prefetch.samples[index * 2];
+		r = chan.prefetch.samples[index * 2 + 1];
+		return true;
+	}
+	const bool mono = chan.format == PSP_AUDIO_FORMAT_MONO;
+	const u32 stride = mono ? 2 : 4;
+	const u32 addr = chan.buffers[bufIndex].address + index * stride;
+	if (chan.buffers[bufIndex].address == 0 || !Memory::IsValidRange(addr, stride)) {
+		return false;
+	}
+	const s16_le *src = (const s16_le *)Memory::GetPointerUnchecked(addr);
+	l = src[0];
+	r = mono ? l : src[1];
+	return true;
+}
+
 u32 __AudioSRCEnqueueBlocking(AudioSRCChannel &chan, u32 samplePtr, int vol) {
 	if (!chan.reserved) {
 		return SCE_ERROR_AUDIO_CHANNEL_NOT_RESERVED;
@@ -423,6 +505,7 @@ u32 __AudioSRCEnqueueBlocking(AudioSRCChannel &chan, u32 samplePtr, int vol) {
 		chan.bufferCount++;
 		result = chan.sampleCount;
 		if (wasIdle) {
+			__AudioSRCPrefetch(chan);
 			__AudioStartSRCDMA();
 		}
 	} else if (chan.bufferCount == 0) {
@@ -524,16 +607,23 @@ static bool __AudioMixChannel(AudioChannel &chan) {
 		const s16_le *src = (const s16_le *)Memory::GetPointerUnchecked(chan.sampleAddress);
 		const int leftVol = chan.leftVolume;
 		const int rightVol = chan.rightVolume;
+		// The start of the buffer was read when it became current.
+		u32 s = 0;
+		const u32 played = (chan.sampleAddress - chan.bufferAddress) / stride;
+		for (; s < count && played + s < chan.prefetch.count; s++) {
+			mixBuffer[s * 2] += ApplyChannelVolume(chan.prefetch.samples[(played + s) * 2], leftVol);
+			mixBuffer[s * 2 + 1] += ApplyChannelVolume(chan.prefetch.samples[(played + s) * 2 + 1], rightVol);
+		}
 		if (mono) {
 			// A mono channel reads the same sample into both sides, which is how the
 			// hardware expands it - there is no separate mono path in the mixer.
-			for (u32 s = 0; s < count; s++) {
+			for (; s < count; s++) {
 				const s16 sample = src[s];
 				mixBuffer[s * 2] += ApplyChannelVolume(sample, leftVol);
 				mixBuffer[s * 2 + 1] += ApplyChannelVolume(sample, rightVol);
 			}
 		} else {
-			for (u32 s = 0; s < count; s++) {
+			for (; s < count; s++) {
 				mixBuffer[s * 2] += ApplyChannelVolume(src[s * 2], leftVol);
 				mixBuffer[s * 2 + 1] += ApplyChannelVolume(src[s * 2 + 1], rightVol);
 			}
@@ -561,8 +651,6 @@ static bool __AudioMixSRC(AudioSRCChannel &chan) {
 	const u32 ratio = (u32)(((u64)(u32)inRate << 16) / (u32)mixFrequency);
 	// At the output rate the fraction never moves off zero, so there is nothing to interpolate.
 	const bool resampling = ratio != 0x10000;
-	const bool mono = chan.format == PSP_AUDIO_FORMAT_MONO;
-	const u32 stride = mono ? 2 : 4;
 	const int leftVol = chan.leftVolume;
 	const int rightVol = chan.rightVolume;
 
@@ -574,26 +662,18 @@ static bool __AudioMixSRC(AudioSRCChannel &chan) {
 			break;
 		}
 
-		const AudioPendingBuffer &buf = chan.buffers[0];
-		const u32 addr = buf.address + chan.playedSamples * stride;
-		if (!chan.mute && Memory::IsValidRange(addr, stride)) {
-			const s16_le *src = (const s16_le *)Memory::GetPointerUnchecked(addr);
-			const int l0 = src[0];
-			const int r0 = mono ? l0 : src[1];
+		int l0, r0;
+		if (!chan.mute && __AudioSRCReadSample(chan, 0, chan.playedSamples, l0, r0)) {
 			int l1 = l0;
 			int r1 = r0;
 			if (resampling) {
 				// Interpolate against the sample after this one. At the end of a buffer that
 				// is the start of the next, since the codec reads the two descriptors as one
 				// unbroken stream - holding the last sample instead would tick at every join.
-				u32 nextAddr = addr + stride;
-				if (chan.playedSamples + 1 >= buf.samples) {
-					nextAddr = chan.bufferCount > 1 ? chan.buffers[1].address : 0;
-				}
-				if (nextAddr != 0 && Memory::IsValidRange(nextAddr, stride)) {
-					const s16_le *next = (const s16_le *)Memory::GetPointerUnchecked(nextAddr);
-					l1 = next[0];
-					r1 = mono ? l1 : next[1];
+				if (chan.playedSamples + 1 < chan.buffers[0].samples) {
+					__AudioSRCReadSample(chan, 0, chan.playedSamples + 1, l1, r1);
+				} else if (chan.bufferCount > 1) {
+					__AudioSRCReadSample(chan, 1, 0, l1, r1);
 				}
 			}
 			// 15 bits of fraction, not 16 - a full 16 would overflow the product against a
@@ -614,6 +694,7 @@ static bool __AudioMixSRC(AudioSRCChannel &chan) {
 				chan.buffers[0] = chan.buffers[1];
 				chan.bufferCount--;
 				chan.playedSamples = 0;
+				__AudioSRCPrefetch(chan);
 				woke |= __AudioSRCCompleted(chan);
 			}
 		}
@@ -628,6 +709,10 @@ void __AudioUpdate(bool resetRecording) {
 	// if the buffer somehow gets full.
 	memset(mixBuffer, 0, hwBlockSize * 2 * sizeof(s32));
 
+	// The channels read the game's buffers as they play, and a game can refill the one playing
+	// with a SAS mix (Gradius Collection does). Mixed on the SAS thread, that is still being written.
+	__SasWaitForMix();
+
 	audioMixing = true;
 	mixerDMABusy = __AudioAnyChannelPlaying();
 	bool woke = false;
@@ -637,11 +722,11 @@ void __AudioUpdate(bool resetRecording) {
 		woke |= __AudioMixChannel(chan);
 	}
 	woke |= __AudioMixSRC(g_audioSRC);
-	audioMixing = false;
-
-	if (woke) {
-		__AudioReScheduleAfterWake();
+	// What the ME played through the audio block (the PS1 emulator's sound).
+	if (MeCore::g_meState) {
+		MeMMIO::AudioMix(mixBuffer, hwBlockSize);
 	}
+	audioMixing = false;
 
 	if (g_Config.bEnableSound) {
 		float multiplier = Volume100ToMultiplier(std::clamp(g_Config.iGameVolume, 0, VOLUMEHI_FULL));
@@ -688,6 +773,13 @@ void __AudioUpdate(bool resetRecording) {
 			}
 		}
 #endif
+	}
+
+	// Only once the block is out. Rescheduling runs any due events, and when this tick was late
+	// that includes the next one, which would mix over mixBuffer before it was pushed - playing
+	// the next block twice and dropping this one.
+	if (woke) {
+		__AudioReScheduleAfterWake();
 	}
 }
 

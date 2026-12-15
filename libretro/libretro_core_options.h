@@ -7,6 +7,13 @@
 #include <libretro.h>
 #include <retro_inline.h>
 
+#include "ppsspp_config.h"
+
+// Desktops only, like the standalone app (SYSPROP_ENOUGH_RAM_FOR_FULL_ISO).
+#if PPSSPP_ARCH(64BIT) && !PPSSPP_PLATFORM(ANDROID) && !PPSSPP_PLATFORM(IOS) && !PPSSPP_PLATFORM(SWITCH) && !PPSSPP_PLATFORM(UWP)
+#define LIBRETRO_CAN_CACHE_ISO_IN_RAM 1
+#endif
+
 #ifndef HAVE_NO_LANGEXTRA
 #include "libretro_core_options_intl.h"
 #endif
@@ -174,9 +181,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
    },
    {
       "ppsspp_force_lag_sync",
-      "Force Real Clock Sync",
+      "Low-Latency CPU Timing",
       NULL,
-      "Slower, less lag.",
+      "Runs emulation in step with real time instead of a frame at a time, for less audio, input and network delay. Uses a little more CPU, and goes back to normal timing when the device is too busy. Previously called \"Force Real Clock Sync\".",
       NULL,
       "system",
       BOOL_OPTIONS,
@@ -223,6 +230,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       BOOL_OPTIONS,
       "enabled"
    },
+#ifdef LIBRETRO_CAN_CACHE_ISO_IN_RAM
    {
       "ppsspp_cache_iso",
       "Cache Full ISO in RAM",
@@ -233,6 +241,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       BOOL_OPTIONS,
       "disabled"
    },
+#endif
    {
       "ppsspp_cheats",
       "Internal Cheats Support",
@@ -436,9 +445,27 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       {
          { "No buffer", NULL },
          { "Up to 1",   NULL },
+         { "Up to 2",   NULL },
          { NULL, NULL },
       },
       "Up to 1"
+   },
+   {
+      "ppsspp_depth_raster",
+      "Lens Flare Occlusion",
+      NULL,
+      "Hides lens flares behind objects, in the games that do that by reading the depth buffer. 'Low' is faster and less exact. 'Default' picks per device.",
+      NULL,
+      "video",
+      {
+         { "default",   "Default" },
+         { "auto",      "Auto" },
+         { "low",       "Low" },
+         { "off",       "Off" },
+         { "always_on", "Always on" },
+         { NULL, NULL },
+      },
+      "default"
    },
    {
       "ppsspp_button_preference",
@@ -527,31 +554,6 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled"
    },
    {
-      "ppsspp_lazy_texture_caching",
-      "Lazy Texture Caching (Speedup)",
-      NULL,
-      "Faster, but can cause text problems in a few games.",
-      NULL,
-      "hacks",
-      BOOL_OPTIONS,
-      "disabled"
-   },
-   {
-      "ppsspp_spline_quality",
-      "Spline/Bezier Curves Quality",
-      NULL,
-      "Only used by some games, controls smoothness of curves.",
-      NULL,
-      "hacks",
-      {
-         { "Low",    NULL },
-         { "Medium", NULL },
-         { "High",   NULL },
-         { NULL, NULL },
-      },
-      "High"
-   },
-   {
       "ppsspp_lower_resolution_for_effects",
       "Lower Resolution for Effects",
       NULL,
@@ -565,36 +567,6 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { "Aggressive", NULL },
          { NULL, NULL },
       },
-      "disabled"
-   },
-   {
-      "ppsspp_gpu_hardware_transform",
-      "Hardware Transform",
-      NULL,
-      NULL,
-      NULL,
-      "video",
-      BOOL_OPTIONS,
-      "enabled"
-   },
-   {
-      "ppsspp_software_skinning",
-      "Software Skinning",
-      NULL,
-      "Combine skinned model draws on the CPU, faster in most games.",
-      NULL,
-      "video",
-      BOOL_OPTIONS,
-      "enabled"
-   },
-   {
-      "ppsspp_hardware_tesselation",
-      "Hardware Tesselation",
-      NULL,
-      "Uses hardware to make curves.",
-      NULL,
-      "video",
-      BOOL_OPTIONS,
       "disabled"
    },
    {
@@ -708,6 +680,21 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "video",
       BOOL_OPTIONS,
       "disabled"
+   },
+   {
+      "ppsspp_vr_mode",
+      "VR Mode (Vulkan)",
+      NULL,
+      "Stereoscopic presents a 3D screen. Immersive uses headset tracking and per-eye fields of view. Requires a frontend supporting stereo views, and Vulkan with multiview. Game compatibility varies.",
+      NULL,
+      "video",
+      {
+         { "Off", NULL },
+         { "Stereoscopic", NULL },
+         { "Immersive", NULL },
+         { NULL, NULL },
+      },
+      "Off"
    },
    {
       "ppsspp_enable_wlan",

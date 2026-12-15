@@ -15,7 +15,6 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
-#include "Core/Config.h"
 #include "Core/MemMap.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/MIPS/MIPSCodeUtils.h"
@@ -80,6 +79,24 @@ void IRFrontend::Comp_FPULS(MIPSOpcode op) {
 	MIPSGPReg rs = _RS;
 
 	CheckMemoryBreakpoint(rs, offset);
+
+	if (js.kernelMode) {
+		// Kernel code may reach hardware registers (MMIO). The kernel loads and stores handle those
+		// (and become ordinary ones where they can tell it's memory), so go through a GPR.
+		switch (op >> 26) {
+		case 49: // lwc1
+			ir.Write(IROp::LoadKernel32, IRTEMP_0, rs, 0, offset);
+			ir.Write(IROp::FMovFromGPR, ft, IRTEMP_0);
+			return;
+		case 57: // swc1
+			ir.Write(IROp::FMovToGPR, IRTEMP_0, ft);
+			ir.Write(IROp::StoreKernel32, IRTEMP_0, rs, 0, offset);
+			return;
+		default:
+			DISABLE;
+			return;
+		}
+	}
 
 	switch (op >> 26) {
 	case 49: // lwc1

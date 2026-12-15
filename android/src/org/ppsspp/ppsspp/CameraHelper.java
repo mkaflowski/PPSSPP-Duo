@@ -6,11 +6,11 @@ import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.YuvImage;
 import android.hardware.Camera;
+import android.hardware.display.DisplayManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import android.view.Surface;
-import android.view.WindowManager;
 
 import androidx.annotation.Keep;
 
@@ -31,7 +31,8 @@ class CameraHelper {
 	private int mCameraOrientation = 0;
 	private Camera.Size mPreviewSize = null;
 	private long mLastFrameTime = 0;
-	private final SurfaceTexture mSurfaceTexture;
+	// Created on first use: creating one goes through EGL, which has stalled startup long enough for ANRs.
+	private SurfaceTexture mSurfaceTexture;
 
 	private static boolean firstRotation = true;
 
@@ -151,9 +152,10 @@ class CameraHelper {
 	};
 
 	@SuppressWarnings("unused")
+	// Static in PpssppActivity, so this gets the application context: DisplayManager, unlike WindowManager,
+	// gives a display that follows the rotation without one.
 	CameraHelper(final Context context) {
-		mDisplay = ((WindowManager)context.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay();
-		mSurfaceTexture = new SurfaceTexture(10);
+		mDisplay = ((DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE)).getDisplay(Display.DEFAULT_DISPLAY);
 	}
 
 	@Keep
@@ -181,8 +183,24 @@ class CameraHelper {
 		mTargetHeight = height;
 	}
 
+	// Nobody else can use the camera until we release it, including ourselves the next time.
+	private void releaseCamera() {
+		if (mCamera != null) {
+			try {
+				mCamera.setPreviewCallback(null);
+				mCamera.stopPreview();
+			} catch (Exception e) {
+				Log.e(TAG, "Exception stopping the preview: " + e);
+			}
+			mCamera.release();
+			mCamera = null;
+		}
+	}
+
 	void startCamera() {
 		try {
+			// In case of a second start without a stop.
+			releaseCamera();
 			int cameraId = NativeApp.getSelectedCamera();
 			Log.d(TAG, "startCamera [id=" + cameraId + ", res=" + mTargetWidth + "x" + mTargetHeight + "]");
 
@@ -257,22 +275,25 @@ class CameraHelper {
 			param.setPreviewFpsRange(fps[0], fps[1]);
 
 			mCamera.setParameters(param);
+			if (mSurfaceTexture == null) {
+				mSurfaceTexture = new SurfaceTexture(10);
+			}
 			mCamera.setPreviewTexture(mSurfaceTexture);
 			mCamera.setPreviewCallback(mPreviewCallback);
 			mCamera.startPreview();
 			mIsCameraRunning = true;
 		} catch (Exception e) {
 			Log.e(TAG, "Cannot start camera: " + e);
+			// We may have gotten as far as opening it. mIsCameraRunning is still false, so pause()
+			// would never release it.
+			releaseCamera();
 		}
 	}
 
 	void pause() {
 		if (mIsCameraRunning && mCamera != null) {
 			Log.d(TAG, "pause");
-			mCamera.setPreviewCallback(null);
-			mCamera.stopPreview();
-			mCamera.release();
-			mCamera = null;
+			releaseCamera();
 		}
 	}
 

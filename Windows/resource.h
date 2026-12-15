@@ -159,7 +159,6 @@
 #define ID_OPTIONS_SCREEN3X              40027
 #define ID_OPTIONS_SCREEN4X              40028
 #define ID_OPTIONS_SCREEN5X              40029
-#define ID_OPTIONS_HARDWARETRANSFORM     40030
 #define IDC_STEPHLE                      40032
 #define ID_OPTIONS_LINEARFILTERING       40033
 #define ID_OPTIONS_AUTOMAXQUALITYFILTERING 40043
@@ -216,7 +215,6 @@
 #define ID_DISASM_ASSEMBLE               40091
 #define ID_DISASM_ADDNEWBREAKPOINT       40092
 #define ID_DISASM_EDITBREAKPOINT         40093
-#define IDC_DUMP_INCLUDEHACKS            40094
 #define ID_EMULATION_CHEATS              40096
 #define ID_HELP_CHINESE_FORUM            40097
 #define ID_OPTIONS_MORE_SETTINGS         40098
@@ -280,7 +278,6 @@
 #define ID_GEDBG_COPYALL                 40163
 #define ID_GEDBG_WATCH                   40164
 #define ID_FILE_DUMPFRAMES               40165
-#define ID_FILE_USEFFV1                  40166
 #define ID_FILE_DUMPAUDIO                40167
 #define ID_HELP_GITHUB                   40168
 #define IDC_GEDBG_RECORD                 40169
@@ -347,6 +344,7 @@
 #define IDC_DISASM_FMT_FLOAT             40234
 #define IDC_DISASM_FMT_STR               40235
 #define ID_DISASM_EDITSYMBOLS            40236
+#define ID_DEBUG_IMDEBUGGER              40237
 
 // Dynamic menus
 #define ID_FILE_SAVESTATE_SLOT_BASE      45000
@@ -362,7 +360,7 @@
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NEXT_RESOURCE_VALUE        258
-#define _APS_NEXT_COMMAND_VALUE         40236
+#define _APS_NEXT_COMMAND_VALUE         40238
 #define _APS_NEXT_CONTROL_VALUE         1202
 #define _APS_NEXT_SYMED_VALUE           101
 #endif

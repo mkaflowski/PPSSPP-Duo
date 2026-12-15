@@ -14,6 +14,7 @@
 
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+#include <algorithm>
 #include <map>
 #include <vector>
 
@@ -33,6 +34,8 @@
 #include "Core/HLE/scePower.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelInterrupt.h"
+#include "Core/HLE/sceKernelModule.h"
+#include "Common/System/System.h"
 
 struct VolatileWaitingThread {
 	SceUID threadID;
@@ -48,7 +51,7 @@ const int PSP_POWER_ERROR_INVALID_SLOT = 0x80000102;
 
 const int PSP_POWER_CB_AC_POWER = 0x00001000;
 const int PSP_POWER_CB_BATTERY_EXIST = 0x00000080;
-const int PSP_POWER_CB_BATTERY_FULL = 0x00000064;
+const int PSP_POWER_CB_BATTERY_PERCENT = 0x0000007F;
 
 const int POWER_CB_AUTO = -1;
 
@@ -62,11 +65,15 @@ static bool volatileMemLocked;
 static int powerCbSlots[numberOfCBPowerSlots];
 static std::vector<VolatileWaitingThread> volatileWaitingThreads;
 
-// Should this belong here, or in CoreTiming?
+// What the game has set. These take effect unless the user has locked the CPU speed.
 static int RealpllFreq = 222000000;
 static int RealbusFreq = 111000000;
+static int RealcpuFreq = 222000000;
+// What's in effect, which the game reads back.
 static int pllFreq = 222000000;
 static int busFreq = 111000000;
+// The lock PowerApplyClocks() last applied, to notice when the setting changes.
+static int appliedLockMhz = 0;
 
 int PowerScaleFromDefaultClock(int us) {
 	return (int)((s64)us * 222000000 / (pllFreq > 0 ? pllFreq : 222000000));
@@ -123,6 +130,20 @@ int PowerBusMhzToHz(int mhz) {
 	return mhz * 1000000;
 }
 
+// Puts the user's locked clock into effect, or the game's own when there's no lock.
+static void PowerApplyClocks() {
+	appliedLockMhz = GetLockedCPUSpeedMhz();
+	if (appliedLockMhz > 0) {
+		pllFreq = PowerPllMhzToHz(appliedLockMhz);
+		busFreq = PowerBusMhzToHz(pllFreq / 2000000);
+		CoreTiming::SetClockFrequencyHz(PowerCpuMhzToHz(appliedLockMhz, pllFreq));
+	} else {
+		pllFreq = RealpllFreq;
+		busFreq = RealbusFreq;
+		CoreTiming::SetClockFrequencyHz(RealcpuFreq);
+	}
+}
+
 void __PowerInit() {
 	memset(powerCbSlots, 0, sizeof(powerCbSlots));
 
@@ -132,20 +153,20 @@ void __PowerInit() {
 
 	volatileWaitingThreads.clear();
 
-	if (GetLockedCPUSpeedMhz() > 0) {
-		pllFreq = PowerPllMhzToHz(GetLockedCPUSpeedMhz());
-		busFreq = PowerBusMhzToHz(pllFreq / 2000000);
-		CoreTiming::SetClockFrequencyHz(PowerCpuMhzToHz(GetLockedCPUSpeedMhz(), pllFreq));
-	} else {
-		pllFreq = PowerPllMhzToHz(222);
-		busFreq = PowerBusMhzToHz(111);
-	}
 	RealpllFreq = PowerPllMhzToHz(222);
 	RealbusFreq = PowerBusMhzToHz(111);
+	RealcpuFreq = PowerCpuMhzToHz(222, RealpllFreq);
+	PowerApplyClocks();
+}
+
+void __PowerCheckLockedClock() {
+	if (GetLockedCPUSpeedMhz() != appliedLockMhz) {
+		PowerApplyClocks();
+	}
 }
 
 void __PowerDoState(PointerWrap &p) {
-	auto s = p.Section("scePower",1,2);
+	auto s = p.Section("scePower", 1, 3);
 	if (!s)
 		return;
 
@@ -161,23 +182,37 @@ void __PowerDoState(PointerWrap &p) {
 		RealpllFreq = PowerPllMhzToHz(222);
 		RealbusFreq = PowerBusMhzToHz(111);
 	}
+	if (s >= 3) {
+		Do(p, RealcpuFreq);
+	} else {
+		// Older states only have the effective clock, which CoreTiming has already restored, and
+		// it was the locked one if the user had a lock on. One above the game's PLL must have been.
+		const int cpuHz = CoreTiming::GetClockFrequencyHz();
+		RealcpuFreq = cpuHz <= RealpllFreq ? cpuHz : RealpllFreq;
+	}
 	if (p.mode == p.MODE_READ) {
-		if (GetLockedCPUSpeedMhz() > 0) {
-			pllFreq = PowerPllMhzToHz(GetLockedCPUSpeedMhz());
-			busFreq = PowerBusMhzToHz(pllFreq / 2000000);
-			CoreTiming::SetClockFrequencyHz(PowerCpuMhzToHz(GetLockedCPUSpeedMhz(), pllFreq));
-		} else {
-			pllFreq = RealpllFreq;
-			busFreq = RealbusFreq;
-		}
+		PowerApplyClocks();
 	}
 	DoArray(p, powerCbSlots, ARRAY_SIZE(powerCbSlots));
 	Do(p, volatileMemLocked);
 	Do(p, volatileWaitingThreads);
 }
 
+// The XMB shows the battery level, so there we report the host's. Games keep a full battery:
+// a changing value would make them behave differently between runs, and some refuse to save
+// when it's low.
+static int BatteryPercent() {
+	if (__KernelIsRunningVSH() && System_GetPropertyBool(SYSPROP_CAN_READ_BATTERY_PERCENTAGE)) {
+		const int64_t percent = System_GetPropertyInt(SYSPROP_BATTERY_PERCENTAGE);
+		if (percent >= 0 && percent <= 100) {
+			return (int)percent;
+		}
+	}
+	return 100;
+}
+
 static int scePowerGetBatteryLifePercent() {
-	return hleLogDebug(Log::HLE, 100);
+	return hleLogDebug(Log::HLE, BatteryPercent());
 }
 
 static int scePowerGetBatteryLifeTime() {
@@ -211,6 +246,11 @@ static int scePowerIsLowBattery() {
 }
 
 static int scePowerIsSuspendRequired() {
+	return hleLogDebug(Log::HLE, 0);
+}
+
+// Whether a suspend, standby or reboot request is pending. We never have one.
+static int scePowerIsRequest() {
 	return hleLogDebug(Log::HLE, 0);
 }
 
@@ -261,7 +301,7 @@ static int scePowerRegisterCallback(int slot, int cbId) {
 		}
 	}
 	if (retval >= 0) {
-		int arg = PSP_POWER_CB_AC_POWER | PSP_POWER_CB_BATTERY_EXIST | PSP_POWER_CB_BATTERY_FULL;
+		int arg = PSP_POWER_CB_AC_POWER | PSP_POWER_CB_BATTERY_EXIST | (BatteryPercent() & PSP_POWER_CB_BATTERY_PERCENT);
 		__KernelNotifyCallback(cbId, arg);
 	}
 	return hleLogDebugOrError(Log::HLE, retval);
@@ -477,10 +517,9 @@ static u32 scePowerSetClockFrequency(u32 pllfreq, u32 cpufreq, u32 busfreq) {
 
 		RealpllFreq = PowerPllMhzToHz(pllfreq);
 		RealbusFreq = PowerBusMhzToHz(RealpllFreq / 2000000);
+		RealcpuFreq = PowerCpuMhzToHz(cpufreq, RealpllFreq);
 		if (GetLockedCPUSpeedMhz() <= 0) {
-			pllFreq = RealpllFreq;
-			busFreq = RealbusFreq;
-			CoreTiming::SetClockFrequencyHz(PowerCpuMhzToHz(cpufreq, pllFreq));
+			PowerApplyClocks();
 		}
 
 		// The delay depends on the source and destination frequency, most are 150ms.
@@ -493,8 +532,9 @@ static u32 scePowerSetClockFrequency(u32 pllfreq, u32 cpufreq, u32 busfreq) {
 
 		return hleDelayResult(hleNoLog(0), "scepower set clockFrequency", usec);
 	}
+	RealcpuFreq = PowerCpuMhzToHz(cpufreq, RealpllFreq);
 	if (GetLockedCPUSpeedMhz() <= 0) {
-		if (CoreTiming::SetClockFrequencyHz(PowerCpuMhzToHz(cpufreq, pllFreq))) {
+		if (CoreTiming::SetClockFrequencyHz(RealcpuFreq)) {
 			return hleLogInfo(Log::HLE, 0);
 		} else {
 			return hleLogDebug(Log::HLE, 0);
@@ -513,10 +553,12 @@ static u32 scePowerSetCpuClockFrequency(u32 cpufreq) {
 	if ((u64)cpufreq * 1000000 > (u64)pllFreq) {
 		return hleLogWarning(Log::sceMisc, SCE_KERNEL_ERROR_INVALID_VALUE, "above the pll frequency");
 	}
+	// Under a lock, pllFreq is the locked one, which the game's own PLL may be below.
+	RealcpuFreq = PowerCpuMhzToHz(std::min((int)cpufreq, RealpllFreq / 1000000), RealpllFreq);
 	if (GetLockedCPUSpeedMhz() > 0) {
 		return hleLogDebug(Log::sceMisc, 0, "locked by user config at %i", GetLockedCPUSpeedMhz());
 	}
-	CoreTiming::SetClockFrequencyHz(PowerCpuMhzToHz(cpufreq, pllFreq));
+	CoreTiming::SetClockFrequencyHz(RealcpuFreq);
 	return hleLogDebug(Log::sceMisc, 0);
 }
 
@@ -524,24 +566,23 @@ static u32 scePowerSetBusClockFrequency(u32 busfreq) {
 	if (busfreq == 0 || busfreq > 111) {
 		return hleLogWarning(Log::sceMisc, SCE_KERNEL_ERROR_INVALID_VALUE, "invalid frequency");
 	}
+	// The value passed is validated, but then doesn't seem to matter for the result.
+	// However, this sets a different hz than scePowerSetClockFrequency would have.
+	if (RealpllFreq <= 190)
+		RealbusFreq = 94956673;
+	else if (RealpllFreq <= 222)
+		RealbusFreq = 111000000;
+	else if (RealpllFreq <= 266)
+		RealbusFreq = 132939331;
+	else if (RealpllFreq <= 333)
+		RealbusFreq = 165848343;
+	else
+		RealbusFreq = RealpllFreq / 2;
+
 	if (GetLockedCPUSpeedMhz() > 0) {
 		return hleLogDebug(Log::sceMisc, 0, "locked by user config at %i", GetLockedCPUSpeedMhz() / 2);
 	}
-
-	// The value passed is validated, but then doesn't seem to matter for the result.
-	// However, this sets a different hz than scePowerSetClockFrequency would have.
-
-	if (pllFreq <= 190)
-		busFreq = 94956673;
-	else if (pllFreq <= 222)
-		busFreq = 111000000;
-	else if (pllFreq <= 266)
-		busFreq = 132939331;
-	else if (pllFreq <= 333)
-		busFreq = 165848343;
-	else
-		busFreq = pllFreq / 2;
-
+	busFreq = RealbusFreq;
 	return hleLogDebug(Log::sceMisc, 0);
 }
 
@@ -585,6 +626,15 @@ static int scePowerTick() {
 	return hleLogDebug(Log::sceMisc, 0);
 }
 
+// These keep the PSP from suspending while held, which we never do anyway.
+static int scePowerLock(int unknown) {
+	return hleLogDebug(Log::sceMisc, 0);
+}
+
+static int scePowerUnlock(int unknown) {
+	return hleLogDebug(Log::sceMisc, 0);
+}
+
 static u32 scePowerCheckWlanCoexistenceClock() {
 	// PSP-1000 vs PSP-2000/3000
 	return hleLogDebug(Log::sceMisc, g_Config.iPSPModel);
@@ -618,10 +668,10 @@ static const HLEFunction scePower[] = {
 	{0X23436A4A, nullptr,                                     "scePowerGetInnerTemp",              '?', ""   },
 	{0X0CD21B1F, nullptr,                                     "scePowerSetPowerSwMode",            '?', ""   },
 	{0X165CE085, nullptr,                                     "scePowerGetPowerSwMode",            '?', ""   },
-	{0XD6D016EF, nullptr,                                     "scePowerLock",                      '?', ""   },
-	{0XCA3D34C1, nullptr,                                     "scePowerUnlock",                    '?', ""   },
+	{0XD6D016EF, &WrapI_I<scePowerLock>,                      "scePowerLock",                      'i', "i"  },
+	{0XCA3D34C1, &WrapI_I<scePowerUnlock>,                    "scePowerUnlock",                    'i', "i"  },
 	{0XDB62C9CF, &WrapI_U<scePowerCancelRequest>,             "scePowerCancelRequest",             'i', ""   },
-	{0X7FA406DD, nullptr,                                     "scePowerIsRequest",                 '?', ""   },
+	{0X7FA406DD, &WrapI_V<scePowerIsRequest>,                 "scePowerIsRequest",                 'i', ""   },
 	{0X2B7C7CF4, &WrapI_V<scePowerRequestStandby>,            "scePowerRequestStandby",            'I', ""   },
 	{0XAC32C9CC, &WrapI_V<scePowerRequestSuspend>,            "scePowerRequestSuspend",            'I', ""   },
 	{0X2875994B, nullptr,                                     "scePower_2875994B",                 '?', ""   },
@@ -689,12 +739,34 @@ static int scePowerSetWakeupCondition(u32 condition) {
 const HLEFunction scePower_driver[] = {
 	{0X5F5006D2, &WrapI_V<scePower_driver_5F5006D2>,          "scePower_driver_5F5006D2",          'i', ""   },
 	{0XBA566CD0, &WrapI_U<scePowerSetWakeupCondition>,        "scePowerSetWakeupCondition",        'i', "x"  },
+	{0X469989AD, &WrapU_UUU<scePowerSetClockFrequency>,       "scePowerSetClockFrequency630",      'x', "xxx"},
 };
 
 void Register_scePower_driver() {
 	RegisterHLEModule("scePower_driver", ARRAY_SIZE(scePower_driver), scePower_driver);
 }
 
+// Powers the Media Engine's AVC decoder up or down (me_wrapper.prx). Nothing to power here, but the
+// VSH's sceVshBridge_Driver calls it when launching a game, and 2.00's gives up on the launch unless it
+// succeeds.
+static int sceMePowerControlAvcPower(int on) {
+	return hleLogDebug(Log::sceMisc, 0);
+}
+
+const HLEFunction sceMePower_driver[] = {
+	// The old NID (jpcsp's psplibdoc), and 6.60's (uOFW).
+	{0X05B2C420, &WrapI_I<sceMePowerControlAvcPower>,         "sceMePowerControlAvcPower",         'i', "i",  HLE_KERNEL_SYSCALL },
+	{0XB37562AA, &WrapI_I<sceMePowerControlAvcPower>,         "sceMePowerControlAvcPower",         'i', "i",  HLE_KERNEL_SYSCALL },
+};
+
+void Register_sceMePower_driver() {
+	RegisterHLEModule("sceMePower_driver", ARRAY_SIZE(sceMePower_driver), sceMePower_driver);
+}
+
 void Register_sceSuspendForUser() {
 	RegisterHLEModule("sceSuspendForUser", ARRAY_SIZE(sceSuspendForUser), sceSuspendForUser);
+}
+
+void Register_sceSuspendForKernel() {
+	RegisterHLEModule("sceSuspendForKernel", ARRAY_SIZE(sceSuspendForUser), sceSuspendForUser);
 }

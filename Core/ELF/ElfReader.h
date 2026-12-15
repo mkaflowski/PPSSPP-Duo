@@ -52,6 +52,10 @@ typedef int SectionID;
 // prerelocated module's first segment could in principle have.
 constexpr u32 SEGMENT_NOT_LOADED = 0xFFFFFFFF;
 
+class BlockAllocator;
+// EXPERIMENT: when set, LoadInto allocates from this partition.
+extern BlockAllocator *g_elfAllocatorOverride;
+
 class ElfReader {
 public:
 	ElfReader(const void *ptr, size_t size) {
@@ -202,6 +206,10 @@ private:
 	// array that callers are trusted to stay inside.
 	std::vector<u32> segmentVAddr;
 	size_t size_ = 0;
+	// Relocation data processed so far. Several relocation sections or segments can point at the
+	// same table, so this is capped at the file size to keep the total work linear.
+	u64 relocBytesProcessed_ = 0;
+	bool ConsumeRelocBudget(u64 bytes);
 	u32 firstSegAlign = 0;
 	std::string loadError_;
 };

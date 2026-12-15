@@ -149,13 +149,15 @@ public:
 	virtual size_t   ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) = 0;
 	virtual size_t   WriteFile(u32 handle, const u8 *pointer, s64 size) = 0;
 	virtual size_t   WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec) = 0;
-	virtual size_t   SeekFile(u32 handle, s32 position, FileMove type) = 0;
+	virtual size_t   SeekFile(u32 handle, s64 position, FileMove type) = 0;
 	virtual PSPFileInfo GetFileInfo(std::string filename) = 0;
 	virtual PSPFileInfo GetFileInfoByHandle(u32 handle) = 0;  // Mainly used for debugging.
 	virtual bool     OwnsHandle(u32 handle) = 0;
 	virtual bool     MkDir(const std::string &dirname) = 0;
 	virtual bool     RmDir(const std::string &dirname) = 0;
 	virtual int      RenameFile(const std::string &from, const std::string &to) = 0;
+	// Like RenameFile, but 'to' is a full path, so the file can go to another directory.
+	virtual int      MoveFileToPath(const std::string &from, const std::string &to) { return -1; }
 	virtual bool     RemoveFile(const std::string &filename) = 0;
 	// Sets or clears the FAT read-only attribute, as sceIoChstat does. Defaults to "can't", which
 	// is right for read-only filesystems and for hosts that can't express it.
@@ -167,6 +169,8 @@ public:
 	virtual bool     ComputeRecursiveDirSizeIfFast(const std::string &path, int64_t *size) = 0;
 	virtual void     Describe(char *buf, size_t size) const = 0;
 	virtual std::shared_ptr<BlockDevice> GetBlockDevice() { return std::shared_ptr<BlockDevice>(); }
+	// The disc image on the host that a file stands in for, see DiscImageMemstickFileSystem. Empty if none.
+	virtual Path GetDiscImage(std::string_view path) { return Path(); }
 };
 
 
@@ -185,7 +189,7 @@ public:
 	size_t   ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) override {return 0;}
 	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size) override {return 0;}
 	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec) override {return 0;}
-	size_t   SeekFile(u32 handle, s32 position, FileMove type) override {return 0;}
+	size_t   SeekFile(u32 handle, s64 position, FileMove type) override {return 0;}
 	PSPFileInfo GetFileInfo(std::string filename) override {PSPFileInfo f; return f;}
 	PSPFileInfo GetFileInfoByHandle(u32 handle) override {PSPFileInfo f; return f;}
 	bool     OwnsHandle(u32 handle) override {return false;}

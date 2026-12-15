@@ -152,6 +152,9 @@ public:
 	// name alone, same as before crc existed.
 	void AddModule(const char *name, u32 address, u32 size, u32 crc = 0);
 	void UnloadModule(u32 address, u32 size);
+	// Before unloading many modules at once: they then skip removing their symbols from the active
+	// tables one by one, and the next query rebuilds the tables instead.
+	void InvalidateActiveSymbols();
 	u32 GetModuleRelativeAddr(u32 address, int moduleIndex = -1) const;
 	u32 GetModuleAbsoluteAddr(u32 relative, int moduleIndex) const;
 	// Index of the currently *active* module containing address, or -1 if none does (including
@@ -164,7 +167,9 @@ public:
 	// store: -1 means "work it out from the address", and an address in no module is module 0
 	// ("absolute"), never -1. See the implementation for why that distinction matters.
 	int ResolveModuleIndex(u32 address, int moduleIndex);
-	bool IsModuleActive(int moduleIndex);
+	bool IsModuleActive(int moduleIndex) const;
+	// Unused by any module so far, including ones loaded from a symbol map.
+	int NextModuleIndex() const;
 	std::vector<LoadedModuleInfo> getAllModules() const;
 
 	// updateName controls whether an existing label at this address gets its name overwritten -
@@ -248,6 +253,12 @@ private:
 
 	// Module ID, index
 	typedef std::pair<int, u32> SymbolKey;
+
+	// Add or remove one module's symbols in the active copies, as UpdateActiveSymbols would. Rebuilding
+	// them all costs a std::map insert per symbol of every module ever loaded, which was half the time
+	// of loading a firmware module.
+	void ActivateModuleSymbols(const ModuleEntry &module);
+	void DeactivateModuleSymbols(const ModuleEntry &module);
 
 	// These are indexed by the module id and relative address in the module.
 	std::map<SymbolKey, FunctionEntry> functions;

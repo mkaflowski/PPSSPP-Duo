@@ -11,7 +11,6 @@
 #include "Core/HLE/AtracCtx2.h"
 #include "Core/Util/AtracTrack.h"
 #include "Core/HW/Atrac3Standalone.h"
-#include "Core/Config.h"
 #include "Core/MemMap.h"
 #include "Common/File/FileUtil.h"
 
@@ -202,6 +201,10 @@ static int ComputeAtracStateAndInitSecondBuffer(SceAtracIdInfo *info, u32 readSi
 }
 
 int InitContextFromTrackInfo(SceAtracContext *ctx, const TrackInfo *wave, u32 bufferAddr, int readSize, int bufferSize) {
+	// The frame size comes from the file, and InitLengthAndLoop divides by it.
+	if (wave->blockAlign <= 0) {
+		return SCE_ERROR_ATRAC_BAD_CODEC_PARAMS;
+	}
 	(ctx->info).numChan = (char)wave->numChans;
 	const int extraSamples = (ctx->info).codec == 0x1001 ? 0x45 : 0x170;
 	(ctx->info).firstValidSample = extraSamples + wave->firstSampleOffset;
@@ -359,6 +362,13 @@ void Atrac2::DoState(PointerWrap &p) {
 		Do(p, sas_.isStreaming);
 		Do(p, sas_.curBuffer);
 		Do(p, sas_.fileOffset);
+	}
+
+	// Both straight from the file: one is dereferenced, the other indexes the two SAS buffers.
+	if (p.mode == p.MODE_READ && (!context_.IsValid() || sas_.curBuffer < 0 || sas_.curBuffer > 1)) {
+		ERROR_LOG(Log::SaveState, "Atrac2: bad context %08x or SAS buffer %d in savestate", context_.ptr, sas_.curBuffer);
+		p.SetError(p.ERROR_FAILURE);
+		return;
 	}
 
 	const SceAtracIdInfo &info = context_->info;
@@ -865,9 +875,13 @@ u32 Atrac2::DecodeInternal(u32 outbufAddr, int *SamplesNum, int *finish) {
 	int16_t *outPtr;
 
 	_dbg_assert_(samplesToDecode <= info.SamplesPerFrame());
-	if (samplesToDecode != info.SamplesPerFrame()) {
+	// info.codec is in guest memory and can be changed after SetData, so what the decoder actually
+	// writes is decided by the decoder.
+	const int decoderSamples = decoder_->GetAudioType() == PSP_CODEC_AT3PLUS ? ATRAC3PLUS_MAX_SAMPLES : ATRAC3_MAX_SAMPLES;
+	if (samplesToDecode != decoderSamples) {
 		if (!decodeTemp_) {
-			decodeTemp_ = new int16_t[info.SamplesPerFrame() * outputChannels_];
+			// Big enough for any frame, in any channel count.
+			decodeTemp_ = new int16_t[ATRAC3PLUS_MAX_SAMPLES * 2]();
 		}
 		outPtr = decodeTemp_;
 	} else {
@@ -877,8 +891,9 @@ u32 Atrac2::DecodeInternal(u32 outbufAddr, int *SamplesNum, int *finish) {
 	context_->codec.inBuf = inAddr;
 	context_->codec.outBuf = outbufAddr;
 
-	if (!Memory::IsValidAddress(inAddr)) {
-		ERROR_LOG(Log::Atrac, "DecodeInternal: Bad inAddr %08x", inAddr);
+	// The decoder reads a whole frame. info is in guest memory, and a size of 0 would pass any address.
+	if (info.sampleSize == 0 || !Memory::IsValidRange(inAddr, info.sampleSize)) {
+		ERROR_LOG(Log::Atrac, "DecodeInternal: Bad inAddr %08x (frame size %d)", inAddr, info.sampleSize);
 		return SCE_ERROR_ATRAC_API_FAIL;
 	}
 
@@ -908,8 +923,12 @@ u32 Atrac2::DecodeInternal(u32 outbufAddr, int *SamplesNum, int *finish) {
 			*finish = 0;
 		}
 		u8 *outBuf = outbufAddr ? Memory::GetPointerWriteOrException(outbufAddr) : nullptr;
-		if (samplesToDecode != info.SamplesPerFrame() && samplesToDecode != 0 && outBuf) {
-			memcpy(outBuf, decodeTemp_, samplesToDecode * outputChannels_ * sizeof(int16_t));
+		if (outPtr == decodeTemp_ && samplesToDecode != 0 && outBuf) {
+			// The decoded frame starts at the frame boundary, so after a seek or loop to the middle of a frame,
+			// skip ahead to decodePos.
+			const int frameOffset = info.decodePos & info.SamplesFrameMask();
+			const int count = std::min(samplesToDecode, (int)ATRAC3PLUS_MAX_SAMPLES - frameOffset);
+			memcpy(outBuf, decodeTemp_ + frameOffset * outputChannels_, count * outputChannels_ * sizeof(int16_t));
 		}
 
 		// Handle increments and looping.
@@ -966,9 +985,11 @@ u32 Atrac2::DecodeInternal(u32 outbufAddr, int *SamplesNum, int *finish) {
 					size_t copyLen = info.secondBufferByte % info.sampleSize;
 					if (copyLen > info.bufferByte)
 						copyLen = info.bufferByte;
-					memcpy(Memory::GetPointerWriteOrException(info.buffer),
-						Memory::GetPointerOrException(info.secondBuffer + (info.secondBufferByte - info.secondBufferByte % info.sampleSize)),
-						copyLen);
+					const u32 copySrc = info.secondBuffer + (info.secondBufferByte - info.secondBufferByte % info.sampleSize);
+					// Both addresses come from the context in guest memory.
+					if (Memory::IsValidRange(info.buffer, (u32)copyLen) && Memory::IsValidRange(copySrc, (u32)copyLen)) {
+						memcpy(Memory::GetPointerWriteOrException(info.buffer), Memory::GetPointerOrException(copySrc), copyLen);
+					}
 				}
 			}
 		}
@@ -1014,6 +1035,9 @@ int Atrac2::SetData(const Track &track, u32 bufferAddr, u32 readSize, u32 buffer
 	CreateDecoder(info.codec, info.sampleSize, info.numChan, jointStereo_);
 
 	outputChannels_ = outputChannels;
+	// Sized for the old frame size and channel count.
+	delete[] decodeTemp_;
+	decodeTemp_ = nullptr;
 
 	INFO_LOG(Log::Atrac,
 		"Atrac: sampleSize: %d buffer: %08x bufferByte: %d firstValidSample: %d\n"
@@ -1144,6 +1168,8 @@ void Atrac2::InitLowLevel(const Atrac3LowLevelParams &params, int codecType) {
 	info.numChan = params.encodedChannels;
 	outputChannels_ = params.outputChannels;
 	info.sampleSize = params.bytesPerFrame;
+	delete[] decodeTemp_;
+	decodeTemp_ = nullptr;
 	info.dataOff = 0;
 	info.decodePos = 0;
 	info.state = ATRAC_STATUS_LOW_LEVEL;
@@ -1196,10 +1222,7 @@ int Atrac2::EnqueueForSas(u32 address, u32 ptr) {
 		return SCE_SAS_ERROR_ATRAC3_ALREADY_QUEUED;
 	}
 
-	if (address == 0 && ptr == 0) {
-		WARN_LOG(Log::Atrac, "Caller tries to send us a zero buffer. Something went wrong.");
-	}
-
+	// A zero address marks the end of the stream: the voice ends once it runs out of data.
 	DEBUG_LOG(Log::Atrac, "EnqueueForSas: Second buffer updated to %08x, sz: %08x", address, ptr);
 	info.secondBuffer = address;
 	info.secondBufferByte = ptr;
@@ -1213,7 +1236,9 @@ void Atrac2::DecodeForSas(s16 *dstData, int *bytesWritten, int *finish) {
 
 	// First frame handling. Not sure if accurate. Set up the initial buffer as the current streaming buffer.
 	// Also works for the non-streaming case.
+	int skip = 0;
 	if (info.buffer) {
+		skip = info.firstValidSample;
 		sas_.curBuffer = 0;
 		sas_.bufPtr[0] = info.buffer;
 		sas_.bufSize[0] = info.bufferByte - info.streamOff;  // also equals info.streamDataByte
@@ -1228,12 +1253,31 @@ void Atrac2::DecodeForSas(s16 *dstData, int *bytesWritten, int *finish) {
 		// Just decode.
 		const u8 *srcData = Memory::GetPointerOrException(sas_.bufPtr[sas_.curBuffer] + sas_.streamOffset);
 		int bytesConsumed = 0;
-		bool decodeResult = decoder_->Decode(srcData, info.sampleSize, &bytesConsumed, 1, dstData, bytesWritten);
-		if (!decodeResult) {
-			ERROR_LOG(Log::Atrac, "SAS failed to decode regular packet");
+		bool decodeResult = true;
+		// The ME decodes the first frame once more for every whole frame in firstValidSample, without
+		// moving on, then drops the remaining samples from the output (tests/audio/atrac/sasstream).
+		const int samplesPerFrame = info.SamplesPerFrame();
+		while (decodeResult && skip > samplesPerFrame) {
+			decodeResult = decoder_->Decode(srcData, info.sampleSize, &bytesConsumed, 1, dstData, bytesWritten);
+			skip -= samplesPerFrame;
+		}
+		if (decodeResult) {
+			decodeResult = decoder_->Decode(srcData, info.sampleSize, &bytesConsumed, 1, dstData, bytesWritten);
 		}
 		sas_.streamOffset += bytesConsumed;
-	} else if (sas_.isStreaming) {
+		if (!decodeResult) {
+			// The ME ends the voice on a frame it can't decode (tests/audio/atrac/sasstream).
+			WARN_LOG(Log::Atrac, "SAS failed to decode packet, ending the voice");
+			*bytesWritten = 0;
+			*finish = 1;
+		} else if (skip > 0) {
+			const int drop = std::min(skip, *bytesWritten);
+			memmove(dstData, dstData + drop, (*bytesWritten - drop) * sizeof(s16));
+			*bytesWritten -= drop;
+		}
+	} else if (!sas_.isStreaming) {
+		*finish = 1;
+	} else {
 		// TODO: Do we need special handling for the first buffer, since SetData will wrap around that packet? I think yes!
 		DEBUG_LOG(Log::Atrac, "Streaming atrac through sas, and hit the end of buffer %d", sas_.curBuffer);
 
@@ -1249,34 +1293,41 @@ void Atrac2::DecodeForSas(s16 *dstData, int *bytesWritten, int *finish) {
 			return;
 		}
 
-		// Compute the part sizes using the current size.
+		// Compute the part sizes using the current size. The game can shrink the buffer under us,
+		// so keep both parts inside the assembly buffer.
 		int part1Size = sas_.bufSize[sas_.curBuffer] - sas_.streamOffset;
-		int part2Size = info.sampleSize - part1Size;
 		_dbg_assert_(part1Size >= 0);
-		if (part1Size >= 0) {
+		part1Size = std::clamp(part1Size, 0, (int)info.sampleSize);
+		int part2Size = info.sampleSize - part1Size;
+		if (part1Size > 0) {
 			// Grab the partial packet, before we switch over to the other buffer.
-			Memory::Memcpy(assembly, sas_.bufPtr[sas_.curBuffer] + sas_.streamOffset, part1Size);
+			const u32 part1Addr = sas_.bufPtr[sas_.curBuffer] + sas_.streamOffset;
+			if (!Memory::IsValidRange(part1Addr, part1Size)) {
+				ERROR_LOG(Log::Atrac, "SAS: bad buffer %08x", part1Addr);
+				*finish = 1;
+				return;
+			}
+			Memory::MemcpyUnchecked(assembly, part1Addr, part1Size);
 		}
 
-		// Check if we hit the end.
-		if (sas_.fileOffset >= info.fileDataEnd) {
-			DEBUG_LOG(Log::Atrac, "Streaming and hit the file end.");
-			*bytesWritten = 0;
+		// The ME doesn't look at fileDataEnd. The game ends the stream by concatenating (0, 0), and until
+		// it queues something the voice outputs silence and waits (tests/audio/atrac/sasstream).
+		if (info.secondBuffer == 0) {
+			DEBUG_LOG(Log::Atrac, "SAS stream ended");
 			*finish = 1;
 			return;
 		}
-
-		// Check that a new buffer actually exists
+		if ((int)info.secondBuffer < 0) {
+			VERBOSE_LOG(Log::Atrac, "SAS stream waiting for data");
+			return;
+		}
+		if ((int)info.secondBufferByte < part2Size) {
+			WARN_LOG(Log::Atrac, "SAS: next buffer too small (%d < %d), ending the voice", info.secondBufferByte, part2Size);
+			*finish = 1;
+			return;
+		}
 		if (info.secondBuffer == sas_.bufPtr[sas_.curBuffer]) {
 			ERROR_LOG(Log::Atrac, "Can't enqueue the same buffer twice in a row!");
-			*bytesWritten = 0;
-			*finish = 1;
-			return;
-		}
-
-		if ((int)info.secondBuffer < 0) {
-			ERROR_LOG(Log::Atrac, "AtracSas streaming ran out of data, no secondbuffer pending");
-			*bytesWritten = 0;
 			*finish = 1;
 			return;
 		}
@@ -1290,17 +1341,10 @@ void Atrac2::DecodeForSas(s16 *dstData, int *bytesWritten, int *finish) {
 
 		sas_.streamOffset = part2Size;
 
-		// If we'll reach the end during this buffer, set second buffer to 0, signaling that we don't need more data.
-		if (sas_.fileOffset >= info.fileDataEnd) {
-			// We've reached the end.
-			info.secondBuffer = 0;
-			DEBUG_LOG(Log::Atrac, "%08x >= %08x: Reached the end.", sas_.fileOffset, info.fileDataEnd);
-		} else {
-			// Signal to the caller that we accept a new next buffer.
-			info.secondBuffer = 0xFFFFFFFF;
-		}
+		// Ask for the next buffer.
+		info.secondBuffer = 0xFFFFFFFF;
 
-		DEBUG_LOG(Log::Atrac, "Switching over to buffer %d, updating buffer to %08x, sz: %08x. %s", sas_.curBuffer, info.secondBuffer, info.secondBufferByte, info.secondBuffer == 0xFFFFFFFF ? "Signalling for more data." : "");
+		DEBUG_LOG(Log::Atrac, "Switching over to buffer %d, sz: %08x. Signalling for more data.", sas_.curBuffer, info.secondBufferByte);
 
 		// Copy the second half (or if part1Size == 0, the whole packet) to the assembly buffer.
 		Memory::Memcpy(assembly + part1Size, sas_.bufPtr[sas_.curBuffer], part2Size);
@@ -1309,7 +1353,9 @@ void Atrac2::DecodeForSas(s16 *dstData, int *bytesWritten, int *finish) {
 		int bytesConsumed = 0;
 		bool decodeResult = decoder_->Decode(srcData, info.sampleSize, &bytesConsumed, 1, dstData, bytesWritten);
 		if (!decodeResult) {
-			ERROR_LOG(Log::Atrac, "SAS failed to decode assembled packet");
+			WARN_LOG(Log::Atrac, "SAS failed to decode assembled packet, ending the voice");
+			*bytesWritten = 0;
+			*finish = 1;
 		}
 	}
 }

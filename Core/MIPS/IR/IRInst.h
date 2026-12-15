@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "Common/CommonTypes.h"
+#include "Common/Data/Collections/FastVec.h"
 #include "Core/MIPS/MIPS.h"
 
 // Basic IR
@@ -110,6 +111,17 @@ enum class IROp : uint8_t {
 	StoreFloat,
 	StoreVec4,
 
+	// Kernel code's loads and stores, which may reach hardware registers (MMIO). See
+	// ResolveKernelMemory.
+	LoadKernel8,
+	LoadKernel8Ext,
+	LoadKernel16,
+	LoadKernel16Ext,
+	LoadKernel32,
+	StoreKernel8,
+	StoreKernel16,
+	StoreKernel32,
+
 	Ext8to32,
 	Ext16to32,
 	ReverseBits,
@@ -164,6 +176,8 @@ enum class IROp : uint8_t {
 	FCmovVfpuCC,
 	FCmpVfpuBit,
 	FCmpVfpuAggregate,
+	// FCmpVfpuBit for the four lanes of two Vec4s (EQ, NE, LT, LE, GT or GE) and the aggregate, in one.
+	Vec4CmpVfpu,
 
 	// Rounding Mode
 	RestoreRoundingMode,
@@ -186,9 +200,18 @@ enum class IROp : uint8_t {
 	Vec4Mul,
 	Vec4Div,
 	Vec4Scale,
-	Vec4Dot,
+	Vec4VfpuDot,  // The VFPU's own dot product, bit-exact (vfpu_dot).
+	Vec4VfpuMultiDot,  // Four of them against one vector, see IRMultiDot.
+	Vec4VfpuCross,  // vcrsp.t as its three vfpu_dot()s: lanes 0-2 of dest from lanes 0-2 of the sources, lane 3 zero.
 	Vec4Neg,
 	Vec4Abs,
+	// vmin/vmax (by vfpu_minmax_key, a tie taking src2), vslt and vsge (1.0 or 0.0, 0.0 for NaN).
+	Vec4Min,
+	Vec4Max,
+	Vec4Slt,
+	Vec4Sge,
+	// vi2f: each lane's int to float, divided by 2^src2.
+	Vec4CvtScaledSW,
 
 	// vx2i
 	Vec2Unpack16To31,  // Note that the result is shifted down by 1, hence 31
@@ -212,6 +235,7 @@ enum class IROp : uint8_t {
 	FLog2,  // vlog2, bit-exact with the PSP
 	FHalfToFloat,  // vh2f of the lower (src2 = 0) or upper (src2 = 1) half of src1
 	FSinCos,  // dest = sin(src1), dest + 1 = cos(src1), from one argument reduction
+	FFloatToHalf2,  // vf2h of a pair: dest = half(src1) | half(src2) << 16, bit-exact with the PSP
 
 	// Fake/System instructions
 	Interpret,
@@ -278,6 +302,11 @@ enum class Vec4Init {
 	Set_0001,
 };
 
+// The source lane of dest lane i in a Vec4Shuffle, two bits per lane like a VFPU prefix's swizzle.
+inline int Vec4ShuffleLane(u32 shuffle, int i) {
+	return (shuffle >> (i * 2)) & 3;
+}
+
 enum class IRRoundMode : uint8_t {
 	RINT_0 = 0,
 	CAST_1 = 1,
@@ -324,6 +353,19 @@ enum IRFpCompareMode {
 };
 
 typedef u8 IRReg;
+
+// Vec4VfpuMultiDot dest, block, v, constant: lane k of dest is vfpu_dot() of lane k of the 4x4 block
+// of regs (16 in a row) and v, over the first IRMULTIDOT_TERMS(constant) terms (the rest are zero in
+// both). Lane k is the block's row k (block[4 * i + k]), or with IRMULTIDOT_TRANSPOSED, its Vec4 k
+// (block[4 * k + i]). The lanes in IRMULTIDOT_SKIP(constant) aren't wanted, and are zero in dest instead: a
+// backend that makes a call per dot leaves those out.
+enum : u32 {
+	IRMULTIDOT_TERMS_MASK = 0x7,
+	IRMULTIDOT_TRANSPOSED = 0x10,
+	IRMULTIDOT_SKIP_SHIFT = 8,
+};
+inline int IRMULTIDOT_TERMS(u32 constant) { return (int)(constant & IRMULTIDOT_TERMS_MASK); }
+inline u32 IRMULTIDOT_SKIP(u32 constant) { return (constant >> IRMULTIDOT_SKIP_SHIFT) & 0xF; }
 
 enum : IRReg {
 	IRTEMP_0 = 192,
@@ -382,28 +424,53 @@ struct IRInst {
 	u32 constant;
 };
 
-// Returns the new PC.
-u32 IRInterpret(MIPSState *ms, const IRInst *inst);
+// Returns the new PC. With the block arena, exits go straight on to the next compiled block while
+// downcount lasts, instead of returning.
+u32 IRInterpret(MIPSState *ms, const IRInst *inst, const IRInst *chainArena = nullptr);
+
+// Kinds of instructions that only some passes act on. An IRWriter collects the kinds written to it,
+// so a pass with nothing to act on can be skipped (see IRApplyPasses).
+enum IROpKind : u8 {
+	IRKIND_LEFT_RIGHT = 0x01,  // Load32Left, Load32Right, Store32Left, Store32Right
+	IRKIND_KERNEL_MEMORY = 0x02,  // LoadKernel*, StoreKernel*
+	IRKIND_VEC4 = 0x04,  // Has a Vec4 or matrix operand
+	IRKIND_FMOV_TO_GPR = 0x08,
+	IRKIND_PLAIN_LOAD = 0x10,  // A load of 1, 2, 4 or 16 bytes, not Left, Right or Linked
+};
+// Filled in by InitIR().
+extern u8 irOpKinds[256];
 
 // Each IR block gets a constant pool.
 class IRWriter {
 public:
-	IRWriter &operator =(const IRWriter &w) {
-		insts_ = w.insts_;
-		return *this;
-	}
+	IRWriter() {}
+	IRWriter(const IRWriter &w) = delete;
+	IRWriter(IRWriter &&w) noexcept : insts_(std::move(w.insts_)), kinds_(w.kinds_) {}
+	IRWriter &operator =(const IRWriter &w) = delete;
 	IRWriter &operator =(IRWriter &&w) noexcept {
 		insts_ = std::move(w.insts_);
+		kinds_ = w.kinds_;
 		return *this;
 	}
 
-	void Write(IROp op, u8 dst = 0, u8 src1 = 0, u8 src2 = 0, u32 constant = 0);
+	// Inline (with FastVec rather than std::vector, which the compiler didn't inline), since the
+	// frontend and every pass write each instruction through these.
+	void Write(IROp op, u8 dst = 0, u8 src1 = 0, u8 src2 = 0, u32 constant = 0) {
+		IRInst &inst = insts_.push_uninitialized();
+		inst.op = op;
+		inst.dest = dst;
+		inst.src1 = src1;
+		inst.src2 = src2;
+		inst.constant = constant;
+		kinds_ |= irOpKinds[(int)op];
+	}
 	void WriteFC(IROp op, u8 dst, u8 src1, u8 src2, float fconstant);
 
 	void WriteSetConstant(u8 dst, u32 value);
 	void WriteSetConstantFloat(u8 dst, float value);
 	void Write(IRInst inst) {
 		insts_.push_back(inst);
+		kinds_ |= irOpKinds[(int)inst.op];
 	}
 
 	void Reserve(size_t s) {
@@ -411,24 +478,51 @@ public:
 	}
 	void Clear() {
 		insts_.clear();
+		kinds_ = 0;
 	}
 	void ReplaceConstant(size_t instNumber, u32 newConstant);
 
-	const std::vector<IRInst> &GetInstructions() const { return insts_; }
+	const FastVec<IRInst> &GetInstructions() const { return insts_; }
+	// IROpKind flags of what's been written.
+	u8 Kinds() const { return kinds_; }
 
 private:
-	std::vector<IRInst> insts_;
+	FastVec<IRInst> insts_;
+	u8 kinds_ = 0;
 };
+
+// How far IRFrontend compiles on past conditional branches. The interpreter ends its blocks in the
+// same places (see GetIRBlockEnd in MIPSTables.cpp), so events happen at the same instruction.
+constexpr bool IR_CONTINUE_BRANCHES = true;
+constexpr int IR_MAX_CONTINUED_INSTRUCTIONS = 96;
+constexpr int IR_MAX_CONTINUED_BRANCHES = 6;
 
 struct IROptions {
 	uint32_t disableFlags;
 	bool unalignedLoadStore;
 	bool unalignedLoadStoreVec4;
 	bool preferVec4;
-	bool preferVec4Dot;
 	bool optimizeForInterpreter;
+	// The backend has Vec4VfpuMultiDot.
+	bool vfpuMultiDot;
+	// A Vec4VfpuMultiDot costs less than its dots one by one, so a run of vdots is worth making one. Not where
+	// it's a call per dot, which only saves the moves that line up operands, and a vdot's are lined up already.
+	bool vfpuDotRuns;
+	// Compile on past conditional branches (see IRFrontend::CanContinuePastBranch). Always
+	// IR_CONTINUE_BRANCHES, which the interpreter follows.
+	bool continueBranches;
+	// The backend has Vec4Min, Vec4Max, Vec4Slt, Vec4Sge and Vec4CvtScaledSW.
+	bool moreVec4Ops;
+	// The backend has Vec4CmpVfpu.
+	bool vec4CmpVfpu;
+	// The backend has Vec4VfpuCross.
+	bool vec4VfpuCross;
 };
 
-const IRMeta *GetIRMeta(IROp op);
+// Filled in by InitIR(). Inline, since the passes and backends look it up for every instruction.
+extern const IRMeta *metaIndex[256];
+inline const IRMeta *GetIRMeta(IROp op) {
+	return metaIndex[(int)op];
+}
 void DisassembleIR(char *buf, size_t bufsize, IRInst inst);
 void InitIR();

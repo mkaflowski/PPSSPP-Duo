@@ -241,24 +241,15 @@ void PPSSPP_UWPMain::OnMouseWheel(float delta) {
 	KeyInput keyInput{};
 	keyInput.keyCode = key;
 	keyInput.deviceId = DEVICE_ID_MOUSE;
-	keyInput.flags = KeyInputFlags::DOWN;
+	// MouseWheelDelta is already in WHEEL_DELTA_PER_NOTCH units.
+	int wheelDelta = (int)(delta < 0 ? -delta : delta);
+	if (wheelDelta > 16 * WHEEL_DELTA_PER_NOTCH) {
+		wheelDelta = 16 * WHEEL_DELTA_PER_NOTCH;
+	}
+	keyInput.flags = (KeyInputFlags)((u32)KeyInputFlags::DOWN | (u32)KeyInputFlags::HAS_WHEEL_DELTA | (wheelDelta << 16));
 	NativeKey(keyInput);
 
 	// KeyInputFlags::UP is now sent automatically afterwards for mouse wheel events, see NativeKey.
-}
-
-bool PPSSPP_UWPMain::OnBackRequested() {
-	if (NativeIsAtTopLevel())
-		return false;
-
-	KeyInput key{};
-	key.deviceId = DEVICE_ID_DEFAULT;
-	key.keyCode = NKCODE_BACK;
-	key.flags = KeyInputFlags::DOWN;
-	NativeKey(key);
-	key.flags = KeyInputFlags::UP;
-	NativeKey(key);
-	return true;
 }
 
 void PPSSPP_UWPMain::OnTouchEvent(TouchInputFlags flags, int touchId, float x, float y, double timestamp) {
@@ -548,7 +539,7 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 		std::vector<std::string> supportedExtensions = {};
 		switch ((BrowseFileType)param3) {
 		case BrowseFileType::BOOTABLE:
-			supportedExtensions = { ".cso", ".iso", ".chd", ".elf", ".pbp", ".zip", ".prx", ".bin" };  // should .bin even be here?
+			supportedExtensions = { ".cso", ".iso", ".chd", ".elf", ".pbp", ".zip", ".prx", ".bin", ".cue", ".ccd", ".mds", ".mdf", ".img" };
 			break;
 		case BrowseFileType::SAVE_STATE:
 			supportedExtensions = { ".ppst" };

@@ -25,6 +25,7 @@
 
 #include <mutex>
 #include <memory>
+#include <string_view>
 
 #include "Common/CommonTypes.h"
 
@@ -53,7 +54,8 @@ public:
 	}
 	virtual bool IsDisc() const = 0;
 
-	void NotifyReadError();
+	// reason: a brief description of what went wrong, shown with the path. Not translated.
+	void NotifyReadError(std::string_view reason);
 
 	bool IsOK() const { return errorString_.empty(); }
 	const std::string &ErrorString() { return errorString_; }
@@ -64,6 +66,10 @@ protected:
 
 	std::string errorString_;
 };
+
+// A dual-layer UMD holds 1.8 GB, so this is generous. A CSO header can claim any size,
+// independent of how big the file is.
+constexpr u64 MAX_CSO_IMAGE_SIZE = 8ULL * 1024 * 1024 * 1024;
 
 class CISOFileBlockDevice : public BlockDevice {
 public:
@@ -151,6 +157,25 @@ private:
 };
 
 
+// Block device from a second partition within a complete disc image.
+class PartitionBlockDevice : public BlockDevice {
+public:
+	PartitionBlockDevice(FileLoader *fileLoader, std::shared_ptr<BlockDevice> parent, u32 startBlock, u32 numBlocks)
+		: BlockDevice(fileLoader), parent_(std::move(parent)), startBlock_(startBlock), numBlocks_(numBlocks) {}
+	bool ReadBlock(int blockNumber, u8 *outPtr, bool uncached = false) override;
+	bool ReadBlocks(u32 minBlock, int count, u8 *outPtr) override;
+	u32 GetNumBlocks() const override { return numBlocks_; }
+	bool IsDisc() const override { return parent_->IsDisc(); }
+
+private:
+	std::shared_ptr<BlockDevice> parent_;
+	u32 startBlock_;
+	u32 numBlocks_;
+};
+
+// Finds the media volume of a disc image, returning its location and size in blocks.
+bool FindMediaVolume(BlockDevice *bd, u32 *startBlock, u32 *numBlocks);
+
 // For encrypted ISOs in PBP files.
 
 struct table_info {
@@ -196,7 +221,10 @@ private:
 
 struct CHDImpl;
 
-struct ExtendedCoreFile;
+struct _chd_file;
+
+// Opens a CHD that's read through fileLoader, which has to outlive it. Null, and *error set, if it can't.
+struct _chd_file *OpenCHDThroughLoader(FileLoader *fileLoader, std::string *error);
 
 class CHDFileBlockDevice : public BlockDevice {
 public:
@@ -207,7 +235,6 @@ public:
 	u32 GetNumBlocks() const override { return numBlocks; }
 	bool IsDisc() const override { return true; }
 private:
-	struct ExtendedCoreFile *core_file_ = nullptr;
 	std::unique_ptr<CHDImpl> impl_;
 	u8 *readBuffer = nullptr;
 	u32 currentHunk = 0;

@@ -38,6 +38,11 @@
 #include "Core/HW/MemoryStick.h"
 #include "Core/Util/PPGeDraw.h"
 
+#if PPSSPP_PLATFORM(SWITCH)
+// Defined in Misc.cpp
+extern size_t strnlen(const char *s, size_t maxlen);
+#endif // PPSSPP_PLATFORM(SWITCH)
+
 static const std::string ICON0_FILENAME = "ICON0.PNG";
 static const std::string ICON1_FILENAME = "ICON1.PMF";
 static const std::string PIC1_FILENAME = "PIC1.PNG";
@@ -166,7 +171,7 @@ namespace
 
 void SaveFileInfo::DoState(PointerWrap &p)
 {
-	auto s = p.Section("SaveFileInfo", 1, 2);
+	auto s = p.Section("SaveFileInfo", 1, 3);
 	if (!s)
 		return;
 
@@ -174,11 +179,16 @@ void SaveFileInfo::DoState(PointerWrap &p)
 	Do(p, saveName);
 	Do(p, idx);
 
-	DoArray(p, title, sizeof(title));
-	DoArray(p, saveTitle, sizeof(saveTitle));
-	DoArray(p, saveDetail, sizeof(saveDetail));
+	DoCString(p, title);
+	DoCString(p, saveTitle);
+	DoCString(p, saveDetail);
 
 	Do(p, modif_time);
+	if (s >= 3) {
+		// The delete dialogs delete by it, and for LISTALLDELETE it isn't the game name and save name.
+		Do(p, saveDir);
+		Do(p, broken);
+	}
 
 	if (s <= 1) {
 		u32 textureData;
@@ -417,9 +427,19 @@ int SavedataParam::Save(SceUtilitySavedataParam* param, const std::string &saveD
 		ERROR_LOG_REPORT(Log::sceUtility, "Savedata buffer overflow: %d / %d", param->dataSize, param->dataBufSize);
 		return SCE_UTILITY_SAVEDATA_ERROR_RW_BAD_PARAMS;
 	}
+	// Everything below reads these buffers by their sizes, so they have to be in memory. A size of
+	// 2^31 or more would also go negative as the int the encryption uses.
+	if (param->dataBuf.IsValid() && (param->dataSize > 0x7FFFFFF0 || !Memory::IsValidRange(param->dataBuf.ptr, param->dataSize))) {
+		ERROR_LOG_REPORT(Log::sceUtility, "Savedata buffer %08x (%d bytes) isn't all in memory", param->dataBuf.ptr, param->dataSize);
+		return SCE_UTILITY_SAVEDATA_ERROR_RW_BAD_PARAMS;
+	}
 	auto validateSize = [](const PspUtilitySavedataFileData &data) {
 		if (data.buf.IsValid() && data.bufSize < data.size) {
 			ERROR_LOG_REPORT(Log::sceUtility, "Savedata subdata buffer overflow: %d / %d", data.size, data.bufSize);
+			return false;
+		}
+		if (data.buf.IsValid() && !Memory::IsValidRange(data.buf.ptr, data.size)) {
+			ERROR_LOG_REPORT(Log::sceUtility, "Savedata subdata buffer %08x (%d bytes) isn't all in memory", data.buf.ptr, data.size);
 			return false;
 		}
 		return true;
@@ -457,7 +477,7 @@ int SavedataParam::Save(SceUtilitySavedataParam* param, const std::string &saveD
 		cryptedSize = param->dataSize;
 		if (cryptedSize == 0 || (SceSize)cryptedSize > param->dataBufSize) {
 			ERROR_LOG(Log::sceUtility, "Bad cryptedSize %d", cryptedSize);
-			cryptedSize = param->dataBufSize; // fallback, should never use this
+			cryptedSize = (int)std::min(Memory::ClampValidSizeAt(param->dataBuf.ptr, param->dataBufSize), (u32)0x7FFFFFF0); // fallback, should never use this
 		}
 		u8 *data_ = param->dataBuf;
 
@@ -514,7 +534,7 @@ int SavedataParam::Save(SceUtilitySavedataParam* param, const std::string &saveD
 	if (tmpDataSize != 0)
 		memcpy(updatedList, tmpDataOrig, std::min(tmpDataSize, FILE_LIST_TOTAL_SIZE));
 	if (tmpDataSize < FILE_LIST_TOTAL_SIZE)
-		memset(updatedList + tmpDataSize, 0, FILE_LIST_TOTAL_SIZE - tmpDataSize);
+		memset((u8 *)updatedList + tmpDataSize, 0, FILE_LIST_TOTAL_SIZE - tmpDataSize);
 	// Leave a hash there and unchanged if it was already there.
 	if (secureMode && param->dataBuf.IsValid()) {
 		const std::string saveFilename = GetFileName(param);
@@ -563,7 +583,7 @@ int SavedataParam::Save(SceUtilitySavedataParam* param, const std::string &saveD
 		{
 			saveSize = param->dataSize;
 			if(saveSize == 0 || saveSize > param->dataBufSize)
-				saveSize = param->dataBufSize; // fallback, should never use this
+				saveSize = Memory::ClampValidSizeAt(param->dataBuf.ptr, param->dataBufSize); // fallback, should never use this
 
 			data_ = param->dataBuf;
 		}
@@ -672,7 +692,7 @@ int SavedataParam::LoadSaveData(SceUtilitySavedataParam *param, const std::strin
 		ERROR_LOG_REPORT(Log::sceUtility, "Savedata version with missing key: %d", param->secureVersion);
 		return SCE_UTILITY_SAVEDATA_ERROR_LOAD_PARAM;
 	} else if (param->secureVersion != 0) {
-		WARN_LOG_REPORT(Log::sceUtility, "Savedata version requested: %d", param->secureVersion);
+		INFO_LOG(Log::sceUtility, "Savedata version requested: %d", param->secureVersion);
 	}
 
 	std::string filename = GetFileName(param);
@@ -1112,6 +1132,13 @@ inline std::string FmtPspTime(const ScePspDateTime &dt) {
 	return StringFromFormat("%04d-%02d-%02d %02d:%02d:%02d.%06d", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond);
 }
 
+// Whether entry `index` of a guest array is all in memory (PSPPointer only checks the first).
+template <class T>
+static bool EntryInRange(const PSPPointer<T> &entries, u32 index) {
+	const u64 end = (u64)entries.ptr + ((u64)index + 1) * sizeof(T);
+	return end <= 0x100000000ULL && Memory::IsValidRange(entries.ptr, (u32)(end - entries.ptr));
+}
+
 int SavedataParam::GetSizes(SceUtilitySavedataParam *param) {
 	if (!param) {
 		return SCE_UTILITY_SAVEDATA_ERROR_SIZES_NO_DATA;
@@ -1241,6 +1268,10 @@ bool SavedataParam::GetList(SceUtilitySavedataParam *param)
 			sfoFiles.push_back(sfoFile);
 		}
 
+		if (!validDir.empty() && !EntryInRange(param->idList->entries, (u32)validDir.size() - 1)) {
+			ERROR_LOG(Log::sceUtility, "SavedataParam::GetList(): entries %08x can't hold %d", param->idList->entries.ptr, (int)validDir.size());
+			return false;
+		}
 		SceUtilitySavedataIdListEntry *entries = param->idList->entries;
 		for (u32 i = 0; i < (u32)validDir.size(); i++)
 		{
@@ -1259,6 +1290,7 @@ bool SavedataParam::GetList(SceUtilitySavedataParam *param)
 				ConvertTmToPspDateTime(entries[i].st_atime, validDir[i].atime, validDir[i].atimeUs);
 				ConvertTmToPspDateTime(entries[i].st_mtime, validDir[i].mtime, validDir[i].mtimeUs);
 			}
+			RoundToFATDateTimes(entries[i].st_ctime, entries[i].st_atime, entries[i].st_mtime);
 
 			// folder name without gamename (max 20 u8)
 			std::string outName = validDir[i].name.substr(GetGameName(param).size());
@@ -1356,11 +1388,11 @@ int SavedataParam::GetFilesList(SceUtilitySavedataParam *param, u32 requestAddr,
 		SceUtilitySavedataFileListEntry *entry = NULL;
 		int sizeOffset = 0;
 		if (isSystemFile) {
-			if (fileList->systemEntries.IsValid() && fileList->resultNumSystemEntries < fileList->maxSystemEntries) {
+			if (fileList->systemEntries.IsValid() && fileList->resultNumSystemEntries < fileList->maxSystemEntries && EntryInRange(fileList->systemEntries, fileList->resultNumSystemEntries)) {
 				entry = &fileList->systemEntries[fileList->resultNumSystemEntries++];
 			}
 		} else if (secureFilenames.find(file.name) != secureFilenames.end()) {
-			if (fileList->secureEntries.IsValid() && fileList->resultNumSecureEntries < fileList->maxSecureEntries) {
+			if (fileList->secureEntries.IsValid() && fileList->resultNumSecureEntries < fileList->maxSecureEntries && EntryInRange(fileList->secureEntries, fileList->resultNumSecureEntries)) {
 				entry = &fileList->secureEntries[fileList->resultNumSecureEntries++];
 			}
 			// Secure files are slightly bigger.
@@ -1368,7 +1400,7 @@ int SavedataParam::GetFilesList(SceUtilitySavedataParam *param, u32 requestAddr,
 				sizeOffset = -0x10;
 			}
 		} else {
-			if (fileList->normalEntries.IsValid() && fileList->resultNumNormalEntries < fileList->maxNormalEntries) {
+			if (fileList->normalEntries.IsValid() && fileList->resultNumNormalEntries < fileList->maxNormalEntries && EntryInRange(fileList->normalEntries, fileList->resultNumNormalEntries)) {
 				entry = &fileList->normalEntries[fileList->resultNumNormalEntries++];
 			}
 		}
@@ -1389,6 +1421,7 @@ int SavedataParam::GetFilesList(SceUtilitySavedataParam *param, u32 requestAddr,
 		ConvertTmToPspDateTime(entry->st_ctime, ctime, file.ctimeUs);
 		ConvertTmToPspDateTime(entry->st_atime, file.atime, file.atimeUs);
 		ConvertTmToPspDateTime(entry->st_mtime, file.mtime, file.mtimeUs);
+		RoundToFATDateTimes(entry->st_ctime, entry->st_atime, entry->st_mtime);
 
 		// TODO: Probably actually 13 + 3 pad...
 		strncpy(entry->name, file.name.c_str(), 16);
@@ -1431,6 +1464,14 @@ bool SavedataParam::GetSize(SceUtilitySavedataParam *param) {
 	if (param->sizeInfo.IsValid()) {
 		auto listing = pspFileSystem.GetDirListing(saveDir, &exists);
 		const u64 freeBytes = MemoryStick_FreeSpace(GetGameName(param));
+
+		// The counts and both arrays come from the game.
+		if (param->sizeInfo->numNormalEntries < 0 || param->sizeInfo->numSecureEntries < 0 ||
+			(param->sizeInfo->numNormalEntries > 0 && !EntryInRange(param->sizeInfo->normalEntries, param->sizeInfo->numNormalEntries - 1)) ||
+			(param->sizeInfo->numSecureEntries > 0 && !EntryInRange(param->sizeInfo->secureEntries, param->sizeInfo->numSecureEntries - 1))) {
+			ERROR_LOG(Log::sceUtility, "SavedataParam::GetSize(): bad entry lists");
+			return false;
+		}
 
 		s64 overwriteBytes = 0;
 		s64 writeBytes = 0;
@@ -1552,18 +1593,20 @@ int SavedataParam::SetPspParam(SceUtilitySavedataParam *param) {
 
 		saveNameListData = param->saveNameList;
 
-		// Get number of fileName in array
-		saveDataListCount = 0;
-		while (saveNameListData[saveDataListCount][0] != 0) {
+		// Get number of fileName in array. Counted on the side, so a rejected name leaves the
+		// count at 0 to match the list Clear() freed (a savestate walks that many entries).
+		int count = 0;
+		while (saveNameListData[count][0] != 0) {
 			// saveName entries become part of host filesystem paths; reject
 			// path separators and bare dot components (path traversal).
-			const std::string_view entry = StringViewFromFixedSizeField(saveNameListData[saveDataListCount]);
+			const std::string_view entry = StringViewFromFixedSizeField(saveNameListData[count]);
 			if (HasPathTraversal(entry)) {
 				ERROR_LOG(Log::sceUtility, "SavedataParam: invalid saveName in list: %s", std::string(entry).c_str());
 				return SCE_ERROR_UTILITY_INVALID_PARAM_SIZE;
 			}
-			saveDataListCount++;
+			count++;
 		}
+		saveDataListCount = count;
 
 		if (saveDataListCount > 0) {
 			hasMultipleFileName = true;
@@ -1953,6 +1996,30 @@ bool SavedataParam::WouldHaveMultiSaveName(const SceUtilitySavedataParam *param)
 	}
 }
 
+// Slots without an icon of their own shared noSaveIcon's image before the save, but come back as
+// separate images of the same texture. Share it again, or Clear() frees it once per slot.
+void SavedataParam::ShareLoadedIcons() {
+	for (int i = 0; i < saveDataListCount; i++) {
+		PPGeImage *texture = saveDataList[i].texture;
+		if (!texture || texture->TextureAddress() == 0) {
+			continue;
+		}
+		for (int j = 0; j < i; j++) {
+			PPGeImage *other = saveDataList[j].texture;
+			if (other && other->TextureAddress() == texture->TextureAddress()) {
+				if (!noSaveIcon) {
+					noSaveIcon = new SaveFileInfo();
+					noSaveIcon->texture = other;
+				}
+				texture->Forget();
+				delete texture;
+				saveDataList[i].texture = other;
+				break;
+			}
+		}
+	}
+}
+
 void SavedataParam::DoState(PointerWrap &p) {
 	auto s = p.Section("SavedataParam", 1, 2);
 	if (!s)
@@ -1986,6 +2053,9 @@ void SavedataParam::DoState(PointerWrap &p) {
 
 	// pspParam is handled in PSPSaveDialog.
 	Do(p, selectedSave);
+	if (p.mode != p.MODE_READ && !saveDataList) {
+		saveDataListCount = 0;
+	}
 	Do(p, saveDataListCount);
 	Do(p, saveNameListDataCount);
 	if (p.mode == p.MODE_READ) {
@@ -2002,6 +2072,7 @@ void SavedataParam::DoState(PointerWrap &p) {
 		if (saveDataListCount != 0) {
 			saveDataList = new SaveFileInfo[saveDataListCount];
 			DoArray(p, saveDataList, saveDataListCount);
+			ShareLoadedIcons();
 		} else {
 			saveDataList = nullptr;
 		}

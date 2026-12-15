@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <algorithm>
+#include <random>
 
 #include "Common/Net/Resolve.h"
 #include "Common/Net/SocketCompat.h"
@@ -89,6 +90,13 @@ static int apctlStateEvent = -1;
 static int actionAfterApctlMipsCall;
 static std::recursive_mutex apctlEvtMtx;
 static std::deque<ApctlArgs> apctlEvents;
+// Never delivered: the apctl thread waits this event's error field in microseconds before the next one. A scan
+// takes about 2.2s, and its request event comes at once (pspautotests net/inet/apscan2).
+static const u32 APCTL_EVENT_INTERNAL_WAIT = 0x1000;
+static const u32 APCTL_SCAN_US = 2100000;
+static void ApctlUserScanDone();
+static void ApctlSsid2ScanDone();
+static void ApctlResetScans();
 
 // Currently loaded auto-config
 static InfraDNSConfig g_infraDNSConfig;
@@ -305,6 +313,10 @@ bool LoadDNSForGameID(std::string_view gameID, std::string_view jsonStr, InfraDN
 		if (game.hasChild("domains", JSON_OBJECT)) {
 			const JsonGet domains = game.getDict("domains");
 			for (const auto &iter : domains.value_) {
+				// toString() on anything else isn't a string pointer.
+				if (iter->value.getTag() != JSON_STRING) {
+					continue;
+				}
 				std::string domain = std::string(iter->key);
 				std::string ipAddr = std::string(iter->value.toString());
 				dns->fixedDNS[domain] = ipAddr;
@@ -589,6 +601,7 @@ void __NetApctlInit() {
 	apctlHandlers.clear();
 	apctlEvents.clear();
 	memset(&netApctlInfo, 0, sizeof(netApctlInfo));
+	ApctlResetScans();
 }
 
 static void __ResetInitNetLib() {
@@ -633,9 +646,13 @@ void __NetInit() {
 	minSocketTimeoutUS = g_Config.iMinTimeout * 1000UL;
 
 	// Init Default AdhocServer struct
+	g_adhocServerIPMutex.lock();
 	g_adhocServerIP.in.sin_family = AF_INET;
 	g_adhocServerIP.in.sin_port = htons(SERVER_PORT); //27312 // Maybe read this from config too
 	g_adhocServerIP.in.sin_addr.s_addr = INADDR_NONE;
+	g_adhocServerIPMutex.unlock();
+
+	clearLocalIpCache();
 
 	dummyPeekBuf64k = (char*)malloc(dummyPeekBuf64kSize);
 	InitLocalhostIP();
@@ -655,6 +672,7 @@ void __NetInit() {
 
 	__ResetInitNetLib();
 	__NetApctlInit();
+	__NetInetInit();
 	__NetCallbackInit();
 }
 
@@ -692,6 +710,15 @@ void __NetShutdown() {
 	}
 }
 
+// How long each step of connecting to the access point takes. On a PSP that has connected before
+// (an open network, pspautotests net/inet/timing), Connect is in JOINING after 11 ms, GETTING_IP after
+// about 2.6 s and GOT_IP after about 3.6 s (6.6 s the first time, getting the address taking longer),
+// and Disconnect is back in DISCONNECTED after 1.1 s. Games wait for it anyway, so this is quicker.
+constexpr int APCTL_JOINING_DELAY_US = 10000;
+constexpr int APCTL_GETTING_IP_DELAY_US = 1250000;
+constexpr int APCTL_GOT_IP_DELAY_US = 500000;
+constexpr int APCTL_DISCONNECT_DELAY_US = 500000;
+
 static void __UpdateApctlHandlers(u32 oldState, u32 newState, u32 flag, u32 error) {
 	std::lock_guard<std::recursive_mutex> apctlGuard(apctlEvtMtx);
 	apctlEvents.push_back({ oldState, newState, flag, error });
@@ -708,7 +735,7 @@ void netValidateLoopMemory() {
 
 // This feels like a dubious proposition, mostly...
 void __NetDoState(PointerWrap &p) {
-	auto s = p.Section("sceNet", 1, 7);
+	auto s = p.Section("sceNet", 1, 9);
 	if (!s)
 		return;
 
@@ -776,6 +803,7 @@ void __NetDoState(PointerWrap &p) {
 		apctlEvents.clear();
 		apctlProdCodeAddr = 0;
 	}
+	__NetInetDoState(p, s >= 8, s >= 9);
 
 	if (p.mode == p.MODE_READ) {
 		// Let's not change "Inited" value when Loading SaveState in the middle of multiplayer to prevent memory & port leaks
@@ -808,18 +836,29 @@ void __NetApctlCallbacks()
 
 	// How AP works probably like this: Game use sceNetApctl function -> sceNetApctl let the hardware know and do their's thing and have a new State -> Let the game know the resulting State through Event on their handler
 	if (!apctlEvents.empty()) {
-		auto& args = apctlEvents.front();
+		// Copy it, the pop below destroys the element.
+		auto args = apctlEvents.front();
 		auto& oldState = args.data[0];
 		auto& newState = args.data[1];
 		auto& event = args.data[2];
 		auto& error = args.data[3];
 		apctlEvents.pop_front();
 
+		if (event == APCTL_EVENT_INTERNAL_WAIT) {
+			hleCall(ThreadManForUser, int, sceKernelDelayThread, error);
+			hleNoLogVoid();
+			return;
+		}
+
 		// Adjust delay according to current event.
-		if (event == PSP_NET_APCTL_EVENT_CONNECT_REQUEST || event == PSP_NET_APCTL_EVENT_GET_IP || event == PSP_NET_APCTL_EVENT_SCAN_REQUEST || event == PSP_NET_APCTL_EVENT_ESTABLISHED)
-			delayus = adhocEventDelay;
-		else
-			delayus = adhocEventPollDelay;
+		switch (event) {
+		case PSP_NET_APCTL_EVENT_CONNECT_REQUEST: delayus = APCTL_JOINING_DELAY_US; break;
+		case PSP_NET_APCTL_EVENT_ESTABLISHED: delayus = APCTL_GETTING_IP_DELAY_US; break;
+		case PSP_NET_APCTL_EVENT_GET_IP: delayus = APCTL_GOT_IP_DELAY_US; break;
+		// The scan's time is an APCTL_EVENT_INTERNAL_WAIT after this.
+		case PSP_NET_APCTL_EVENT_SCAN_REQUEST: delayus = 10000; break;
+		default: delayus = adhocEventPollDelay; break;
+		}
 
 		// Do we need to change the oldState? even if there was error?
 		if (error == 0)
@@ -831,22 +870,23 @@ void __NetApctlCallbacks()
 		// Need to make sure netApctlState is updated before calling the callback's mipscall so the game can GetState()/GetInfo() within their handler's subroutine and make use the new State/Info
 		// Should we update NewState & Error accordingly to Event before executing the mipscall ? sceNetApctl* functions might want to set the error value tho, so we probably should leave it untouched, right?
 		//error = 0;
+		// Each next event starts from the state this one ends in.
 		switch (event) {
 		case PSP_NET_APCTL_EVENT_CONNECT_REQUEST:
 			newState = PSP_NET_APCTL_STATE_JOINING; // Should we set the State to PSP_NET_APCTL_STATE_DISCONNECTED if there was error?
 			if (error != 0)
-				apctlEvents.push_front({ oldState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
+				apctlEvents.push_front({ newState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
 			else
-				apctlEvents.push_front({ oldState, newState, PSP_NET_APCTL_EVENT_ESTABLISHED, 0 }); // Should we use PSP_NET_APCTL_EVENT_EAP_AUTH if securityType is not NONE?
+				apctlEvents.push_front({ newState, newState, PSP_NET_APCTL_EVENT_ESTABLISHED, 0 }); // Should we use PSP_NET_APCTL_EVENT_EAP_AUTH if securityType is not NONE?
 			break;
 
 		case PSP_NET_APCTL_EVENT_ESTABLISHED:
 			newState = PSP_NET_APCTL_STATE_GETTING_IP;
 			// FIXME: Official prx seems to return ERROR 0x80410280 on the next event when using invalid connection profile to Connect?
 			if (error != 0)
-				apctlEvents.push_front({ oldState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
+				apctlEvents.push_front({ newState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
 			else
-				apctlEvents.push_front({ oldState, newState, PSP_NET_APCTL_EVENT_GET_IP, 0 });
+				apctlEvents.push_front({ newState, newState, PSP_NET_APCTL_EVENT_GET_IP, 0 });
 			break;
 
 		case PSP_NET_APCTL_EVENT_GET_IP:
@@ -856,49 +896,53 @@ void __NetApctlCallbacks()
 
 		case PSP_NET_APCTL_EVENT_DISCONNECT_REQUEST:
 			newState = PSP_NET_APCTL_STATE_DISCONNECTED;
-			delayus = adhocDefaultDelay / 2; // FIXME: Similar to Adhocctl Disconnect, we probably need to change the state within a frame-time (or less to be safer)
+			delayus = APCTL_DISCONNECT_DELAY_US;
 			break;
 
 		case PSP_NET_APCTL_EVENT_SCAN_REQUEST:
 			newState = PSP_NET_APCTL_STATE_SCANNING;
 			if (error != 0)
-				apctlEvents.push_front({ oldState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
-			else
-				apctlEvents.push_front({ oldState, newState, PSP_NET_APCTL_EVENT_SCAN_COMPLETE, 0 });
+				apctlEvents.push_front({ newState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
+			else {
+				apctlEvents.push_front({ newState, newState, PSP_NET_APCTL_EVENT_SCAN_COMPLETE, 0 });
+				apctlEvents.push_front({ 0, 0, APCTL_EVENT_INTERNAL_WAIT, APCTL_SCAN_US });
+			}
 			break;
 
 		case PSP_NET_APCTL_EVENT_SCAN_COMPLETE:
 			newState = PSP_NET_APCTL_STATE_DISCONNECTED;
 			if (error == 0)
-				apctlEvents.push_front({ oldState, newState, PSP_NET_APCTL_EVENT_SCAN_STOP, 0 });
+				ApctlUserScanDone();
 			break;
 
 		case PSP_NET_APCTL_EVENT_SCAN_STOP:
+			// sceNetApctlScanSSID2's end.
 			newState = PSP_NET_APCTL_STATE_DISCONNECTED;
+			ApctlSsid2ScanDone();
 			break;
 
 		case PSP_NET_APCTL_EVENT_EAP_AUTH: // Is this suppose to happen between JOINING and ESTABLISHED ?
 			newState = PSP_NET_APCTL_STATE_EAP_AUTH;
 			if (error != 0)
-				apctlEvents.push_front({ oldState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
+				apctlEvents.push_front({ newState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
 			else
-				apctlEvents.push_front({ oldState, newState, PSP_NET_APCTL_EVENT_KEY_EXCHANGE, 0 }); // not sure if KEY_EXCHANGE is the next step after AUTH or not tho
+				apctlEvents.push_front({ newState, newState, PSP_NET_APCTL_EVENT_KEY_EXCHANGE, 0 }); // not sure if KEY_EXCHANGE is the next step after AUTH or not tho
 			break;
 
 		case PSP_NET_APCTL_EVENT_KEY_EXCHANGE: // Is this suppose to happen between JOINING and ESTABLISHED ?
 			newState = PSP_NET_APCTL_STATE_KEY_EXCHANGE;
 			if (error != 0)
-				apctlEvents.push_front({ oldState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
+				apctlEvents.push_front({ newState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
 			else
-				apctlEvents.push_front({ oldState, newState, PSP_NET_APCTL_EVENT_ESTABLISHED, 0 });
+				apctlEvents.push_front({ newState, newState, PSP_NET_APCTL_EVENT_ESTABLISHED, 0 });
 			break;
 
 		case PSP_NET_APCTL_EVENT_RECONNECT:
 			newState = PSP_NET_APCTL_STATE_DISCONNECTED;
 			if (error != 0)
-				apctlEvents.push_front({ oldState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
+				apctlEvents.push_front({ newState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_ERROR, error });
 			else
-				apctlEvents.push_front({ oldState, newState, PSP_NET_APCTL_EVENT_CONNECT_REQUEST, 0 });
+				apctlEvents.push_front({ newState, newState, PSP_NET_APCTL_EVENT_CONNECT_REQUEST, 0 });
 			break;
 
 		case PSP_NET_APCTL_EVENT_ERROR:
@@ -990,7 +1034,7 @@ static u32 sceNetTerm() {
 	int retval = Net_Term();
 
 	// Give time to make sure everything are cleaned up
-	hleEatMicro(adhocDefaultDelay);
+	hleEatMicro(209);
 	return hleLogInfo(Log::sceNet, retval);
 }
 
@@ -1002,7 +1046,7 @@ Parameters:
 	netintrprio	- Priority of the SceNetNetintr thread.
 	netintrstack	- Stack size of the SceNetNetintr thread (defaults to 4096 on non 1.5 firmware regardless of what value is passed).
 */
-static int sceNetInit(u32 poolSize, u32 calloutPri, u32 calloutStack, u32 netinitPri, u32 netinitStack)  {
+static int sceNetInit(MIPSState *mips, u32 poolSize, u32 calloutPri, u32 calloutStack, u32 netinitPri, u32 netinitStack)  {
 	// TODO: Create Network Threads using given priority & stack
 	// TODO: The correct behavior is actually to allocate more and leak the other threads/pool.
 	// But we reset here for historic reasons (GTA:VCS potentially triggers this.)
@@ -1040,9 +1084,9 @@ static int sceNetInit(u32 poolSize, u32 calloutPri, u32 calloutStack, u32 netini
 		return hleLogError(Log::sceNet, SCE_KERNEL_ERROR_NO_MEMORY, "unable to allocate pool");
 	}
 
-	INFO_LOG(Log::sceNet, "sceNetInit(poolsize=%d, calloutpri=%i, calloutstack=%d, netintrpri=%i, netintrstack=%d) at %08x", poolSize, calloutPri, calloutStack, netinitPri, netinitStack, currentMIPS->pc);
+	INFO_LOG(Log::sceNet, "sceNetInit(poolsize=%d, calloutpri=%i, calloutstack=%d, netintrpri=%i, netintrstack=%d) at %08x", poolSize, calloutPri, calloutStack, netinitPri, netinitStack, mips->pc);
 	
-	netMallocStat.pool = poolSize - 0x20; // On Vantage Master Portable this is slightly (32 bytes) smaller than the poolSize arg when tested with JPCSP + prx files
+	netMallocStat.pool = poolSize - 0x20; // 0x1FFE0 for a 0x20000 pool, as on the PSP (pspautotests net/inet/offline)
 	netMallocStat.maximum = 0x4050; // Dummy maximum foot print
 	netMallocStat.free = netMallocStat.pool; // Dummy free size, we should set this high enough to prevent any issue (ie. Vantage Master Portable), this is probably the only field being checked by games?
 
@@ -1058,13 +1102,40 @@ static int sceNetInit(u32 poolSize, u32 calloutPri, u32 calloutStack, u32 netini
 
 // Free(delete) thread info / data. 
 // Normal usage: sceKernelDeleteThread followed by sceNetFreeThreadInfo with the same threadID as argument
+// Both take any thread, also the current one or one that has ended (pspautotests net/inet/offline).
+static bool IsThreadID(SceUID thid) {
+	int type = 0;
+	return thid != 0 && kernelObjects.GetIDType(thid, &type) && type == SCE_KERNEL_TMID_Thread;
+}
+
 static int sceNetFreeThreadinfo(SceUID thid) {
+	if (!IsThreadID(thid)) {
+		return hleLogError(Log::sceNet, 0x80410104, "not a thread");
+	}
 	return hleLogError(Log::sceNet, 0, "UNIMPL");
 }
 
 // Abort a thread.
 static int sceNetThreadAbort(SceUID thid) {
+	if (!IsThreadID(thid)) {
+		return hleLogError(Log::sceNet, 0x80410104, "not a thread");
+	}
 	return hleLogError(Log::sceNet, 0, "UNIMPL");
+}
+
+// The console's MAC address: the configured one, or one made from the instance ID when several run.
+static void GetEtherAddr(u8 addr[6]) {
+	if (PPSSPP_ID > 1) {
+		memset(addr, PPSSPP_ID, 6);
+		// Making sure the 1st 2-bits on the 1st byte of OUI are zero to prevent issue with some games (ie. Gran Turismo)
+		addr[0] &= 0xfc;
+	} else {
+		// Read MAC Address from config
+		if (!ParseMacAddress(g_Config.sMACAddress, addr)) {
+			ERROR_LOG(Log::sceNet, "Error parsing mac address %s", g_Config.sMACAddress.c_str());
+			memset(addr, 0, 6);
+		}
+	}
 }
 
 static u32 sceWlanGetEtherAddr(u32 addrAddr) {
@@ -1073,27 +1144,47 @@ static u32 sceWlanGetEtherAddr(u32 addrAddr) {
 		return hleLogError(Log::sceNet, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "illegal address");
 	}
 
-	u8 *addr = Memory::GetPointerWriteUnchecked(addrAddr);
-	if (PPSSPP_ID > 1) {
-		Memory::Memset(addrAddr, PPSSPP_ID, 6);
-		// Making sure the 1st 2-bits on the 1st byte of OUI are zero to prevent issue with some games (ie. Gran Turismo)
-		addr[0] &= 0xfc;
-	} else {
-		// Read MAC Address from config
-		if (!ParseMacAddress(g_Config.sMACAddress, addr)) {
-			ERROR_LOG(Log::sceNet, "Error parsing mac address %s", g_Config.sMACAddress.c_str());
-			Memory::Memset(addrAddr, 0, 6);
-		}
-	}
+	GetEtherAddr(Memory::GetPointerWriteUnchecked(addrAddr));
 	NotifyMemInfo(MemBlockFlags::WRITE, addrAddr, 6, "WlanEtherAddr");
 
 	return hleDelayResult(hleLogDebug(Log::sceNet, 0), "get ether mac", 200);
 }
 
+// Reads len bytes at offset from the 512-byte IdStorage leaf for key. We only have the leaf that
+// holds the MAC address, key 0x44, which the VSH's wlan.prx (sceWlanGetEtherAddr) and
+// sysconf_plugin.prx (System Information, through vshbridge.prx's sceVshBridge_4db43867) both read
+// as 6 bytes at offset 0. Every other key gets the error flash0:/kd/idstorage.prx returned before
+// this existed: its init stops at the kernel mutexes we leave unresolved (see ThreadManForKernel),
+// so it never sets its initialized flag. The argument checks come from that function, too.
+static u32 sceIdStorageLookup(u32 key, u32 offset, u32 bufAddr, u32 len) {
+	key &= 0xFFFF;
+	if (key > 0xFFEF) {
+		return hleLogError(Log::sceMisc, 0x80000100, "bad key");
+	}
+	if (offset >= 0x200 || offset + len > 0x200) {
+		return hleLogError(Log::sceMisc, 0x800001FE, "out of range");
+	}
+	if (key != 0x44) {
+		return hleLogDebug(Log::sceMisc, 0x80000108, "key not available");
+	}
+	if (!Memory::IsValidRange(bufAddr, len)) {
+		return hleLogError(Log::sceMisc, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "illegal address");
+	}
+
+	u8 leaf[0x200]{};
+	GetEtherAddr(leaf);
+	Memory::MemcpyUnchecked(bufAddr, leaf + offset, len);
+	NotifyMemInfo(MemBlockFlags::WRITE, bufAddr, len, "IdStorageLookup");
+	return hleLogInfo(Log::sceMisc, 0);
+}
+
 static u32 sceNetGetLocalEtherAddr(u32 addrAddr) {
 	// FIXME: Return 0x80410180 (pspnet[_core] error code?) before successful attempt to Create/Connect/Join a Group? (ie. adhocctlCurrentMode == ADHOCCTL_MODE_NONE)
-	if (adhocctlCurrentMode == ADHOCCTL_MODE_NONE)
+	// Fails while apctl is initialized but not connected (pspautotests net/adhoc/apctlinit). PES 2009 polls it
+	// until it succeeds once apctl has connected.
+	if (adhocctlCurrentMode == ADHOCCTL_MODE_NONE && !__NetApctlConnected()) {
 		return hleLogDebug(Log::sceNet, 0x80410180, "address not available?");
+	}
 
 	return sceWlanGetEtherAddr(addrAddr);
 }
@@ -1107,15 +1198,16 @@ static u32 sceWlanGetSwitchState() {
 }
 
 // Probably a void function, but often returns a useful value.
-static void sceNetEtherNtostr(u32 macPtr, u32 bufferPtr) {
-	DEBUG_LOG(Log::sceNet, "sceNetEtherNtostr(%08x, %08x) at %08x", macPtr, bufferPtr, currentMIPS->pc);
+static void sceNetEtherNtostr(MIPSState *mips, u32 macPtr, u32 bufferPtr) {
+	DEBUG_LOG(Log::sceNet, "sceNetEtherNtostr(%08x, %08x) at %08x", macPtr, bufferPtr, mips->pc);
 
-	if (Memory::IsValidAddress(bufferPtr) && Memory::IsValidAddress(macPtr)) {
+	// "xx:xx:xx:xx:xx:xx" and a null.
+	if (Memory::IsValidRange(bufferPtr, 18) && Memory::IsValidRange(macPtr, ETHER_ADDR_LEN)) {
 		char *buffer = (char *)Memory::GetPointerWriteUnchecked(bufferPtr);
 		const u8 *mac = Memory::GetPointerUnchecked(macPtr);
 
 		// MAC address is always 6 bytes / 48 bits.
-		sprintf(buffer, "%02x:%02x:%02x:%02x:%02x:%02x",
+		snprintf(buffer, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
 			mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
 		VERBOSE_LOG(Log::sceNet, "sceNetEtherNtostr - [%s]", buffer);
@@ -1138,9 +1230,9 @@ static int hex_to_digit(int c) {
 static void sceNetEtherStrton(u32 bufferPtr, u32 macPtr) {
 	DEBUG_LOG(Log::sceNet, "sceNetEtherStrton(%08x, %08x)", bufferPtr, macPtr);
 
-	if (Memory::IsValidAddress(bufferPtr) && Memory::IsValidAddress(macPtr)) {
+	if (Memory::IsValidNullTerminatedString(bufferPtr) && Memory::IsValidRange(macPtr, ETHER_ADDR_LEN)) {
 		const char *buffer = (const char *)Memory::GetPointerUnchecked(bufferPtr);
-		u8 *mac = Memory::GetPointerWriteOrException(macPtr);
+		u8 *mac = Memory::GetPointerWriteUnchecked(macPtr);
 
 		// MAC address is always 6 pairs of hex digits.
 		// TODO: Funny stuff happens if it's too short.
@@ -1166,7 +1258,7 @@ static void sceNetEtherStrton(u32 bufferPtr, u32 macPtr) {
 			}
 		}
 
-		VERBOSE_LOG(Log::sceNet, "sceNetEtherStrton - [%s]", mac2str((SceNetEtherAddr*)Memory::GetPointerOrException(macPtr)).c_str());
+		VERBOSE_LOG(Log::sceNet, "sceNetEtherStrton - [%s]", mac2str((const SceNetEtherAddr *)Memory::GetPointerUnchecked(macPtr)).c_str());
 		// Seems to maybe kinda return the last value.  Probably returns void.
 		//return value;
 	}
@@ -1177,7 +1269,7 @@ static void sceNetEtherStrton(u32 bufferPtr, u32 macPtr) {
 static int sceNetGetMallocStat(u32 statPtr) {
 	auto stat = PSPPointer<SceNetMallocStat>::Create(statPtr);
 	if (!stat.IsValid())
-		return hleLogError(Log::sceNet, 0, "invalid address");
+		return hleLogError(Log::sceNet, 0x80410103, "invalid address");
 
 	*stat = netMallocStat;
 	stat.NotifyWrite("sceNetGetMallocStat");
@@ -1212,8 +1304,8 @@ void NetApctl_InitInfo(int confId) {
 	netApctlInfo.channel = g_Config.iWlanAdhocChannel;
 	if (netApctlInfo.channel == PSP_SYSTEMPARAM_ADHOC_CHANNEL_AUTOMATIC) netApctlInfo.channel = defaultWlanChannel;
 	// Get Local IP Address
-	sockaddr_in sockAddr;
-	getLocalIp(&sockAddr); // This will be valid IP, we probably not suppose to have a valid IP before connected to any AP, right?
+	sockaddr_in sockAddr{};
+	getHostLocalIp(&sockAddr); // This will be valid IP, we probably not suppose to have a valid IP before connected to any AP, right?
 	char ipstr[INET_ADDRSTRLEN] = "127.0.0.1"; // Patapon 3 seems to try to get current IP using ApctlGetInfo() right after ApctlInit(), what kind of IP should we use as default before ApctlConnect()? it shouldn't be a valid IP, right?
 	inet_ntop(AF_INET, &sockAddr.sin_addr, ipstr, sizeof(ipstr));
 	truncate_cpy(netApctlInfo.ip, sizeof(netApctlInfo.ip), ipstr);
@@ -1240,7 +1332,7 @@ void NetApctl_InitInfo(int confId) {
 	truncate_cpy(netApctlInfo.subNetMask, sizeof(netApctlInfo.subNetMask), "255.255.255.0");
 }
 
-static int sceNetApctlInit(int stackSize, int initPriority) {
+static int sceNetApctlInit(MIPSState *mips, int stackSize, int initPriority) {
 	if (g_netApctlInited) {
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_ALREADY_INITIALIZED);
 	}
@@ -1264,7 +1356,7 @@ static int sceNetApctlInit(int stackSize, int initPriority) {
 		userMemory.Free(apctlProdCodeAddr);
 	}
 	apctlProdCodeAddr = userMemory.Alloc(structsz, false, "ApctlAdhocId");
-	SceNetAdhocctlAdhocId* prodCode = (SceNetAdhocctlAdhocId*)Memory::GetCharPointer(apctlProdCodeAddr);
+	SceNetAdhocctlAdhocId* prodCode = Memory::IsValidRange(apctlProdCodeAddr, structsz) ? (SceNetAdhocctlAdhocId *)Memory::GetPointerWriteUnchecked(apctlProdCodeAddr) : nullptr;
 	if (prodCode) {
 		memset(prodCode, 0, structsz);
 		// TODO: Use a 9-characters product id instead of disc id (ie. not null-terminated(VT_UTF8_SPE) and shouldn't be variable size?)
@@ -1275,7 +1367,7 @@ static int sceNetApctlInit(int stackSize, int initPriority) {
 
 	// Actually connect sceNetAdhocctl. TODO: Can we move this to sceNetApctlConnect? Would be good because a lot of games call Init but not Connect on startup.
 	if (g_infraDNSConfig.connectAdHocForGrouping) {
-		hleCall(sceNetAdhocctl, int, sceNetAdhocctlInit, stackSize, initPriority, apctlProdCodeAddr);
+		hleCall(sceNetAdhocctl, int, sceNetAdhocctlInit, mips, stackSize, initPriority, apctlProdCodeAddr);
 	}
 
 	g_netApctlInited = true;
@@ -1316,8 +1408,8 @@ static int sceNetApctlTerm() {
 	return hleLogInfo(Log::sceNet, retval);
 }
 
-static int sceNetApctlGetInfo(int code, u32 pInfoAddr) {
-	DEBUG_LOG(Log::sceNet, "sceNetApctlGetInfo(%i, %08x) at %08x", code, pInfoAddr, currentMIPS->pc);
+static int sceNetApctlGetInfo(MIPSState *mips, int code, u32 pInfoAddr) {
+	DEBUG_LOG(Log::sceNet, "sceNetApctlGetInfo(%i, %08x) at %08x", code, pInfoAddr, mips->pc);
 
 	switch (code) {
 	case PSP_NET_APCTL_INFO_PROFILE_NAME:
@@ -1490,6 +1582,10 @@ static int NetApctl_AddHandler(u32 handlerPtr, u32 handlerArg) {
 // TODO: Should we allow the same handler to be added more than once?
 static u32 sceNetApctlAddHandler(u32 handlerPtr, u32 handlerArg) {
 	INFO_LOG(Log::sceNet, "%s(%08x, %08x)", __FUNCTION__, handlerPtr, handlerArg);
+	// A game gets two (pspautotests net/inet/offline).
+	if (apctlHandlers.size() >= MAX_APCTL_GAME_HANDLERS) {
+		return hleLogError(Log::sceNet, 0x80410A0F, "too many handlers");
+	}
 	return NetApctl_AddHandler(handlerPtr, handlerArg);
 }
 
@@ -1506,10 +1602,18 @@ static int NetApctl_DelHandler(u32 handlerID) {
 
 static int sceNetApctlDelHandler(u32 handlerID) {
 	INFO_LOG(Log::sceNet, "%s(%d)", __FUNCTION__, handlerID);
+	// An ID that can't be a handler's (100, -1) and a free one give different errors
+	// (pspautotests net/inet/offline). Where the range ends is inferred from the handler limit.
+	if (handlerID >= MAX_APCTL_GAME_HANDLERS) {
+		return hleLogError(Log::sceNet, 0x80410A82, "bad handler id");
+	}
+	if (apctlHandlers.find(handlerID) == apctlHandlers.end()) {
+		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_INVALID_ID, "no such handler");
+	}
 	return NetApctl_DelHandler(handlerID);
 }
 
-int sceNetApctlConnect(int confId) {
+int sceNetApctlConnect(MIPSState *mips, int confId) {
 	if (!g_Config.bEnableWlan)
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF);
 
@@ -1522,7 +1626,7 @@ int sceNetApctlConnect(int confId) {
 	// Note: We're borrowing AdhocServer for Grouping purpose, so we can simulate Broadcast over the internet just like Adhoc's pro-online implementation
 	int ret = 0;
 	if (g_infraDNSConfig.connectAdHocForGrouping) {
-		ret = hleCall(sceNetAdhocctl, int, sceNetAdhocctlConnect, "INFRA");
+		ret = hleCall(sceNetAdhocctl, int, sceNetAdhocctlConnect, mips, "INFRA");
 	}
 
 	if (netApctlState == PSP_NET_APCTL_STATE_DISCONNECTED) {
@@ -1544,8 +1648,8 @@ int sceNetApctlDisconnect() {
 
 	// Discards any pending events so we can disconnect immediately
 	apctlEvents.clear();
-	__UpdateApctlHandlers(netApctlState, PSP_NET_APCTL_STATE_DISCONNECTED, PSP_NET_APCTL_EVENT_DISCONNECT_REQUEST, 0);
-	// TODO: Blocks current thread and wait for a state change, but the state should probably need to be changed within 1 frame-time (~16ms) 
+	// The state stays as it is until the event, APCTL_DISCONNECT_DELAY_US later, sets it to DISCONNECTED.
+	__UpdateApctlHandlers(netApctlState, netApctlState, PSP_NET_APCTL_EVENT_DISCONNECT_REQUEST, 0);
 	return hleLogInfo(Log::sceNet, 0);
 }
 
@@ -1558,24 +1662,149 @@ bool __NetApctlConnected() {
 }
 
 static int sceNetApctlGetState(u32 pStateAddr) {
-	//if (!netApctlInited) return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_NOT_IN_BSS, "apctl not in bss");
+	// PES 2009 only calls sceNetApctlInit when this fails. pspautotests net/adhoc/apctlinit
+	if (!g_netApctlInited) {
+		return hleLogWarning(Log::sceNet, SCE_NET_APCTL_ERROR_NOT_INITIALIZED, "not initialized");
+	}
 
 	// Valid Arguments
-	if (Memory::IsValidAddress(pStateAddr)) {
+	if (Memory::IsValid4AlignedAddress(pStateAddr)) {
 		// Return Thread Status
-		Memory::WriteOrException_U32(NetApctl_GetState(), pStateAddr);
+		Memory::WriteUnchecked_U32(NetApctl_GetState(), pStateAddr);
 		// Return Success
 		return hleLogDebug(Log::sceNet, 0);
 	}
 
-	return hleLogError(Log::sceNet, -1, "apctl invalid arg"); // 0x8002013A or ERROR_NET_WLAN_INVALID_ARG ?
+	return hleLogError(Log::sceNet, 0x80410A03, "apctl invalid arg"); // pspautotests net/inet/offline
+}
+
+// What a scan finds: the configured access point and made-up ones. Games like MGS: Portable Ops and Peace
+// Walker make a recruit out of the strongest access point and won't take the same one again for days, so the
+// made-up ones are new on every scan, and every strength is random (the configured one's too, or it would
+// always be the strongest).
+struct FakeAccessPoint {
+	u8 bssid[ETHER_ADDR_LEN];
+	char ssid[APCTL_SSID_MAXLEN + 1];
+	u8 channel;
+	u8 strength;
+};
+
+static const int APCTL_FAKE_ENTRIES = 4;
+// A scan has this many slots. What was found is numbered from 1; slot 0 is valid but empty
+// (pspautotests net/inet/apscan).
+static const int APCTL_SCAN_SLOTS = 20;
+
+// sceNetApctlScanUser and sceNetApctlScanSSID2 are separate scans, each with its own results, read with
+// GetBSSDescIDListUser/EntryUser and GetBSSDescIDList2/Entry2 (pspautotests net/inet/apscan2). They're
+// filled in when the scan ends.
+struct ApctlScanResults {
+	FakeAccessPoint entries[APCTL_FAKE_ENTRIES];
+	int count = 0;
+};
+static ApctlScanResults apctlUserScan;
+static ApctlScanResults apctlSsid2Scan;
+// What the sceNetApctlScanSSID2 in progress looks for. Empty for anything.
+static std::string apctlSsid2Filter;
+
+// What the last few scans for any SSID found, the latest last. A scan for one SSID looks among these, so an
+// access point a game has just seen is still there.
+static std::deque<FakeAccessPoint> apctlRecentlySeen;
+static const size_t APCTL_RECENTLY_SEEN_MAX = 16;
+
+// As NetApctl_InitInfo has it once connected.
+static FakeAccessPoint ConfiguredAccessPoint() {
+	FakeAccessPoint ap{};
+	memcpy(ap.bssid, "\1\1\2\2\3\3", ETHER_ADDR_LEN);
+	truncate_cpy(ap.ssid, sizeof(ap.ssid), defaultNetSSID);
+	ap.channel = g_Config.iWlanAdhocChannel == PSP_SYSTEMPARAM_ADHOC_CHANNEL_AUTOMATIC ? defaultWlanChannel : g_Config.iWlanAdhocChannel;
+	return ap;
+}
+
+static void FillScanResults(ApctlScanResults &results, const std::string &filter) {
+	static std::mt19937 random(std::random_device{}());
+	static const u8 channels[] = { 1, 6, 11 };
+	ApctlScanResults found;
+	if (filter.empty()) {
+		for (int i = 0; i < APCTL_FAKE_ENTRIES; i++) {
+			FakeAccessPoint &ap = found.entries[found.count++];
+			if (i == 0) {
+				ap = ConfiguredAccessPoint();
+			} else {
+				ap = FakeAccessPoint{};
+				for (int j = 0; j < ETHER_ADDR_LEN; j++) {
+					ap.bssid[j] = (u8)random();
+				}
+				// A universally administered unicast address (Gran Turismo cares).
+				ap.bssid[0] &= 0xfc;
+				snprintf(ap.ssid, sizeof(ap.ssid), "WifiAP%04X", (unsigned)(random() & 0xFFFF));
+				ap.channel = channels[random() % 3];
+			}
+		}
+		for (int i = 0; i < found.count; i++) {
+			// The configured one is added below.
+			if (strcmp(found.entries[i].ssid, defaultNetSSID) != 0) {
+				apctlRecentlySeen.push_back(found.entries[i]);
+			}
+		}
+		while (apctlRecentlySeen.size() > APCTL_RECENTLY_SEEN_MAX) {
+			apctlRecentlySeen.pop_front();
+		}
+	} else {
+		// The latest ones first, if there are more than fit.
+		for (auto it = apctlRecentlySeen.rbegin(); it != apctlRecentlySeen.rend() && found.count < APCTL_FAKE_ENTRIES; ++it) {
+			if (filter == it->ssid) {
+				found.entries[found.count++] = *it;
+			}
+		}
+		if (filter == defaultNetSSID && found.count < APCTL_FAKE_ENTRIES) {
+			// The configured one is always there.
+			found.entries[found.count++] = ConfiguredAccessPoint();
+		}
+	}
+	// Games use the strength too (MGS: Portable Ops ignores anything under 10).
+	for (int i = 0; i < found.count; i++) {
+		found.entries[i].strength = (u8)(20 + random() % 80);
+	}
+	// Strongest first (pspautotests net/inet/apscan).
+	std::stable_sort(found.entries, found.entries + found.count, [](const FakeAccessPoint &a, const FakeAccessPoint &b) {
+		return a.strength > b.strength;
+	});
+	results = found;
+}
+
+static void ApctlResetScans() {
+	apctlUserScan.count = 0;
+	apctlSsid2Scan.count = 0;
+	apctlSsid2Filter.clear();
+	apctlRecentlySeen.clear();
+}
+
+static void ApctlUserScanDone() {
+	FillScanResults(apctlUserScan, "");
+}
+
+static void ApctlSsid2ScanDone() {
+	FillScanResults(apctlSsid2Scan, apctlSsid2Filter);
+}
+
+// Whether a scan is queued or in progress: a User one ends with SCAN_COMPLETE, a ScanSSID2 one with SCAN_STOP.
+static bool ApctlScanning(u32 endEvent) {
+	for (const ApctlArgs &args : apctlEvents) {
+		if (args.data[2] == endEvent || (endEvent == PSP_NET_APCTL_EVENT_SCAN_COMPLETE && args.data[2] == PSP_NET_APCTL_EVENT_SCAN_REQUEST)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 // This one logs like a syscall because it's called at the end of some.
-int NetApctl_ScanUser() {
+static int NetApctl_ScanUser() {
 	if (!g_Config.bEnableWlan)
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF);
 
+	// pspautotests net/inet/offline
+	if (ApctlScanning(PSP_NET_APCTL_EVENT_SCAN_COMPLETE))
+		return hleLogError(Log::sceNet, 0x80410A80, "already scanning");
 	// Scan probably only works when not in connected state, right?
 	if (netApctlState != PSP_NET_APCTL_STATE_DISCONNECTED)
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_NOT_DISCONNECTED);
@@ -1585,38 +1814,59 @@ int NetApctl_ScanUser() {
 }
 
 static int sceNetApctlScanUser() {
-	ERROR_LOG(Log::sceNet, "UNIMPL %s()", __FUNCTION__);
 	return NetApctl_ScanUser();
 }
 
-// This one logs like a syscall because it's called at the end of some.
-int NetApctl_GetBSSDescIDListUser(u32 sizeAddr, u32 bufAddr) {
+// Looks for one SSID, or any with NULL. It doesn't change the state, and ends with a SCAN_STOP event
+// (pspautotests net/inet/apscan2).
+static int sceNetApctlScanSSID2(u32 ssidAddr) {
+	if (!g_Config.bEnableWlan)
+		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_WLAN_SWITCH_OFF);
+	std::string ssid;
+	if (ssidAddr != 0) {
+		if (!Memory::IsValidNullTerminatedString(ssidAddr))
+			return hleLogError(Log::sceNet, 0x80410A03, "bad ssid");
+		ssid = Memory::GetCharPointerUnchecked(ssidAddr);
+	}
+	if (ssid.size() > APCTL_SSID_MAXLEN)
+		return hleLogError(Log::sceNet, 0x80410A85, "ssid too long");
+	if (ApctlScanning(PSP_NET_APCTL_EVENT_SCAN_STOP))
+		return hleLogError(Log::sceNet, 0x80410A80, "already scanning");
+
+	// The previous results are gone at once.
+	apctlSsid2Filter = ssid;
+	apctlSsid2Scan.count = 0;
+	// SCAN_STOP without a state change. A ScanUser called meanwhile waits for it.
+	__UpdateApctlHandlers(0, 0, APCTL_EVENT_INTERNAL_WAIT, APCTL_SCAN_US);
+	__UpdateApctlHandlers(0, 0, PSP_NET_APCTL_EVENT_SCAN_STOP, 0);
+	return hleLogInfo(Log::sceNet, 0);
+}
+
+static int NetApctl_GetBSSDescIDList(const ApctlScanResults &results, u32 sizeAddr, u32 bufAddr) {
 	const int userInfoSize = 8; // 8 bytes per entry (next address + entry id)
-	// Faking 4 entries, games like MGS:PW Recruit will need to have a different AP for each entry
-	int entries = 4;
-	if (!Memory::IsValid4AlignedAddress(sizeAddr) || !Memory::IsValidAddress(bufAddr))
-		return hleLogError(Log::sceNet, -1, "apctl invalid arg"); // 0x8002013A or ERROR_NET_WLAN_INVALID_ARG ?
+	// A NULL buffer asks for the size (pspautotests net/inet/offline).
+	if (!Memory::IsValid4AlignedAddress(sizeAddr) || (bufAddr != 0 && !Memory::IsValidAddress(bufAddr)))
+		return hleLogError(Log::sceNet, 0x80410A03, "apctl invalid arg");
 
 	int size = Memory::ReadUnchecked_U32(sizeAddr);
 	// Return size required
-	Memory::WriteUnchecked_U32(entries * userInfoSize, sizeAddr);
+	Memory::WriteUnchecked_U32(results.count * userInfoSize, sizeAddr);
 
-	if (bufAddr != 0 && Memory::IsValidAddress(sizeAddr)) {
+	if (bufAddr != 0) {
+		// Only write entries that fit in valid memory.
+		if (size > 0)
+			size = (int)Memory::ClampValidSizeAt(bufAddr, size);
 		int offset = 0;
-		for (int i = 0; i < entries; i++) {
+		for (int i = 0; i < results.count; i++) {
 			// Check if enough space available to write the next structure
 			if (offset + userInfoSize > size) {
 				break;
 			}
-
-			DEBUG_LOG(Log::sceNet, "%s writing ID#%d to %08x", __FUNCTION__, i, bufAddr + offset);
-
 			// Pointer to next Network structure in list
 			Memory::WriteUnchecked_U32((i + 1) * userInfoSize + bufAddr, bufAddr + offset);
 			offset += 4;
-
 			// Entry ID
-			Memory::WriteUnchecked_U32(i, bufAddr + offset);
+			Memory::WriteUnchecked_U32(i + 1, bufAddr + offset);
 			offset += 4;
 		}
 		// Fix the last Pointer
@@ -1627,65 +1877,46 @@ int NetApctl_GetBSSDescIDListUser(u32 sizeAddr, u32 bufAddr) {
 	return hleLogInfo(Log::sceNet, 0);
 }
 
-static int sceNetApctlGetBSSDescIDListUser(u32 sizeAddr, u32 bufAddr) {
-	return NetApctl_GetBSSDescIDListUser(sizeAddr, bufAddr);
-}
-
-int NetApctl_GetBSSDescEntryUser(int entryId, int infoId, u32 resultAddr) {
-	if (!Memory::IsValidAddress(resultAddr))
+static int NetApctl_GetBSSDescEntry(const ApctlScanResults &results, int entryId, int infoId, u32 resultAddr) {
+	// pspautotests net/inet/apscan, apscan2
+	if (resultAddr == 0)
+		return hleLogError(Log::sceNet, 0x80410A03, "apctl invalid arg");
+	if (entryId < 0 || entryId >= APCTL_SCAN_SLOTS)
+		return hleLogError(Log::sceNet, 0x80410A82, "bad entry id");
+	if (entryId > results.count)
+		return hleLogError(Log::sceNet, 0x80410A09, "empty entry");
+	u32 resultSize = 4;
+	switch (infoId) {
+	case PSP_NET_APCTL_DESC_IBSS: resultSize = ETHER_ADDR_LEN; break;
+	case PSP_NET_APCTL_DESC_SSID_NAME: resultSize = APCTL_SSID_MAXLEN + 1; break;
+	case PSP_NET_APCTL_DESC_CHANNEL:
+	case PSP_NET_APCTL_DESC_SIGNAL_STRENGTH: resultSize = 1; break;
+	default: break;
+	}
+	if (!Memory::IsValidRange(resultAddr, resultSize))
 		return hleLogError(Log::sceNet, -1, "apctl invalid arg"); // 0x8002013A or ERROR_NET_WLAN_INVALID_ARG ?
 
-	// Generate an SSID name
-	char dummySSID[APCTL_SSID_MAXLEN] = "WifiAP0";
-	dummySSID[6] += static_cast<char>(entryId);
-
+	// Slot 0 is empty.
+	static const FakeAccessPoint emptyAccessPoint{};
+	const FakeAccessPoint &ap = entryId == 0 ? emptyAccessPoint : results.entries[entryId - 1];
+	// What each code writes is in pspautotests net/inet/apscan.
 	switch (infoId) {
-	case PSP_NET_APCTL_DESC_IBSS: // IBSS, 6 bytes
-		if (entryId == 0)
-			Memory::Memcpy(resultAddr, netApctlInfo.bssid, sizeof(netApctlInfo.bssid), "GetBSSDescEntryUser");
-		else {
-			// Generate a BSSID/MAC address
-			char dummyMAC[ETHER_ADDR_LEN];
-			memset(dummyMAC, entryId, sizeof(dummyMAC));
-			// Making sure the 1st 2-bits on the 1st byte of OUI are zero to prevent issue with some games (ie. Gran Turismo)
-			dummyMAC[0] &= 0xfc;
-			Memory::Memcpy(resultAddr, dummyMAC, sizeof(dummyMAC), "GetBSSDescEntryUser");
-		}
+	case PSP_NET_APCTL_DESC_IBSS:
+		Memory::Memcpy(resultAddr, ap.bssid, ETHER_ADDR_LEN, "GetBSSDescEntry");
 		break;
 	case PSP_NET_APCTL_DESC_SSID_NAME:
-		// Return 32 bytes
-		if (entryId == 0)
-			Memory::Memcpy(resultAddr, netApctlInfo.ssid, sizeof(netApctlInfo.ssid), "GetBSSDescEntryUser");
-		else {
-			Memory::Memcpy(resultAddr, dummySSID, sizeof(dummySSID), "GetBSSDescEntryUser");
-		}
+		// With the terminator.
+		Memory::Memcpy(resultAddr, ap.ssid, APCTL_SSID_MAXLEN + 1, "GetBSSDescEntry");
 		break;
 	case PSP_NET_APCTL_DESC_SSID_NAME_LENGTH:
-		// Return one 32-bit value
-		if (entryId == 0)
-			Memory::WriteUnchecked_U32(netApctlInfo.ssidLength, resultAddr);
-		else {
-			// Calculate the SSID length
-			Memory::WriteUnchecked_U32((u32)strlen(dummySSID), resultAddr);
-		}
+		Memory::WriteUnchecked_U32((u32)strlen(ap.ssid), resultAddr);
 		break;
 	case PSP_NET_APCTL_DESC_CHANNEL:
-		// FIXME: Return one 1 byte value or may be 32-bit if this is not a channel?
-		if (entryId == 0)
-			Memory::WriteUnchecked_U8(netApctlInfo.channel, resultAddr);
-		else {
-			// Generate channel for testing purposes, not even sure whether this is channel or not, MGS:PW seems to treat the data as u8
-			Memory::WriteUnchecked_U8(entryId, resultAddr);
-		}
+		Memory::WriteUnchecked_U8(ap.channel, resultAddr);
 		break;
 	case PSP_NET_APCTL_DESC_SIGNAL_STRENGTH:
-		// Return 1 byte
-		if (entryId == 0)
-			Memory::WriteUnchecked_U8(netApctlInfo.strength, resultAddr);
-		else {
-			// Randomize signal strength between 1%~99% since games like MGS:PW are using signal strength to determine the strength of the recruit
-			Memory::WriteUnchecked_U8((int)(((float)rand() / (float)RAND_MAX) * 99.0 + 1.0), resultAddr);
-		}
+		// A percentage.
+		Memory::WriteUnchecked_U8(ap.strength, resultAddr);
 		break;
 	case PSP_NET_APCTL_DESC_SECURITY:
 		// Return one 32-bit value
@@ -1695,36 +1926,23 @@ int NetApctl_GetBSSDescEntryUser(int entryId, int infoId, u32 resultAddr) {
 		return hleLogError(Log::sceNet, SCE_NET_APCTL_ERROR_INVALID_CODE, "unknown info id");
 	}
 
-	return 0;
+	return hleLogDebug(Log::sceNet, 0);
+}
+
+static int sceNetApctlGetBSSDescIDListUser(u32 sizeAddr, u32 bufAddr) {
+	return NetApctl_GetBSSDescIDList(apctlUserScan, sizeAddr, bufAddr);
 }
 
 static int sceNetApctlGetBSSDescEntryUser(int entryId, int infoId, u32 resultAddr) {
-	WARN_LOG(Log::sceNet, "UNTESTED %s(%i, %i, %08x)", __FUNCTION__, entryId, infoId, resultAddr);
-	return NetApctl_GetBSSDescEntryUser(entryId, infoId, resultAddr);
+	return NetApctl_GetBSSDescEntry(apctlUserScan, entryId, infoId, resultAddr);
 }
 
-static int sceNetApctlScanSSID2() {
-	return NetApctl_ScanUser();
+static int sceNetApctlGetBSSDescIDList2(u32 sizeAddr, u32 bufAddr) {
+	return NetApctl_GetBSSDescIDList(apctlSsid2Scan, sizeAddr, bufAddr);
 }
 
-/**************
-* Arg1 = output buffer size being filled? (initially the same with Arg3 ?)
-* Arg2 = output buffer? (linked list where the 1st 32-bit is the next address? followed by entry Id? ie. 8-bytes per entry?)
-* Arg3 = max buffer size? (ie. 0x100 ?)
-* Arg4 = input flag? (initially 0/1 ?)
-***************/
-static int sceNetApctlGetBSSDescIDList2(u32 Arg1, u32 Arg2, u32 Arg3, u32 Arg4) {
-	return NetApctl_GetBSSDescIDListUser(Arg1, Arg2);
-}
-
-/**************
-* Arg1 = a value returned from sceNetApctlGetBSSDescIDList2 ? entryId?
-* Arg2 = input field type within the entry desc (ie. PSP_NET_APCTL_DESC_SSID_NAME ?)
-* Arg3 = output buffer for retrieved entry data? (max size = 32 bytes? ie. APCTL_SSID_MAXLEN ? or similar to SceNetApctlInfoInternal union ?)
-***************/
 static int sceNetApctlGetBSSDescEntry2(int entryId, int infoId, u32 resultAddr) {
-	WARN_LOG(Log::sceNet, "UNTESTED %s(%i, %i, %08x) at %08x", __FUNCTION__, entryId, infoId, resultAddr, currentMIPS->pc);
-	return NetApctl_GetBSSDescEntryUser(entryId, infoId, resultAddr);
+	return NetApctl_GetBSSDescEntry(apctlSsid2Scan, entryId, infoId, resultAddr);
 }
 
 static int sceNetApctlAddInternalHandler(u32 handlerPtr, u32 handlerArg) {
@@ -1741,26 +1959,24 @@ static int sceNetApctlDelInternalHandler(u32 handlerID) {
 
 static int sceNetApctlAddInternal03Handler(u32 handlerPtr, u32 handlerArg) {
 	ERROR_LOG(Log::sceNet, "UNIMPL %s(%08x, %08x)", __FUNCTION__, handlerPtr, handlerArg);
-	// This seems to be a 3rd kind of handler
-	// Simple forward, don't need to use hleCall
-	return sceNetApctlAddHandler(handlerPtr, handlerArg);
+	// This seems to be a 3rd kind of handler. The game handler limit doesn't apply.
+	return NetApctl_AddHandler(handlerPtr, handlerArg);
 }
 
 static int sceNetApctlDelInternal03Handler(u32 handlerID) {
 	ERROR_LOG(Log::sceNet, "UNIMPL %s(%i)", __FUNCTION__, handlerID);
 	// This seems to be a 3rd kind of handler
-	// Simple forward, don't need to use hleCall
-	return sceNetApctlDelHandler(handlerID);
+	return NetApctl_DelHandler(handlerID);
 }
 
 static int sceNetApctl_lib2_69745F0A(int handlerId) {
 	return hleLogError(Log::sceNet, 0, "unimplemented");
 }
 
-static int sceNetApctl_lib2_4C19731F(int code, u32 pInfoAddr) {
+static int sceNetApctl_lib2_4C19731F(MIPSState *mips, int code, u32 pInfoAddr) {
 	ERROR_LOG(Log::sceNet, "UNIMPL %s(%i, %08x)", __FUNCTION__, code, pInfoAddr);
 	// Simple forward, don't need to use hleCall
-	return sceNetApctlGetInfo(code, pInfoAddr);
+	return sceNetApctlGetInfo(mips, code, pInfoAddr);
 }
 
 static int sceNetApctlScan() {
@@ -1777,10 +1993,10 @@ static int sceNetApctlGetBSSDescEntry(int entryId, int infoId, u32 resultAddr) {
 	return sceNetApctlGetBSSDescEntryUser(entryId, infoId, resultAddr);
 }
 
-static int sceNetApctl_lib2_C20A144C(int connIndex, u32 ps3MacAddressPtr) {
+static int sceNetApctl_lib2_C20A144C(MIPSState *mips, int connIndex, u32 ps3MacAddressPtr) {
 	ERROR_LOG(Log::sceNet, "UNIMPL %s(%i, %08x)", __FUNCTION__, connIndex, ps3MacAddressPtr);
 	// Simple forward, don't need to use hleCall
-	return sceNetApctlConnect(connIndex);
+	return sceNetApctlConnect(mips, connIndex);
 }
 
 static int sceNetUpnpInit(int unknown1,int unknown2) {
@@ -1804,8 +2020,10 @@ static int sceNetUpnpGetNatInfo() {
 }
 
 static int sceNetGetDropRate(u32 dropRateAddr, u32 dropDurationAddr) {
-	Memory::WriteOrException_U32(netDropRate, dropRateAddr);
-	Memory::WriteOrException_U32(netDropDuration, dropDurationAddr);
+	if (Memory::IsValid4AlignedAddress(dropRateAddr))
+		Memory::WriteUnchecked_U32(netDropRate, dropRateAddr);
+	if (Memory::IsValid4AlignedAddress(dropDurationAddr))
+		Memory::WriteUnchecked_U32(netDropDuration, dropDurationAddr);
 	return hleLogInfo(Log::sceNet, 0);
 }
 
@@ -1835,9 +2053,9 @@ const HLEFunction sceNetApctl[] = {
 	{0X5963991B, &WrapI_U<sceNetApctlDelHandler>,    "sceNetApctlDelHandler",           'i', "x"    },
 	{0XB3EDD0EC, &WrapI_V<sceNetApctlTerm>,          "sceNetApctlTerm",                 'i', ""     },
 	{0X2BEFDF23, &WrapI_IU<sceNetApctlGetInfo>,      "sceNetApctlGetInfo",              'i', "ix"   },
-	{0XA3E77E13, &WrapI_V<sceNetApctlScanSSID2>,     "sceNetApctlScanSSID2",            'i', ""     },
+	{0XA3E77E13, &WrapI_U<sceNetApctlScanSSID2>,     "sceNetApctlScanSSID2",            'i', "x"    },
 	{0XE9B2E5E6, &WrapI_V<sceNetApctlScanUser>,                 "sceNetApctlScanUser",             'i', ""     },
-	{0XF25A5006, &WrapI_UUUU<sceNetApctlGetBSSDescIDList2>,     "sceNetApctlGetBSSDescIDList2",    'i', "xxxx" },
+	{0XF25A5006, &WrapI_UU<sceNetApctlGetBSSDescIDList2>,       "sceNetApctlGetBSSDescIDList2",    'i', "xx"   },
 	{0X2935C45B, &WrapI_IIU<sceNetApctlGetBSSDescEntry2>,       "sceNetApctlGetBSSDescEntry2",     'i', "iix"  },
 	{0X04776994, &WrapI_IIU<sceNetApctlGetBSSDescEntryUser>,    "sceNetApctlGetBSSDescEntryUser",  'i', "iix"  },
 	{0X6BDDCB8C, &WrapI_UU<sceNetApctlGetBSSDescIDListUser>,    "sceNetApctlGetBSSDescIDListUser", 'i', "xx"   },
@@ -1853,6 +2071,16 @@ const HLEFunction sceNetApctl[] = {
 	{0XC20A144C, &WrapI_IU<sceNetApctl_lib2_C20A144C>,          "sceNetApctl_lib2_C20A144C",       'i', "ix"   },
 	// Fake function for PPSSPP's use.
 	{0X756E6F10, &WrapV_V<__NetApctlCallbacks>,                 "__NetApctlCallbacks",             'v', ""     },
+};
+
+// The same functions as pspnet_apctl.prx exports them to the VSH (its netconf plugin, which the
+// browser and the online manuals start with).
+const HLEFunction sceNetApctl_lib[] = {
+	{0X7CFAB990, &WrapI_UU<sceNetApctlAddInternalHandler>,      "sceNetApctlAddInternalHandler",   'i', "xx"   },
+	{0XE11BAFAB, &WrapI_U<sceNetApctlDelInternalHandler>,       "sceNetApctlDelInternalHandler",   'i', "x"    },
+	{0XB3CF6849, &WrapI_V<sceNetApctlScan>,                     "sceNetApctlScan",                 'i', ""     },
+	{0X0C7FFA5C, &WrapI_UU<sceNetApctlGetBSSDescIDList>,        "sceNetApctlGetBSSDescIDList",     'i', "xx"   },
+	{0X96BEB231, &WrapI_IIU<sceNetApctlGetBSSDescEntry>,        "sceNetApctlGetBSSDescEntry",      'i', "iix"  },
 };
 
 const HLEFunction sceWlanDrv[] = {
@@ -1883,6 +2111,10 @@ void Register_sceNetApctl() {
 	RegisterHLEModule("sceNetApctl", ARRAY_SIZE(sceNetApctl), sceNetApctl);
 }
 
+void Register_sceNetApctl_lib() {
+	RegisterHLEModule("sceNetApctl_lib", ARRAY_SIZE(sceNetApctl_lib), sceNetApctl_lib);
+}
+
 void Register_sceWlanDrv() {
 	RegisterHLEModule("sceWlanDrv", ARRAY_SIZE(sceWlanDrv), sceWlanDrv);
 }
@@ -1893,4 +2125,13 @@ void Register_sceNetUpnp() {
 
 void Register_sceNetIfhandle() {
 	RegisterHLEModule("sceNetIfhandle", ARRAY_SIZE(sceNetIfhandle), sceNetIfhandle);
+}
+
+// Just the one function. The rest of the library still resolves to flash0:/kd/idstorage.prx.
+const HLEFunction sceIdStorage_driver[] = {
+	{0x6FE062D1, &WrapU_UUUU<sceIdStorageLookup>,   "sceIdStorageLookup",                'x', "xxpx" },
+};
+
+void Register_sceIdStorage_driver() {
+	RegisterHLEModule("sceIdStorage_driver", ARRAY_SIZE(sceIdStorage_driver), sceIdStorage_driver);
 }

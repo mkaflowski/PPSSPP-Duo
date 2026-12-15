@@ -19,13 +19,21 @@
 #include <cmath>
 #include <set>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+
+#include "ppsspp_config.h"
 #include "Common/GPU/thin3d.h"
+#include "Common/GPU/ShaderWriter.h"
 
 #include "Common/System/Display.h"
 #include "Common/System/System.h"
 #include "Common/System/OSD.h"
 #include "Common/File/VFS/VFS.h"
 #include "Common/VR/PPSSPPVR.h"
+#ifdef __LIBRETRO__
+#include "libretro/LibretroVR.h"
+#endif
 #include "Common/Math/geom2d.h"
 #include "Common/Log.h"
 #include "Common/TimeUtil.h"
@@ -33,6 +41,7 @@
 #include "Core/ConfigValues.h"
 #include "Core/System.h"
 #include "Core/HW/Display.h"
+#include "GPU/Common/Overlay.h"
 #include "GPU/Common/PostShader.h"
 #include "GPU/Common/PresentationCommon.h"
 #include "GPU/GPUState.h"
@@ -54,31 +63,46 @@ void SetOverrideScreenFrame(const Bounds *bounds) {
 	}
 }
 
-FRect GetScreenFrame(bool ignoreScreenInsets, float pixelWidth, float pixelHeight) {
+OutputParams PrimaryOutputParams(int pixelWidth, int pixelHeight) {
+	OutputParams output;
+	output.pixelWidth = pixelWidth;
+	output.pixelHeight = pixelHeight;
+	// Remove the DPI scale to get back to pixels.
+	output.insetLeft = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_LEFT) / g_display.dpi_scale_x;
+	output.insetRight = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_RIGHT) / g_display.dpi_scale_x;
+	output.insetTop = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_TOP) / g_display.dpi_scale_y;
+	output.insetBottom = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_BOTTOM) / g_display.dpi_scale_y;
+	output.orientation = g_display.GetDeviceOrientation();
+	output.rotation = g_display.rotation;
+	output.rotMatrix = g_display.rot_matrix;
+	output.useOverrideFrame = true;
+	return output;
+}
+
+FRect GetScreenFrame(bool ignoreScreenInsets, const OutputParams &output) {
 	FRect rc = FRect{
 		0.0f,
 		0.0f,
-		pixelWidth,
-		pixelHeight,
+		(float)output.pixelWidth,
+		(float)output.pixelHeight,
 	};
 
 	const bool applyInset = !ignoreScreenInsets;
 
-	if (g_overrideScreenBounds) {
+	if (g_overrideScreenBounds && output.useOverrideFrame) {
 		// Set rectangle to match central node. Here we ignore bIgnoreScreenInsets.
 		rc.x = g_screenBounds.x;
 		rc.y = g_screenBounds.y;
 		rc.w = g_screenBounds.w;
 		rc.h = g_screenBounds.h;
 	} else if (applyInset) {
-		// Remove the DPI scale to get back to pixels.
-		float left = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_LEFT) / g_display.dpi_scale_x;
-		float right = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_RIGHT) / g_display.dpi_scale_x;
-		float top = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_TOP) / g_display.dpi_scale_y;
-		float bottom = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_BOTTOM) / g_display.dpi_scale_y;
+		float left = output.insetLeft;
+		float right = output.insetRight;
+		float top = output.insetTop;
+		float bottom = output.insetBottom;
 
 		// NOTE: Similarly to what we do in UI, we disregard any bottom inset when in landscape mode.
-		if (g_display.GetDeviceOrientation() == DeviceOrientation::Landscape) {
+		if (output.orientation == DeviceOrientation::Landscape) {
 			bottom = 0.0f;
 		}
 
@@ -92,7 +116,15 @@ FRect GetScreenFrame(bool ignoreScreenInsets, float pixelWidth, float pixelHeigh
 	return rc;
 }
 
-void CalculateDisplayOutputRect(const DisplayLayoutConfig &config, FRect *rc, float origW, float origH, const FRect &frame, int rotation) {
+FRect GetScreenFrame(bool ignoreScreenInsets, float pixelWidth, float pixelHeight) {
+	return GetScreenFrame(ignoreScreenInsets, PrimaryOutputParams((int)pixelWidth, (int)pixelHeight));
+}
+
+void CalculateDisplayOutputRect(const DisplayLayoutConfig &config, FRect *rc, float origW, float origH, const FRect &screenFrame, int rotation) {
+	CalculateDisplayOutputRect(config, rc, origW, origH, screenFrame, rotation, g_display.GetDeviceOrientation());
+}
+
+void CalculateDisplayOutputRect(const DisplayLayoutConfig &config, FRect *rc, float origW, float origH, const FRect &screenFrame, int rotation, DeviceOrientation outputOrientation) {
 	float outW;
 	float outH;
 
@@ -104,6 +136,18 @@ void CalculateDisplayOutputRect(const DisplayLayoutConfig &config, FRect *rc, fl
 	float offsetY = config.fDisplayOffsetY;
 
 	float scale = config.fDisplayScale;
+
+	// With an overlay that has a hole, the game is fit into the hole instead. The offset and scale
+	// options were already applied to the overlay itself, see GetOverlayLayout.
+	FRect frame = screenFrame;
+	OverlayLayout overlay;
+	const bool inOverlayHole = GetOverlayLayout(config, screenFrame.x, screenFrame.y, screenFrame.w, screenFrame.h, &overlay) && overlay.hasHole;
+	if (inOverlayHole) {
+		frame = FRect{ overlay.holeX, overlay.holeY, overlay.holeW, overlay.holeH };
+		offsetX = 0.5f;
+		offsetY = 0.5f;
+		scale = 1.0f;
+	}
 	float aspectRatioAdjust = config.fDisplayAspectRatio;
 
 	float origRatio = !rotated ? origW / origH : origH / origW;
@@ -112,7 +156,7 @@ void CalculateDisplayOutputRect(const DisplayLayoutConfig &config, FRect *rc, fl
 	if (stretch) {
 		// Automatically set aspect ratio to match the display, IF the rotation matches the output display ratio! Otherwise, just
 		// ignore it because actually stretching will just look silly.
-		if (rotated == (g_display.GetDeviceOrientation() == DeviceOrientation::Portrait)) {
+		if (rotated == (outputOrientation == DeviceOrientation::Portrait)) {
 			origRatio = frameRatio;
 		} else {
 			origRatio *= aspectRatioAdjust;
@@ -136,7 +180,7 @@ void CalculateDisplayOutputRect(const DisplayLayoutConfig &config, FRect *rc, fl
 
 	// Ye olde 1080p hack: If everything is setup to exactly cover the screen (defaults), and the screen display aspect ratio is 16:9,
 	// cut off one line from the top and bottom.
-	if (scale == 1.0f && aspectRatioAdjust == 1.0f && offsetX == 0.5f && offsetY == 0.5f && g_Config.bDisplayCropTo16x9) {
+	if (!inOverlayHole && scale == 1.0f && aspectRatioAdjust == 1.0f && offsetX == 0.5f && offsetY == 0.5f && g_Config.bDisplayCropTo16x9) {
 		if (fabsf(frame.w / frame.h - 16.0f / 9.0f) < 0.0001f) {
 			outW *= 272.0f / 270.0f;
 			outH *= 272.0f / 270.0f;
@@ -173,6 +217,14 @@ void CalculateDisplayOutputRect(const DisplayLayoutConfig &config, FRect *rc, fl
 		rc->h = floorf(frame.h);
 		outW = frame.w;
 		outH = frame.h;
+	} else if (inOverlayHole && overlay.layer == OverlayLayer::Foreground) {
+		// Round outwards, so no black seam shows between the game and the overlay's border.
+		const float x0 = frame.x + frame.w * offsetX - outW * 0.5f;
+		const float y0 = frame.y + frame.h * offsetY - outH * 0.5f;
+		rc->x = floorf(x0);
+		rc->y = floorf(y0);
+		rc->w = ceilf(x0 + outW) - rc->x;
+		rc->h = ceilf(y0 + outH) - rc->y;
 	} else {
 		rc->x = floorf(frame.x + frame.w * offsetX - outW * 0.5f);
 		rc->y = floorf(frame.y + frame.h * offsetY - outH * 0.5f);
@@ -189,21 +241,26 @@ PresentationCommon::~PresentationCommon() {
 	DestroyDeviceObjects();
 }
 
-void PresentationCommon::GetCardboardSettings(const DisplayLayoutConfig &config, CardboardSettings *cardboardSettings) const {
-	if (!config.bEnableCardboardVR) {
+// Cardboard VR is for the device's own screen, in a headset, not a TV.
+bool PresentationCommon::UseCardboard(const DisplayLayoutConfig &config) const {
+	return config.bEnableCardboardVR && !hasOutputOverride_;
+}
+
+void PresentationCommon::GetCardboardSettings(const DisplayLayoutConfig &config, const OutputParams &output, CardboardSettings *cardboardSettings) const {
+	if (!UseCardboard(config)) {
 		cardboardSettings->enabled = false;
 		return;
 	}
 
 	// Calculate Cardboard Settings
 	float cardboardScreenScale = config.iCardboardScreenSize / 100.0f;
-	float cardboardScreenWidth = pixelWidth_ / 2.0f * cardboardScreenScale;
-	float cardboardScreenHeight = pixelHeight_ * cardboardScreenScale;
-	float cardboardMaxXShift = (pixelWidth_ / 2.0f - cardboardScreenWidth) / 2.0f;
+	float cardboardScreenWidth = output.pixelWidth / 2.0f * cardboardScreenScale;
+	float cardboardScreenHeight = output.pixelHeight * cardboardScreenScale;
+	float cardboardMaxXShift = (output.pixelWidth / 2.0f - cardboardScreenWidth) / 2.0f;
 	float cardboardUserXShift = config.iCardboardXShift / 100.0f * cardboardMaxXShift;
 	float cardboardLeftEyeX = cardboardMaxXShift + cardboardUserXShift;
-	float cardboardRightEyeX = pixelWidth_ / 2.0f + cardboardMaxXShift - cardboardUserXShift;
-	float cardboardMaxYShift = pixelHeight_ / 2.0f - cardboardScreenHeight / 2.0f;
+	float cardboardRightEyeX = output.pixelWidth / 2.0f + cardboardMaxXShift - cardboardUserXShift;
+	float cardboardMaxYShift = output.pixelHeight / 2.0f - cardboardScreenHeight / 2.0f;
 	float cardboardUserYShift = config.iCardboardYShift / 100.0f * cardboardMaxYShift;
 	float cardboardScreenY = cardboardMaxYShift + cardboardUserYShift;
 
@@ -314,8 +371,9 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
 	}
 
 	if (usePreviousFrame) {
-		int w = usePreviousAtOutputResolution ? pixelWidth_ : renderWidth_;
-		int h = usePreviousAtOutputResolution ? pixelHeight_ : renderHeight_;
+		const OutputParams output = GetOutput();
+		int w = usePreviousAtOutputResolution ? output.pixelWidth : renderWidth_;
+		int h = usePreviousAtOutputResolution ? output.pixelHeight : renderHeight_;
 
 		_dbg_assert_(w > 0 && h > 0);
 
@@ -409,9 +467,10 @@ bool PresentationCommon::BuildPostShader(const DisplayLayoutConfig &config, cons
 			nextHeight *= next->SSAAFilterLevel;
 		} else if (shaderInfo->outputResolution) {
 			// If the current shader uses output res (not next), we will use output res for it.
+			const OutputParams output = GetOutput();
 			FRect rc;
-			FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, (float)pixelWidth_, (float)pixelHeight_);
-			CalculateDisplayOutputRect(config, &rc, 480.0f, 272.0f, frame, config.iInternalScreenRotation);
+			FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, output);
+			CalculateDisplayOutputRect(config, &rc, 480.0f, 272.0f, frame, config.iInternalScreenRotation, output.orientation);
 			nextWidth = (int)rc.w;
 			nextHeight = (int)rc.h;
 		}
@@ -491,7 +550,7 @@ void PresentationCommon::DeviceRestore(Draw::DrawContext *draw) {
 	CreateDeviceObjects();
 }
 
-Draw::Pipeline *PresentationCommon::CreatePipeline(std::vector<Draw::ShaderModule *> shaders, bool postShader, const UniformBufferDesc *uniformDesc) const {
+Draw::Pipeline *PresentationCommon::CreatePipeline(std::vector<Draw::ShaderModule *> shaders, bool postShader, const UniformBufferDesc *uniformDesc, bool alphaBlend) const {
 	using namespace Draw;
 
 	Semantic pos = SEM_POSITION;
@@ -514,7 +573,9 @@ Draw::Pipeline *PresentationCommon::CreatePipeline(std::vector<Draw::ShaderModul
 
 	InputLayout *inputLayout = draw_->CreateInputLayout(inputDesc);
 	DepthStencilState *depth = draw_->CreateDepthStencilState({ false, false, Comparison::LESS });
-	BlendState *blendstateOff = draw_->CreateBlendState({ false, 0xF });
+	BlendState *blendstateOff = alphaBlend ?
+		draw_->CreateBlendState({ true, 0xF, BlendFactor::SRC_ALPHA, BlendFactor::ONE_MINUS_SRC_ALPHA, BlendOp::ADD, BlendFactor::ONE, BlendFactor::ONE_MINUS_SRC_ALPHA, BlendOp::ADD }) :
+		draw_->CreateBlendState({ false, 0xF });
 	RasterState *rasterNoCull = draw_->CreateRasterState({});
 
 	PipelineDesc pipelineDesc{ Primitive::TRIANGLE_STRIP, shaders, inputLayout, depth, blendstateOff, rasterNoCull, uniformDesc };
@@ -542,8 +603,34 @@ void PresentationCommon::CreateDeviceObjects() {
 
 	texColor_ = CreatePipeline({ draw_->GetVshaderPreset(VS_TEXTURE_COLOR_2D), draw_->GetFshaderPreset(FS_TEXTURE_COLOR_2D) }, false, &vsTexColBufDesc);
 	texColorRBSwizzle_ = CreatePipeline({ draw_->GetVshaderPreset(VS_TEXTURE_COLOR_2D), draw_->GetFshaderPreset(FS_TEXTURE_COLOR_2D_RB_SWIZZLE) }, false, &vsTexColBufDesc);
-
-	restorePostShader_ = false;
+	texColorBlend_ = CreatePipeline({ draw_->GetVshaderPreset(VS_TEXTURE_COLOR_2D), draw_->GetFshaderPreset(FS_TEXTURE_COLOR_2D) }, false, &vsTexColBufDesc, true);
+	// Not lang_: the constructor gets here before the framebuffer manager calls SetLanguage.
+	if (IsVREnabled() && draw_->GetShaderLanguageDesc().shaderLanguage == GLSL_VULKAN && draw_->GetDeviceCaps().multiViewSupported) {
+		// FS_TEXTURE_COLOR_2D, sampling the layer of the eye being drawn.
+		static const VaryingDef varyings[] = {
+			{ "vec4", "oColor0", SEM_COLOR0, 0, "lowp" },
+			{ "vec2", "oTexCoord0", SEM_TEXCOORD0, 1, "highp" },
+		};
+		static const SamplerDef samplers[] = {
+			{ 0, "tex", SamplerFlags::ARRAY_ON_VULKAN },
+		};
+		char code[2048];
+		ShaderWriter writer(code, draw_->GetShaderLanguageDesc(), ShaderStage::Fragment, Slice<const char *>::empty(), ShaderWriterFlags::FS_AUTO_STEREO);
+		writer.DeclareSamplers(samplers);
+		writer.BeginFSMain(Slice<UniformDef>::empty(), varyings);
+		writer.C("vec4 col = ");
+		writer.SampleTexture2D("tex", "oTexCoord0");
+		writer.C(" * oColor0;\n");
+		writer.C("col.rgb *= oColor0.a;\n");
+		writer.EndFSMain("col");
+		ShaderModule *fs = draw_->CreateShaderModule(ShaderStage::Fragment, lang_, (const uint8_t *)code, strlen(code), "present_stereo");
+		if (fs) {
+			texColorStereo_ = CreatePipeline({ draw_->GetVshaderPreset(VS_TEXTURE_COLOR_2D), fs }, false, &vsTexColBufDesc);
+			fs->Release();
+		}
+	}
+	overlayVdata_ = draw_->CreateBuffer(sizeof(Vertex) * 4, BufferUsageFlag::DYNAMIC | BufferUsageFlag::VERTEXDATA);
+	// Not resetting restorePostShader_: after a device loss, BeginFrame uses it to bring the post-shader back.
 }
 
 template <typename T>
@@ -567,6 +654,11 @@ static void DoReleaseVector(std::vector<T *> &list) {
 void PresentationCommon::DestroyDeviceObjects() {
 	DoRelease(texColor_);
 	DoRelease(texColorRBSwizzle_);
+	DoRelease(texColorStereo_);
+	DoRelease(texColorBlend_);
+	DoRelease(overlayVdata_);
+	DoRelease(overlayTexture_);
+	overlayGeneration_ = 0xFFFFFFFF;
 	DoRelease(samplerNearest_);
 	DoRelease(samplerLinear_);
 	DoRelease(vdata_);
@@ -638,6 +730,15 @@ void PresentationCommon::SourceFramebuffer(Draw::Framebuffer *fb, int bufferWidt
 	srcHeight_ = bufferHeight;
 }
 
+bool PresentationCommon::UseVRStereoSource() const {
+#ifdef __LIBRETRO__
+	if (lang_ == GLSL_VULKAN && Libretro::VRActive()) {
+		return true;
+	}
+#endif
+	return texColorStereo_ && !srcTexture_ && srcFramebuffer_ && srcFramebuffer_->Layers() > 1;
+}
+
 // Return value is if stereo binding succeeded.
 bool PresentationCommon::BindSource(int binding, bool bindStereo) {
 	if (srcTexture_) {
@@ -679,24 +780,34 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 
 	bool useNearest = flags & OutputFlags::NEAREST;
 	bool useStereo = gstate_c.Use(GPU_USE_SIMPLE_STEREO_PERSPECTIVE) && stereoPipeline_ != nullptr;  // TODO: Also check that the backend has support for it.
+	// Post shaders output one layer, which would show the left eye's view to both.
+	const bool vrStereo = UseVRStereoSource();
 
-	const bool usePostShader = usePostShader_ && !useStereo && !(flags & (OutputFlags::RB_SWIZZLE | OutputFlags::NO_POST_SHADER));
+	const bool usePostShader = usePostShader_ && !useStereo && !vrStereo && !(flags & (OutputFlags::RB_SWIZZLE | OutputFlags::NO_POST_SHADER));
 	const bool isFinalAtOutputResolution = usePostShader && postShaderFramebuffers_.size() < postShaderPipelines_.size();
 	int lastWidth = srcWidth_;
 	int lastHeight = srcHeight_;
 
-	int pixelWidth = pixelWidth_;
-	int pixelHeight = pixelHeight_;
+	const OutputParams output = GetOutput();
+	int pixelWidth = output.pixelWidth;
+	int pixelHeight = output.pixelHeight;
 
 	// These are the output coordinates.
-	FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, (float)pixelWidth, (float)pixelHeight);
+	FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, output);
 	// Note: In cardboard mode, we halve the width here to compensate
 	// for splitting the window in half, while still reusing normal centering.
-	if (config.bEnableCardboardVR) {
+	if (UseCardboard(config)) {
 		frame.w /= 2.0;
 		pixelWidth /= 2;
 	}
-	CalculateDisplayOutputRect(config, &rc_, 480.0f, 272.0f, frame, uvRotation);
+	CalculateDisplayOutputRect(config, &rc_, 480.0f, 272.0f, frame, uvRotation, output.orientation);
+	if (flags & OutputFlags::NATIVE_SIZE) {
+		// Top-left, or bottom-left in a flipped (OpenGL) backbuffer.
+		rc_.w = (u1 - u0) * srcWidth_;
+		rc_.h = (v1 - v0) * srcHeight_;
+		rc_.x = 0.0f;
+		rc_.y = (flags & OutputFlags::BACKBUFFER_FLIPPED) ? pixelHeight - rc_.h : 0.0f;
+	}
 
 	if (!srcTexture_ && !srcFramebuffer_) {
 		// Presenting blank, no need to run post shaders. But we did compute the output rect.
@@ -767,13 +878,19 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 		}
 	}
 
+#ifdef __LIBRETRO__
+	for (int i = 0; i < 4; ++i) {
+		vrUV_[i][0] = verts[i].u;
+		vrUV_[i][1] = verts[i].v;
+	}
+#endif
 	if (isFinalAtOutputResolution || useStereo) {
-		// In this mode, we ignore the g_display_rot_matrix.  Apply manually.
-		if (g_display.rotation != DisplayRotation::ROTATE_0) {
+		// In this mode, we ignore the output's rotation matrix. Apply manually.
+		if (output.rotation != DisplayRotation::ROTATE_0) {
 			for (int i = 0; i < 4; i++) {
 				Lin::Vec3 v(verts[i].x, verts[i].y, verts[i].z);
 				// Backwards notation, should fix that...
-				v = v * g_display.rot_matrix;
+				v = v * output.rotMatrix;
 				verts[i].x = v.x;
 				verts[i].y = v.y;
 			}
@@ -870,8 +987,11 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 			performShaderPass(shaderInfo, postShaderFramebuffer, postShaderPipeline, vertOffset);
 		}
 
-		if (isFinalAtOutputResolution && postShaderInfo_.back().isUpscalingFilter)
+		if (isFinalAtOutputResolution && postShaderInfo_.back().isUpscalingFilter) {
 			useNearest = true;
+			// CopyToOutput runs the final pass, and picks its sampler from these.
+			outputFlags_ |= OutputFlags::NEAREST;
+		}
 	} else {
 		// Only need to update the first four verts, the rest are unused.
 		draw_->UpdateBuffer(vdata_, (const uint8_t *)verts, 0, postVertsOffset, Draw::UPDATE_DISCARD);
@@ -893,21 +1013,197 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 	}
 }
 
+// Uploads the active overlay image if it changed. Returns false if there's nothing to draw.
+bool PresentationCommon::PrepareOverlayTexture(const OverlayLayout &layout) {
+	if (overlayTexture_ && overlayGeneration_ == layout.generation)
+		return true;
+
+	DoRelease(overlayTexture_);
+	overlayGeneration_ = layout.generation;
+
+	std::shared_ptr<const OverlayImage> image = GetOverlayImage(layout.generation);
+	if (!image || image->width <= 0 || image->height <= 0) {
+		// Changed under us, we'll get it next frame. Retry then.
+		overlayGeneration_ = 0xFFFFFFFF;
+		return false;
+	}
+
+	Draw::TextureDesc desc{};
+	desc.type = Draw::TextureType::LINEAR2D;
+	desc.format = Draw::DataFormat::R8G8B8A8_UNORM;
+	desc.width = image->width;
+	desc.height = image->height;
+	desc.depth = 1;
+	desc.mipLevels = 1;
+	desc.generateMips = false;
+	desc.tag = "overlay";
+	desc.initData.push_back(image->rgba.data());
+	overlayTexture_ = draw_->CreateTexture(desc);
+	if (!overlayTexture_) {
+		ERROR_LOG(Log::G3D, "Failed to create overlay texture (%dx%d)", image->width, image->height);
+		return false;
+	}
+	return true;
+}
+
+void PresentationCommon::DrawOverlay(const OverlayLayout &layout, const OutputParams &output) {
+	const float x0 = layout.overlayX, y0 = layout.overlayY;
+	const float x1 = x0 + layout.overlayW, y1 = y0 + layout.overlayH;
+	Vertex verts[4] = {
+		{ x0, y0, 0, 0.0f, 0.0f, 0xFFFFFFFF }, // TL
+		{ x1, y0, 0, 1.0f, 0.0f, 0xFFFFFFFF }, // TR
+		{ x0, y1, 0, 0.0f, 1.0f, 0xFFFFFFFF }, // BL
+		{ x1, y1, 0, 1.0f, 1.0f, 0xFFFFFFFF }, // BR
+	};
+	// Same transform as the game quad, see RunPostshaderPasses.
+	const bool flipped = draw_->GetDeviceCaps().coordConvention == CoordConvention::OpenGL;
+	const float invDestW = 2.0f / output.pixelWidth;
+	const float invDestH = 2.0f / output.pixelHeight;
+	for (auto &v : verts) {
+		v.x = v.x * invDestW - 1.0f;
+		v.y = v.y * invDestH - 1.0f;
+		if (flipped)
+			v.y = -v.y;
+	}
+	draw_->UpdateBuffer(overlayVdata_, (const uint8_t *)verts, 0, sizeof(verts), Draw::UPDATE_DISCARD);
+
+	draw_->BindPipeline(texColorBlend_);
+	Draw::VsTexColUB ub{};
+	memcpy(ub.WorldViewProj, output.rotMatrix.m, sizeof(float) * 16);
+	draw_->UpdateDynamicUniformBuffer(&ub, sizeof(ub));
+	draw_->BindTexture(0, overlayTexture_);
+	draw_->BindSamplerStates(0, 1, &samplerLinear_);
+	draw_->BindVertexBuffer(overlayVdata_, 0);
+
+	Draw::Viewport viewport{ 0.0f, 0.0f, (float)output.pixelWidth, (float)output.pixelHeight, 0.0f, 1.0f };
+	draw_->SetViewport(viewport);
+	draw_->SetScissorRect(0, 0, output.pixelWidth, output.pixelHeight);
+	draw_->Draw(4, 0);
+}
+
+#ifdef __LIBRETRO__
+void PresentationCommon::CopyToLibretroVR() {
+	if (!srcFramebuffer_ && !srcTexture_) {
+		presentedThisFrame_ = true;
+		return;
+	}
+
+	const int width = PSP_CoreParameter().pixelWidth;
+	const int height = PSP_CoreParameter().pixelHeight;
+	const bool cylinder = Libretro::VRCanvasActive();
+	const int mode = (cylinder ? 2 : 0) + (srcFramebuffer_ && srcFramebuffer_->Layers() > 1 ? 1 : 0);
+
+	if (vrPresentationMode_ != mode) {
+		INFO_LOG(Log::G3D, "Libretro Vulkan VR: %s, %d source layer(s), %dx%d per eye",
+			cylinder ? "tracked cylinder" : "stereo screen", srcFramebuffer_ ? srcFramebuffer_->Layers() : 1, width, height);
+		vrPresentationMode_ = mode;
+	}
+
+	std::vector<Vertex> vertices;
+	if (cylinder) {
+		constexpr int segments = 64;
+		constexpr float pi = 3.14159265358979323846f;
+		const float canvasHeight = pi / Libretro::VRCanvasAspect();
+		const float distance = g_Config.fCanvas3DDistance / 4.0f - 1.0f;
+
+		for (int i = 0; i <= segments; ++i) {
+			const float u = (float)i / segments;
+			const float angle = (u - 0.5f) * pi;
+
+			for (int row = 0; row < 2; ++row) {
+				const float *left = vrUV_[row * 2];
+				const float *right = vrUV_[row * 2 + 1];
+				vertices.push_back({2.0f * sinf(angle), (1 - row * 2) * canvasHeight,
+					-2.0f * cosf(angle) - distance,
+					left[0] + u * (right[0] - left[0]), left[1] + u * (right[1] - left[1]), 0xFFFFFFFF});
+			}
+		}
+	}
+
+	draw_->BindPipeline((outputFlags_ & OutputFlags::RB_SWIZZLE) ? texColorRBSwizzle_ : texColor_);
+	Draw::SamplerState *sampler = (outputFlags_ & OutputFlags::NEAREST) ? samplerNearest_ : samplerLinear_;
+	draw_->BindSamplerStates(0, 1, &sampler);
+
+	for (int eye = 0; eye < 2; ++eye) {
+		if (srcFramebuffer_) {
+			draw_->BindFramebufferAsTexture(srcFramebuffer_, 0, Draw::Aspect::COLOR_BIT,
+				srcFramebuffer_->Layers() > 1 ? eye : 0);
+		} else {
+			draw_->BindTexture(0, srcTexture_);
+		}
+
+		Draw::VsTexColUB ub{};
+		if (cylinder) {
+			Libretro::GetVRCanvasMatrix(eye, ub.WorldViewProj);
+			// OpenGL clip coordinates to Vulkan (Y down, depth 0..1).
+			for (int col = 0; col < 4; ++col) {
+				ub.WorldViewProj[col * 4 + 1] *= -1.0f;
+				ub.WorldViewProj[col * 4 + 2] = (ub.WorldViewProj[col * 4 + 2] + ub.WorldViewProj[col * 4 + 3]) * 0.5f;
+			}
+		} else {
+			const OutputParams output = GetOutput();
+			memcpy(ub.WorldViewProj, output.rotMatrix.m, sizeof(ub.WorldViewProj));
+		}
+
+		draw_->UpdateDynamicUniformBuffer(&ub, sizeof(ub));
+		draw_->SetViewport({(float)(eye * width), 0.0f, (float)width, (float)height, 0.0f, 1.0f});
+		draw_->SetScissorRect(eye * width, 0, width, height);
+
+		if (cylinder) {
+			draw_->DrawUP(vertices.data(), (int)vertices.size());
+		} else {
+			draw_->BindVertexBuffer(vdata_, 0);
+			draw_->Draw(4, 0);
+		}
+	}
+
+	DoRelease(srcFramebuffer_);
+	DoRelease(srcTexture_);
+	draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
+
+	presentedThisFrame_ = true;
+}
+#endif
+
 void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
+#ifdef __LIBRETRO__
+	if (lang_ == GLSL_VULKAN && Libretro::VRActive()) {
+		CopyToLibretroVR();
+		return;
+	}
+	vrPresentationMode_ = -1;
+#endif
 	bool useNearest = outputFlags_ & OutputFlags::NEAREST;
 	bool useStereo = gstate_c.Use(GPU_USE_SIMPLE_STEREO_PERSPECTIVE) && stereoPipeline_ != nullptr;  // TODO: Also check that the backend has support for it.
+	const bool vrStereo = UseVRStereoSource();
 
-	const bool usePostShader = usePostShader_ && !useStereo && !(outputFlags_ & (OutputFlags::RB_SWIZZLE | OutputFlags::NO_POST_SHADER));
+	const bool usePostShader = usePostShader_ && !useStereo && !vrStereo && !(outputFlags_ & (OutputFlags::RB_SWIZZLE | OutputFlags::NO_POST_SHADER));
 	const bool isFinalAtOutputResolution = usePostShader && postShaderFramebuffers_.size() < postShaderPipelines_.size();
 	int lastWidth = srcWidth_;
 	int lastHeight = srcHeight_;
 
-	draw_->SetScissorRect(0, 0, pixelWidth_, pixelHeight_);
+	const OutputParams output = GetOutput();
+	draw_->SetScissorRect(0, 0, output.pixelWidth, output.pixelHeight);
+
+	OverlayLayout overlay;
+	bool drawOverlay = false;
+	if (!(outputFlags_ & OutputFlags::NATIVE_SIZE)) {
+		const FRect frame = GetScreenFrame(config.bIgnoreScreenInsets, output);
+		drawOverlay = GetOverlayLayout(config, frame.x, frame.y, frame.w, frame.h, &overlay) && PrepareOverlayTexture(overlay);
+	}
 
 	if (!srcFramebuffer_ && !srcTexture_) {
-		// Bound blank. We're done (although we could draw a black rectangle here).
+		// Bound blank. Keep the overlay up though, so it doesn't flicker during loading and such.
+		if (drawOverlay) {
+			DrawOverlay(overlay, output);
+			draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
+		}
 		presentedThisFrame_ = true;
 		return;
+	}
+
+	if (drawOverlay && overlay.layer == OverlayLayer::Background) {
+		DrawOverlay(overlay, output);
 	}
 
 	Draw::Pipeline *pipeline = (outputFlags_ & OutputFlags::RB_SWIZZLE) ? texColorRBSwizzle_ : texColor_;
@@ -919,6 +1215,9 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 			draw_->BindPipeline(texColor_);
 			useStereo = false;  // Otherwise we end up uploading the wrong uniforms
 		}
+	} else if (vrStereo) {
+		draw_->BindPipeline(texColorStereo_);
+		BindSource(0, true);
 	} else {
 		if (isFinalAtOutputResolution && previousFramebuffers_.empty()) {
 			pipeline = postShaderPipelines_.back();
@@ -944,7 +1243,7 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 		previousUniforms_ = uniforms;
 	} else {
 		Draw::VsTexColUB ub{};
-		memcpy(ub.WorldViewProj, g_display.rot_matrix.m, sizeof(float) * 16);
+		memcpy(ub.WorldViewProj, output.rotMatrix.m, sizeof(float) * 16);
 		draw_->UpdateDynamicUniformBuffer(&ub, sizeof(ub));
 	}
 
@@ -960,7 +1259,7 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 	};
 
 	CardboardSettings cardboardSettings;
-	GetCardboardSettings(config, &cardboardSettings);
+	GetCardboardSettings(config, output, &cardboardSettings);
 	if (cardboardSettings.enabled) {
 		// TODO: This could actually support stereo now, with an appropriate shader.
 
@@ -972,8 +1271,12 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 		setViewport(cardboardSettings.rightEyeXPosition, cardboardSettings.screenYPosition, cardboardSettings.screenWidth, cardboardSettings.screenHeight);
 		draw_->Draw(4, 0);
 	} else {
-		setViewport(0.0f, 0.0f, (float)pixelWidth_, (float)pixelHeight_);
+		setViewport(0.0f, 0.0f, (float)output.pixelWidth, (float)output.pixelHeight);
 		draw_->Draw(4, 0);
+	}
+
+	if (drawOverlay && overlay.layer == OverlayLayer::Foreground) {
+		DrawOverlay(overlay, output);
 	}
 
 	DoRelease(srcFramebuffer_);
@@ -1012,6 +1315,18 @@ void PresentationCommon::CalculateRenderResolution(const DisplayLayoutConfig &co
 	}
 	if (zoom <= 1 || firstIsUpscalingFilter)
 		zoom = 1;
+
+	// Render targets have to fit in a texture. Framebuffers can be up to 1024 wide, but are usually 512 or less.
+	// Elsewhere we only assume 512 for now, so old GPUs with a 2048 limit don't lose 3x and 4x.
+#if PPSSPP_PLATFORM(IOS) || PPSSPP_PLATFORM(MAC)
+	const int maxFramebufferWidth = 1024;
+#else
+	const int maxFramebufferWidth = 512;
+#endif
+	const int maxZoom = (int)draw_->GetDeviceCaps().maxTextureSize / maxFramebufferWidth;
+	if (maxZoom >= 1 && zoom > maxZoom) {
+		zoom = maxZoom;
+	}
 
 	if (upscaling) {
 		*upscaling = firstIsUpscalingFilter;

@@ -1,5 +1,9 @@
 #include "ppsspp_config.h"
 
+#if PPSSPP_PLATFORM(SWITCH)
+#define __LINUX_ERRNO_EXTENSIONS__ 1
+#endif
+
 #include <string>
 #include "Common/Net/SocketCompat.h"
 #include "Common/StringUtils.h"
@@ -42,7 +46,8 @@ int convertMsgFlagPSP2Host(int flag) {
 		return MSG_MCAST;
 #endif
 	}
-	return hleLogError(Log::sceNet, flag, "Unknown MSG flag");
+	ERROR_LOG(Log::sceNet, "Unknown MSG flag %d", flag);
+	return flag;
 }
 
 int convertMsgFlagHost2PSP(int flag) {
@@ -76,7 +81,8 @@ int convertMsgFlagHost2PSP(int flag) {
 		return PSP_NET_INET_MSG_MCAST;
 #endif
 	}
-	return hleLogError(Log::sceNet, flag, "Unknown MSG flag");
+	ERROR_LOG(Log::sceNet, "Unknown MSG flag %d", flag);
+	return flag;
 }
 
 int convertMSGFlagsPSP2Host(int flags) {
@@ -178,7 +184,8 @@ int convertSocketDomainPSP2Host(int domain) {
 	case PSP_NET_INET_AF_INET:
 		return AF_INET;
 	}
-	return hleLogError(Log::sceNet, domain, "Unknown Socket Domain");
+	ERROR_LOG(Log::sceNet, "Unknown Socket Domain %d", domain);
+	return domain;
 }
 
 int convertSocketDomainHost2PSP(int domain) {
@@ -190,7 +197,8 @@ int convertSocketDomainHost2PSP(int domain) {
 	case AF_INET:
 		return PSP_NET_INET_AF_INET;
 	}
-	return hleLogError(Log::sceNet, domain, "Unknown Socket Domain");
+	ERROR_LOG(Log::sceNet, "Unknown Socket Domain %d", domain);
+	return domain;
 }
 
 std::string inetSocketDomain2str(int domain) {
@@ -225,7 +233,8 @@ int convertSocketTypePSP2Host(int type) {
 		return SOCK_STREAM;				// SOCK_RAW?
 	}
 
-	return hleLogError(Log::sceNet, type, "Unknown Socket Type") & PSP_NET_INET_SOCK_TYPE_MASK;
+	ERROR_LOG(Log::sceNet, "Unknown Socket Type %d", type);
+	return type & PSP_NET_INET_SOCK_TYPE_MASK;
 }
 
 int convertSocketTypeHost2PSP(int type) {
@@ -251,7 +260,8 @@ int convertSocketTypeHost2PSP(int type) {
 #endif
 	}
 
-	return hleLogError(Log::sceNet, type, "Unknown Socket Type") & PSP_NET_INET_SOCK_TYPE_MASK;
+	ERROR_LOG(Log::sceNet, "Unknown Socket Type %d", type);
+	return type & PSP_NET_INET_SOCK_TYPE_MASK;
 }
 
 std::string inetSocketType2str(int type) {
@@ -269,7 +279,7 @@ std::string inetSocketType2str(int type) {
 	case PSP_NET_INET_SOCK_DCCP:
 		return "SOCK_DCCP/SOCK_CONN_DGRAM?";
 	case PSP_NET_INET_SOCK_PACKET:
-		return "SOCK_PACKET?";
+		return "type 10 (TCP records)";
 	}
 	return StringFromFormat("SOCK_%08x", type);
 }
@@ -295,7 +305,8 @@ int convertSocketProtoPSP2Host(int protocol) {
 	case PSP_NET_INET_IPPROTO_RAW:
 		return IPPROTO_RAW;
 	}
-	return hleLogError(Log::sceNet, protocol, "Unknown Socket Protocol");
+	ERROR_LOG(Log::sceNet, "Unknown Socket Protocol %d", protocol);
+	return protocol;
 }
 
 int convertSocketProtoHost2PSP(int protocol) {
@@ -319,7 +330,8 @@ int convertSocketProtoHost2PSP(int protocol) {
 	case IPPROTO_RAW:
 		return PSP_NET_INET_IPPROTO_RAW;
 	}
-	return hleLogError(Log::sceNet, protocol, "Unknown Socket Protocol");
+	ERROR_LOG(Log::sceNet, "Unknown Socket Protocol %d", protocol);
+	return protocol;
 }
 
 std::string inetSocketProto2str(int protocol) {
@@ -372,7 +384,8 @@ int convertCMsgTypePSP2Host(int type, int level) {
 			return SCM_TIMESTAMP;
 #endif
 	}
-	return hleLogError(Log::sceNet, type, "Unknown CMSG_TYPE (Level = %08x)", level);
+	ERROR_LOG(Log::sceNet, "Unknown CMSG_TYPE %d (Level = %08x)", type, level);
+	return type;
 }
 
 int convertCMsgTypeHost2PSP(int type, int level) {
@@ -401,7 +414,8 @@ int convertCMsgTypeHost2PSP(int type, int level) {
 			return PSP_NET_INET_SCM_TIMESTAMP;
 #endif
 	}
-	return hleLogError(Log::sceNet, type, "Unknown CMSG_TYPE (Level = %08x)", level);
+	ERROR_LOG(Log::sceNet, "Unknown CMSG_TYPE %d (Level = %08x)", type, level);
+	return type;
 }
 
 int convertSockoptLevelPSP2Host(int level) {
@@ -415,7 +429,8 @@ int convertSockoptLevelPSP2Host(int level) {
 	case PSP_NET_INET_SOL_SOCKET:
 		return SOL_SOCKET;
 	}
-	return hleLogError(Log::sceNet, level, "Unknown SockOpt Level");
+	ERROR_LOG(Log::sceNet, "Unknown SockOpt Level %d", level);
+	return level;
 }
 
 int convertSockoptLevelHost2PSP(int level) {
@@ -429,7 +444,8 @@ int convertSockoptLevelHost2PSP(int level) {
 	case SOL_SOCKET:
 		return PSP_NET_INET_SOL_SOCKET;
 	}
-	return hleLogError(Log::sceNet, level, "Unknown SockOpt Level");
+	ERROR_LOG(Log::sceNet, "Unknown SockOpt Level %d", level);
+	return level;
 }
 
 std::string inetSockoptLevel2str(int level) {
@@ -567,7 +583,8 @@ int convertSockoptNamePSP2Host(int optname, int level) {
 #endif
 		}
 	}
-	return hleLogError(Log::sceNet, optname, "Unknown or unsupported PSP's SockOpt Name (Level = %08x)", level);
+	ERROR_LOG(Log::sceNet, "Unknown or unsupported PSP's SockOpt Name %d (Level = %08x)", optname, level);
+	return optname;
 }
 
 int convertSockoptNameHost2PSP(int optname, int level) {
@@ -691,7 +708,8 @@ int convertSockoptNameHost2PSP(int optname, int level) {
 #endif
 		}
 	}
-	return hleLogError(Log::sceNet, optname, "Unknown Host's SockOpt Name (Level = %08x)", level);
+	ERROR_LOG(Log::sceNet, "Unknown Host's SockOpt Name %d (Level = %08x)", optname, level);
+	return optname;
 }
 
 std::string inetSockoptName2str(int optname, int level) {
@@ -795,6 +813,8 @@ int convertInetErrnoHost2PSP(int error) {
 		return 0;
 	}
 	switch (error) {
+	case EPERM:
+		return ERROR_INET_EPERM;
 	case EINTR:
 		return ERROR_INET_EINTR;
 	case EBADF:
@@ -805,6 +825,8 @@ int convertInetErrnoHost2PSP(int error) {
 		return ERROR_INET_EFAULT;
 	case EINVAL:
 		return ERROR_INET_EINVAL;
+	case EMFILE:
+		return ERROR_INET_EMFILE;
 	case ENOSPC:
 		return ERROR_INET_ENOSPC;
 	case EPIPE:
@@ -829,8 +851,10 @@ int convertInetErrnoHost2PSP(int error) {
 		return ERROR_INET_ECONNABORTED;
 	case ENETUNREACH:
 		return ERROR_INET_ENETUNREACH;
+#if ENETDOWN != ESHUTDOWN
 	case ENETDOWN:
 		return ERROR_INET_ENETDOWN;
+#endif
 	case ETIMEDOUT:
 		return ERROR_INET_ETIMEDOUT;
 	case EHOSTDOWN:
@@ -872,23 +896,42 @@ int convertInetErrnoHost2PSP(int error) {
 		return ERROR_INET_EMSGSIZE;
 	case ENETRESET:
 		return ERROR_INET_ENETRESET;
+	case EDESTADDRREQ:
+		return ERROR_INET_EDESTADDRREQ;
+#else
+	// The ones above, by their Winsock names.
+	case WSAENOBUFS:
+		return ERROR_INET_ENOBUFS;
+	case WSAEPROTOTYPE:
+		return ERROR_INET_EPROTOTYPE;
+	case WSAENOPROTOOPT:
+		return ERROR_INET_ENOPROTOOPT;
+	case WSAEMSGSIZE:
+		return ERROR_INET_EMSGSIZE;
+	case WSAENETRESET:
+		return ERROR_INET_ENETRESET;
+	case WSAEDESTADDRREQ:
+		return ERROR_INET_EDESTADDRREQ;
 #endif
 	default:
 		break;
 	}
-	if (error != 0)
-		return hleLogError(Log::sceNet, error, "Unknown Host Error Number (%d)", error);
+	if (error != 0) {
+		ERROR_LOG(Log::sceNet, "Unknown Host Error Number (%d)", error);
+	}
 	return error;
 }
 
 const char *convertInetErrno2str(int error) {
 	switch (error) {
 	case 0: return "(0=no error)";
+	case ERROR_INET_EPERM: return "EPERM";
 	case ERROR_INET_EINTR: return "EINTR";
 	case ERROR_INET_EBADF: return "EBADF";
 	case ERROR_INET_EACCES: return "EACCES";
 	case ERROR_INET_EFAULT: return "EFAULT";
 	case ERROR_INET_EINVAL: return "EINVAL";
+	case ERROR_INET_EMFILE: return "EMFILE";
 	case ERROR_INET_ENOSPC: return "ENOSPC";
 	case ERROR_INET_EPIPE: return "EPIPE";
 	case ERROR_INET_ENOMSG: return "ENOMSG";
@@ -918,98 +961,13 @@ const char *convertInetErrno2str(int error) {
 	case ERROR_INET_ESOCKTNOSUPPORT: return "ESOCKTNOSUPPORT";
 	case ERROR_INET_EADDRNOTAVAIL: return "EADDRNOTAVAIL";
 	case ERROR_INET_ENETRESET: return "ENETRESET";
+	case ERROR_INET_EDESTADDRREQ: return "EDESTADDRREQ";
 	case ERROR_INET_EISCONN: return "EISCONN";
 	case ERROR_INET_ENOTCONN: return "ENOTCONN";
 	case ERROR_INET_EAGAIN: return "EAGAIN";
 	default: return "(unknown!)";
 	}
 }
-
-// FIXME: Some of this might be wrong
-int convertInetErrno2PSPError(int error) {
-	switch (error) {
-	case ERROR_INET_EINTR:
-		return SCE_KERNEL_ERROR_ERRNO_DEVICE_BUSY;
-	case ERROR_INET_EACCES:
-		return SCE_KERNEL_ERROR_ERRNO_READ_ONLY;
-	case ERROR_INET_EFAULT:
-		return SCE_KERNEL_ERROR_ERRNO_ADDR_OUT_OF_MAIN_MEM;
-	case ERROR_INET_EINVAL:
-		return SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
-	case ERROR_INET_ENOSPC:
-		return SCE_KERNEL_ERROR_ERRNO_NO_MEMORY;
-	case ERROR_INET_EPIPE:
-		return SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
-	case ERROR_INET_ENOMSG:
-		return SCE_KERNEL_ERROR_ERRNO_NO_MEDIA;
-	case ERROR_INET_ENOLINK:
-		return SCE_KERNEL_ERROR_ERRNO_DEVICE_NOT_FOUND;
-	case ERROR_INET_EPROTO:
-		return SCE_KERNEL_ERROR_ERRNO_FILE_PROTOCOL;
-	case ERROR_INET_EBADMSG:
-		return SCE_KERNEL_ERROR_ERRNO_INVALID_MEDIUM;
-	case ERROR_INET_EOPNOTSUPP:
-		return SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED;
-	case ERROR_INET_EPFNOSUPPORT:
-		return SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED;
-	case ERROR_INET_ECONNRESET:
-		return SCE_KERNEL_ERROR_ERRNO_CONNECTION_RESET;
-	case ERROR_INET_ENOBUFS:
-		return SCE_KERNEL_ERROR_ERRNO_NO_FREE_BUF_SPACE;
-	case ERROR_INET_EAFNOSUPPORT:
-		return SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED;
-	case ERROR_INET_EPROTOTYPE:
-		return SCE_KERNEL_ERROR_ERRNO_FILE_PROTOCOL;
-	case ERROR_INET_ENOTSOCK:
-		return SCE_KERNEL_ERROR_ERRNO_INVALID_FILE_DESCRIPTOR;
-	case ERROR_INET_ENOPROTOOPT:
-		return SCE_KERNEL_ERROR_ERRNO_FILE_PROTOCOL;
-	case ERROR_INET_ESHUTDOWN:
-		return SCE_KERNEL_ERROR_ERRNO_CLOSED;
-	case ERROR_INET_ECONNREFUSED:
-		return SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS;
-	case ERROR_INET_EADDRINUSE:
-		return SCE_KERNEL_ERROR_ERRNO_FILE_ADDR_IN_USE;
-	case ERROR_INET_ECONNABORTED:
-		return SCE_KERNEL_ERROR_ERRNO_CONNECTION_ABORTED;
-	case ERROR_INET_ENETUNREACH:
-		return SCE_KERNEL_ERROR_ERRNO_DEVICE_NOT_FOUND;
-	case ERROR_INET_ENETDOWN:
-		return SCE_KERNEL_ERROR_ERRNO_CLOSED;
-	case ERROR_INET_ETIMEDOUT:
-		return SCE_KERNEL_ERROR_ERRNO_FILE_TIMEOUT;
-	case ERROR_INET_EHOSTDOWN:
-		return SCE_KERNEL_ERROR_ERRNO_CLOSED;
-	case ERROR_INET_EHOSTUNREACH:
-		return SCE_KERNEL_ERROR_ERRNO_DEVICE_NOT_FOUND;
-	case ERROR_INET_EALREADY:
-		return SCE_KERNEL_ERROR_ERRNO_ALREADY;
-	case ERROR_INET_EMSGSIZE:
-		return SCE_KERNEL_ERROR_ERRNO_FILE_IS_TOO_BIG;
-	case ERROR_INET_EPROTONOSUPPORT:
-		return SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED;
-	case ERROR_INET_ESOCKTNOSUPPORT:
-		return SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED;
-	case ERROR_INET_EADDRNOTAVAIL:
-		return SCE_KERNEL_ERROR_ERRNO_ADDRESS_NOT_AVAILABLE;
-	case ERROR_INET_ENETRESET:
-		return SCE_KERNEL_ERROR_ERRNO_CONNECTION_RESET;
-	case ERROR_INET_EISCONN:
-		return SCE_KERNEL_ERROR_ERRNO_ALREADY; // SCE_KERNEL_ERROR_ERRNO_IS_ALREADY_CONNECTED; // UNO only check for 0x80010077 and 0x80010078
-	case ERROR_INET_ENOTCONN:
-		return SCE_KERNEL_ERROR_ERRNO_NOT_CONNECTED;
-	case ERROR_INET_EAGAIN:
-		return SCE_KERNEL_ERROR_ERRNO_RESOURCE_UNAVAILABLE; // SCE_ERROR_ERRNO_EAGAIN;
-#if !defined(_WIN32)
-	case ERROR_INET_EINPROGRESS:
-		return SCE_KERNEL_ERROR_ERRNO_IN_PROGRESS;
-#endif
-	}
-	if (error != 0)
-		return hleLogError(Log::sceNet, error, "Unknown PSP Error Number (%d)", error);
-	return error;
-}
-
 
 template <typename I>
 std::string num2hex(I w, size_t hex_len = sizeof(I) << 1) {

@@ -95,11 +95,12 @@ GamepadComponent::GamepadComponent(std::string_view key, UI::LayoutParams *layou
 static void rotateTouchHelper(float &dx, float &dy) {
 	// rotates dx and dy depending on rotation count
 	// modified from controlmapper.cpp
-	if (!g_Config.displayLayoutLandscape.bRotateControlsWithScreen) {
+	const DisplayLayoutConfig &layout = g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation());
+	if (!layout.bRotateControlsWithScreen) {
 		return;
 	}
 	int rotations = 0;
-	switch (g_Config.displayLayoutLandscape.iInternalScreenRotation) {
+	switch (layout.iInternalScreenRotation) {
 	case ROTATION_LOCKED_HORIZONTAL180: rotations = 2; break;
 	case ROTATION_LOCKED_VERTICAL:      rotations = 3; break;
 	case ROTATION_LOCKED_VERTICAL180:   rotations = 1; break;
@@ -459,8 +460,9 @@ void PSPDpad::Draw(UIContext &dc) {
 		return;
 	// from control mapper.cpp
 	int rotations = 0;
-	if (g_Config.displayLayoutLandscape.bRotateControlsWithScreen) {
-		switch (g_Config.displayLayoutLandscape.iInternalScreenRotation) {
+	const DisplayLayoutConfig &layout = g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation());
+	if (layout.bRotateControlsWithScreen) {
+		switch (layout.iInternalScreenRotation) {
 		case ROTATION_LOCKED_HORIZONTAL180: rotations = 2; break;
 		case ROTATION_LOCKED_VERTICAL:      rotations = 3; break;
 		case ROTATION_LOCKED_VERTICAL180:   rotations = 1; break;
@@ -844,9 +846,13 @@ void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, fl
 	const int halfW = xres / 2;
 
 	const bool portrait = orientation == DeviceOrientation::Portrait;
-	const float screenBottom = portrait ? (yres - yres * 0.13f) : yres;
+	const float screenBottom = portrait ? (yres - yres * 0.11f) : yres;
 
 	auto initTouchPos = [=](ConfigTouchPos *touch, float x, float y, float extraScale = 1.0f) {
+		// Before the first layout the screen size can still be zero; placing a
+		// button then would store inf/NaN for good. Wait for a real size.
+		if (xres <= 0.0f || yres <= 0.0f)
+			return;
 		if (touch->x == -1.0f || touch->y == -1.0f) {
 			touch->x = x / xres;
 			touch->y = std::max(y, 20.0f * globalScale) / yres;
@@ -856,7 +862,7 @@ void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, fl
 
 	// Pause button. Has some special handling, it MUST be visible on some platforms.
 	float Pause_button_center_X = halfW;
-	float Pause_button_center_Y = 28.0f;
+	float Pause_button_center_Y = 36.0f;
 
 	if (!System_GetPropertyBool(SYSPROP_HAS_BACK_BUTTON)) {
 		// Make really sure the pause button will be visible. Setting to -1 ensures reinit.
@@ -928,16 +934,20 @@ void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, fl
 #endif
 	if (orientation == DeviceOrientation::Portrait) {
 		int start_key_X = halfW;
-		int start_key_Y = screenBottom - bottom_button_Y * scale;
+		int start_key_Y = screenBottom - bottom_button_Y * scale + 30;
 		initTouchPos(&config->touchStartKey, start_key_X, start_key_Y);
 
 		int select_key_X = halfW;
-		int select_key_Y = screenBottom - bottom_button_Y * scale - 50;
+		int select_key_Y = screenBottom - bottom_button_Y * scale - 40;
 		initTouchPos(&config->touchSelectKey, select_key_X, select_key_Y);
 
 		int fast_forward_key_X = halfW;
-		int fast_forward_key_Y = screenBottom - bottom_button_Y * scale - 100;
+		int fast_forward_key_Y = screenBottom - bottom_button_Y * scale - 110;
 		initTouchPos(&config->touchFastForwardKey, fast_forward_key_X, fast_forward_key_Y);
+
+		int home_key_X = halfW;
+		int home_key_Y = screenBottom - bottom_button_Y * scale - 150;
+		initTouchPos(&config->touchHomeKey, home_key_X, home_key_Y);
 	} else {
 		int start_key_X = halfW + bottom_key_spacing * scale;
 		int start_key_Y = screenBottom - bottom_button_Y * scale;
@@ -946,6 +956,11 @@ void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, fl
 		int select_key_X = halfW;
 		int select_key_Y = screenBottom - bottom_button_Y * scale;
 		initTouchPos(&config->touchSelectKey, select_key_X, select_key_Y);
+
+		// Above select.
+		int home_key_X = halfW;
+		int home_key_Y = select_key_Y - 50;
+		initTouchPos(&config->touchHomeKey, home_key_X, home_key_Y);
 
 		int fast_forward_key_X = halfW - bottom_key_spacing * scale;
 		int fast_forward_key_Y = screenBottom - bottom_button_Y * scale;
@@ -956,11 +971,11 @@ void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, fl
 	// Put them above the analog stick / above the buttons to the right.
 	// The corners were very hard to reach..
 
-	int l_key_X = 60 * scale;
+	int l_key_X = 70 * scale;
 	int l_key_Y = screenBottom - 380 * scale;
 	initTouchPos(&config->touchLKey, l_key_X, l_key_Y);
 
-	int r_key_X = xres - 60 * scale;
+	int r_key_X = xres - 70 * scale;
 	int r_key_Y = l_key_Y;
 	initTouchPos(&config->touchRKey, r_key_X, r_key_Y);
 
@@ -985,6 +1000,15 @@ void InitPadLayout(TouchControlConfig *config, DeviceOrientation orientation, fl
 
 		initTouchPos(&config->touchCustom[i], combo_key_X, combo_key_Y);
 	}
+}
+
+ViewLayoutMode TouchControlsLayoutMode() {
+	// The only control the defaults put in the top third is the centered menu button.
+	const float sideInsetsBottom = System_GetPropertyFloat(SYSPROP_DISPLAY_SIDE_INSETS_BOTTOM);
+	if (sideInsetsBottom >= 0.0f && sideInsetsBottom < g_display.dp_yres / 3.0f) {
+		return ViewLayoutMode::IgnoreSideInsets;
+	}
+	return ViewLayoutMode::ApplyInsets;
 }
 
 UI::ViewGroup *CreatePadLayout(const TouchControlConfig &config, float xres, float yres, bool *pause, ControlMapper *controlMapper) {
@@ -1074,6 +1098,7 @@ GamepadEmuView::GamepadEmuView(const TouchControlConfig &config, float xres, flo
 
 	addPSPButton(CTRL_START, "Start button", rectImage, ImageID("I_RECT"), ImageID("I_START"), config.touchStartKey);
 	addPSPButton(CTRL_SELECT, "Select button", rectImage, ImageID("I_RECT"), ImageID("I_SELECT"), config.touchSelectKey);
+	addPSPButton(CTRL_HOME, "Home button", rectImage, ImageID("I_RECT"), ImageID("I_HOME"), config.touchHomeKey);
 
 	BoolButton *fastForward = addBoolButton(&PSP_CoreParameter().fastForward, "Fast-forward button", rectImage, ImageID("I_RECT"), ImageID("I_FAST_FORWARD_LINE"), config.touchFastForwardKey);
 	if (fastForward) {
@@ -1115,7 +1140,7 @@ GamepadEmuView::GamepadEmuView(const TouchControlConfig &config, float xres, flo
 
 	// Add the two gesture zones.
 	for (int i = 0; i < 2; i++) {
-		if (g_Config.gestureControls[i].bGestureControlEnabled || g_Config.gestureControls[i].bAnalogGesture) {
+		if (g_Config.gestureControls[i].bGestureControlEnabled || g_Config.gestureControls[i].iAnalogGesture != (int)AnalogGestureStick::OFF) {
 			// We have them both cover the whole surface, then limit in the touch handler.
 			// This is because there's no easy way to do "half the screen" in AnchorLayout.
 			// We can do more complex layout combinations, but meh.
@@ -1165,6 +1190,15 @@ static bool ValidGestureKeyConfig(int config) {
 	return config > 0 && (size_t)config <= ARRAY_SIZE(GestureKey::keyList);
 }
 
+// The stick the zone's analog stick gesture drives, or -1 if it's off.
+static int AnalogGestureStickIndex(const GestureControlConfig &zone) {
+	switch ((AnalogGestureStick)zone.iAnalogGesture) {
+	case AnalogGestureStick::LEFT: return CTRL_STICK_LEFT;
+	case AnalogGestureStick::RIGHT: return CTRL_STICK_RIGHT;
+	default: return -1;
+	}
+}
+
 bool GestureGamepad::Touch(const TouchInput &input) {
 	// See the comment in MultiTouchButton::Touch().
 	if (input.id < 0 || input.id >= TOUCH_MAX_POINTERS) {
@@ -1181,6 +1215,10 @@ bool GestureGamepad::Touch(const TouchInput &input) {
 
 	if (input.flags & TouchInputFlags::RELEASE_ALL) {
 		dragPointerId_ = -1;
+		if (analogStick_ != -1) {
+			__CtrlSetAnalogXY(analogStick_, 0, 0);
+			analogStick_ = -1;
+		}
 		g_activeGesturePointers.clear();
 		return false;
 	}
@@ -1196,6 +1234,7 @@ bool GestureGamepad::Touch(const TouchInput &input) {
 			lastY_ = input.y;
 			downX_ = input.x;
 			downY_ = input.y;
+			analogStick_ = AnalogGestureStickIndex(zone);
 
 			const float now = time_now_d();
 			if (now - lastTapRelease_ < 0.3f && !haveDoubleTapped_) {
@@ -1223,13 +1262,13 @@ bool GestureGamepad::Touch(const TouchInput &input) {
 				g_activeGesturePointers.erase(input.id);
 			}
 
-			if (zone.bAnalogGesture) {
+			if (analogStick_ != -1) {
 				const float k = zone.fAnalogGestureSensitivity * 0.02;
 				float dx = (input.x - downX_) * g_display.dpi_scale_x * k;
 				float dy = (input.y - downY_) * g_display.dpi_scale_y * k;
 				dx = std::clamp(dx, -1.0f, 1.0f);
 				dy = std::clamp(dy, -1.0f, 1.0f);
-				__CtrlSetAnalogXY(0, dx, -dy);
+				__CtrlSetAnalogXY(analogStick_, dx, -dy);
 			}
 		}
 	}
@@ -1246,8 +1285,10 @@ bool GestureGamepad::Touch(const TouchInput &input) {
 				haveDoubleTapped_ = false;
 			}
 
-			if (zone.bAnalogGesture)
-				__CtrlSetAnalogXY(0, 0, 0);
+			if (analogStick_ != -1) {
+				__CtrlSetAnalogXY(analogStick_, 0, 0);
+				analogStick_ = -1;
+			}
 		}
 	}
 	return true;
@@ -1260,7 +1301,7 @@ void GestureGamepad::Draw(UIContext &dc) {
 
 	uint32_t colorBg = colorAlpha(GetButtonColor(), opacity);
 
-	if (GetZone().bAnalogGesture && dragPointerId_ != -1) {
+	if (analogStick_ != -1 && dragPointerId_ != -1) {
 		dc.Draw()->DrawImage(ImageID("I_CIRCLE"), downX_, downY_, 0.7f, colorBg, ALIGN_CENTER);
 	}
 }

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <vector>
 #include <string>
 #include "Core/Config.h"
@@ -6,24 +7,40 @@
 
 @interface CameraHelper() {
     AVCaptureSession *captureSession;
-    AVCaptureVideoPreviewLayer *previewLayer;
+    id rotationCoordinator;  // AVCaptureDeviceRotationCoordinator, iOS 17+.
+    std::atomic<int> interfaceOrientation;
     int mWidth;
     int mHeight;
+    // Between startVideo and stopVideo. Main thread only.
+    bool mWanted;
 }
 @end
 
 @implementation CameraHelper
 
+static NSArray<AVCaptureDevice *> *GetVideoDevices() {
+    NSArray<AVCaptureDeviceType> *types = @[
+        AVCaptureDeviceTypeBuiltInWideAngleCamera,
+        AVCaptureDeviceTypeBuiltInUltraWideCamera,
+        AVCaptureDeviceTypeBuiltInTelephotoCamera,
+        AVCaptureDeviceTypeBuiltInTrueDepthCamera,
+    ];
+    return [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                                  mediaType:AVMediaTypeVideo
+                                                                   position:AVCaptureDevicePositionUnspecified].devices;
+}
+
 std::vector<std::string> System_GetCameraDeviceList() {
     std::vector<std::string> deviceList;
-    for (AVCaptureDevice *device in [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo]) {
+    for (AVCaptureDevice *device in GetVideoDevices()) {
         deviceList.push_back([device.localizedName UTF8String]);
     }
     return deviceList;
 }
 
 NSString *getSelectedCamera() {
-    NSString *selectedCamera = [NSString stringWithCString:g_Config.sCameraDevice.c_str() encoding:[NSString defaultCStringEncoding]];
+    // System_GetCameraDeviceList gives the names as UTF-8.
+    NSString *selectedCamera = [NSString stringWithUTF8String:g_Config.sCameraDevice.c_str()];
     return selectedCamera;
 }
 
@@ -37,7 +54,10 @@ NSString *getSelectedCamera() {
                 if (granted) {
                     NSLog(@"camera permission granted");
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        [self startVideo:mWidth h:mHeight];
+                        // The game may have stopped the camera while the prompt was up.
+                        if (mWanted) {
+                            [self startVideo:mWidth h:mHeight];
+                        }
                     });
                 } else {
                     NSLog(@"camera permission denied");
@@ -64,6 +84,7 @@ NSString *getSelectedCamera() {
     NSLog(@"CameraHelper::startVideo %dx%d", width, height);
 	mWidth = width;
 	mHeight = height;
+    mWanted = true;
     if ([self checkPermission]) {
         return;
     }
@@ -76,7 +97,7 @@ NSString *getSelectedCamera() {
 
         AVCaptureDeviceInput *videoInput = nil;
         NSString *selectedCamera = getSelectedCamera();
-        for (AVCaptureDevice *device in [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo]) {
+        for (AVCaptureDevice *device in GetVideoDevices()) {
             if ([device.localizedName isEqualToString:selectedCamera]) {
                 videoInput = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
             }
@@ -97,6 +118,11 @@ NSString *getSelectedCamera() {
         }
         [captureSession addInput:videoInput];
 
+        rotationCoordinator = nil;
+        if (@available(iOS 17.0, *)) {
+            rotationCoordinator = [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:videoInput.device previewLayer:nil];
+        }
+
         AVCaptureVideoDataOutput *videoOutput = [[AVCaptureVideoDataOutput alloc] init];
         videoOutput.videoSettings = [NSDictionary dictionaryWithObject: [NSNumber numberWithInt:kCVPixelFormatType_32BGRA] forKey: (id)kCVPixelBufferPixelFormatTypeKey];
 
@@ -105,16 +131,16 @@ NSString *getSelectedCamera() {
         dispatch_queue_t queue = dispatch_queue_create("cameraQueue", NULL);
         [videoOutput setSampleBufferDelegate:self queue:queue];
 
-        previewLayer = [[AVCaptureVideoPreviewLayer alloc] initWithSession:captureSession];
-        previewLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
-
-        [previewLayer setFrame:CGRectMake(0, 0, mWidth, mHeight)];
-
         [captureSession startRunning];
     });
 }
 
+- (void) setInterfaceOrientation:(UIInterfaceOrientation)orientation {
+    interfaceOrientation = (int)orientation;
+}
+
 -(void) stopVideo {
+    mWanted = false;
     dispatch_async(dispatch_get_main_queue(), ^{
         [captureSession stopRunning];
     });
@@ -123,6 +149,22 @@ NSString *getSelectedCamera() {
 - (void) captureOutput:(AVCaptureOutput *)captureOutput
          didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
          fromConnection:(AVCaptureConnection *)connection {
+    // The sensor delivers frames in its own landscape orientation, however the phone is held.
+    // Rotating the connection makes the next frames upright.
+    if (@available(iOS 17.0, *)) {
+        AVCaptureDeviceRotationCoordinator *coordinator = rotationCoordinator;
+        CGFloat angle = coordinator ? coordinator.videoRotationAngleForHorizonLevelCapture : 0.0;
+        if (connection.videoRotationAngle != angle && [connection isVideoRotationAngleSupported:angle]) {
+            connection.videoRotationAngle = angle;
+        }
+    } else {
+        // The UIInterfaceOrientation values match AVCaptureVideoOrientation's.
+        AVCaptureVideoOrientation orientation = (AVCaptureVideoOrientation)interfaceOrientation.load();
+        if (orientation != 0 && connection.isVideoOrientationSupported && connection.videoOrientation != orientation) {
+            connection.videoOrientation = orientation;
+        }
+    }
+
     CGImageRef cgImage = [self imageFromSampleBuffer:sampleBuffer];
     UIImage *theImage = [UIImage imageWithCGImage: cgImage];
     CGImageRelease(cgImage);
@@ -144,7 +186,12 @@ NSString *getSelectedCamera() {
     CGImageRef inImage = CGBitmapContextCreateImage(inContext);
     CGContextRelease(inContext);
 
-    CGRect outRect = CGRectMake(0, 0, width, height);
+    // Scale the frame to cover the size the game asked for, cropping what doesn't fit. When the phone
+    // is held upright the frame is portrait, and stretching it to the PSP's landscape would distort it.
+    const CGFloat scale = MAX((CGFloat)mWidth / width, (CGFloat)mHeight / height);
+    const CGFloat drawWidth = width * scale;
+    const CGFloat drawHeight = height * scale;
+    CGRect outRect = CGRectMake((mWidth - drawWidth) * 0.5, (mHeight - drawHeight) * 0.5, drawWidth, drawHeight);
     CGContextRef outContext = CGBitmapContextCreate(nil, mWidth, mHeight, 8, mWidth * 4, colorSpace, kCGImageAlphaPremultipliedFirst);
     CGContextDrawImage(outContext, outRect, inImage);
     CGImageRelease(inImage);
