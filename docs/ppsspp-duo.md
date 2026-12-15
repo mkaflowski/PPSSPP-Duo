@@ -50,7 +50,7 @@ DuoNative (JNI) ── android/jni/DuoBridge.cpp ── DuoBridge_OnFrame() on t
   (through `ControlMapper::PSPKey`, so the pause menu etc. gate it like touch controls). Presses
   older than 0.5 s are dropped; releases never are. Status, button presses and memory watches are
   copied between frames, so the UI thread never reads live emulator state.
-- Master switch: `g_Config.bDualScreen` (Settings > System > "Use second screen"). Mod choices
+- Master switch: `g_Config.bDualScreen` (Settings > General > "Use second screen"). Mod choices
   live in SharedPreferences (`DuoSettings`): default mod, remembered mod per game, haptics,
   immersive mode, display, swap screens.
 - Immersive mode (on by default): a mod made for the running game (priority above 0) gets the

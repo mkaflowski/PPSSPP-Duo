@@ -18,7 +18,7 @@
     <string name="duo_setting_swap_screens">Swap screens</string>
     <string name="duo_setting_swap_screens_desc">Run the game on the second display and show this screen on the main one. For devices whose main display is the bottom one, like the Anbernic RG DS</string>
     <string name="duo_turn_off">Turn off the second screen</string>
-    <string name="duo_turn_off_hint">Turn it back on in PPSSPP: Settings, System, \"Use second screen (dual-screen devices)\".</string>
+    <string name="duo_turn_off_hint">Turn it back on in PPSSPP: Settings, General, \"Use second screen (dual-screen devices)\".</string>
 
     <string name="duo_mod_dashboard">Dashboard</string>
     <string name="duo_mod_dashboard_desc">Game info, save states, speed and other quick actions</string>

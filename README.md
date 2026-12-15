@@ -87,7 +87,7 @@ game to the top.
 3. Start a game. The second screen turns on by itself on dual-screen devices; on a single-screen
    phone the app works like plain PPSSPP.
 
-The second screen can be turned off in **Settings → System → Use second screen**, or with the
+The second screen can be turned off in **Settings → General → Use second screen**, or with the
 button at the bottom of its own settings page.
 
 ## Building
