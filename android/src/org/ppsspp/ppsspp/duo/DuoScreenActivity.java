@@ -5,16 +5,22 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Window;
+import android.view.WindowManager;
 
 // Hosts the second screen on a display that won't take a Presentation. Android only lets a
 // Presentation onto a display with Display.FLAG_PRESENTATION, and display 0 never has it, so with
 // Swap screens (the game on the other display) the second screen goes here, launched by DuoManager
 // on display 0 in a task of its own.
 //
-// The window is not focusable, like the Presentation's: touching it doesn't take the gamepad from
-// the game. DuoManager owns it: it hands over the DuoScreen when we're created and finishes us when
+// Unlike the Presentation, the window is focusable. Display 0 becomes the top focused display when
+// we're launched there, and keys go to the top display's focused window: with a non-focusable window
+// the system has nowhere to send them and the app ANRs ("does not have a focused window", seen on the
+// Thor). So we take the keys and hand them, and the gamepad's motion events, to the game's activity.
+// DuoManager owns it: it hands over the DuoScreen when we're created and finishes us when
 // the second screen goes away. Started any other way (the system restoring it), it just finishes.
 public final class DuoScreenActivity extends Activity implements DuoScreen.Host {
 	private DuoScreen screen;
@@ -30,6 +36,8 @@ public final class DuoScreenActivity extends Activity implements DuoScreen.Host 
 			return;
 		}
 		setContentView(screen.create());
+		// DuoScreen makes its window non-focusable, which is right for a Presentation only.
+		getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
 	}
 
 	@Override
@@ -67,9 +75,24 @@ public final class DuoScreenActivity extends Activity implements DuoScreen.Host 
 		finish();
 	}
 
+	// Every key belongs to the game, Back included (its pause menu).
 	@Override
-	public void onBackPressed() {
-		// Not focusable, so this shouldn't come. Closing the second screen is in its settings.
+	public boolean dispatchKeyEvent(KeyEvent event) {
+		Activity game = DuoManager.gameActivity();
+		if (game != null) {
+			return game.dispatchKeyEvent(event);
+		}
+		return true;
+	}
+
+	// The gamepad's sticks and triggers. Mouse and touchpad stay ours.
+	@Override
+	public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+		Activity game = DuoManager.gameActivity();
+		if (game != null && (ev.getSource() & InputDevice.SOURCE_CLASS_POINTER) == 0) {
+			return game.dispatchGenericMotionEvent(ev);
+		}
+		return super.dispatchGenericMotionEvent(ev);
 	}
 
 	@Override

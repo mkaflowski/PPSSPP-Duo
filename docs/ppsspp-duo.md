@@ -34,7 +34,10 @@ DuoNative (JNI) ── android/jni/DuoBridge.cpp ── DuoBridge_OnFrame() on t
   display with `FLAG_PRESENTATION`, which display 0 never has (`show()` throws
   `InvalidDisplayException`; that was the 0.13.0 bug, the second screen just went dark). It's
   `DuoScreenActivity` instead, launched on display 0 in its own task (`taskAffinity`,
-  `excludeFromRecents`). If Home or another app covers it, it finishes and `DuoManager` puts it
+  `excludeFromRecents`). Its window is focusable: launching it makes display 0 the top focused
+  display, and with no focusable window there a key press ANRs the app ("Application does not have
+  a focused window", seen on the Thor). It passes every key (Back too) and the gamepad's motion
+  events on to `PpssppActivity`. If Home or another app covers it, it finishes and `DuoManager` puts it
   back after a second, at most 3 times until a display or setting changes. The relaunch intent carries `EXTRA_MOVE_DISPLAY`, which `onNewIntent`
   ignores. Turning the setting or the second screen off moves the game back to display 0. A move the
   system ignores isn't retried until the setting changes or a display comes or goes.

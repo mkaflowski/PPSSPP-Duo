@@ -435,6 +435,12 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoScre
 		return s.screen;
 	}
 
+	// The game's activity, for DuoScreenActivity to pass the gamepad on to. Null when it isn't started.
+	static Activity gameActivity() {
+		DuoManager m = active;
+		return m != null ? m.activity : null;
+	}
+
 	// From DuoScreenActivity.onDestroy.
 	static void screenActivityGone(DuoScreenActivity screenActivity, boolean closedByManager) {
 		DuoManager m = active;
