@@ -5,7 +5,7 @@ import android.view.View;
 
 // A second-screen mod: decides what the second screen shows and how it reacts to touch.
 //
-// The host (DuoPresentation) owns the display, the window, the lifecycle, the status polling and
+// The host (DuoScreen) owns the display, the window, the lifecycle, the status polling and
 // the input bridge. A mod only builds a view and reacts to callbacks, all on the UI thread.
 // Lifecycle of the active mod:
 //   onCreateView -> onStatus (repeatedly) ... -> onDestroyView

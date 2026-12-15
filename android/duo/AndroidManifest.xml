@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PPSSPP Duo, merged into AndroidManifest.xml for the duo flavor. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+	<application>
+		<!-- The second screen on display 0, when Swap screens puts the game on the other display. See DuoScreenActivity. -->
+		<activity
+			android:name="org.ppsspp.ppsspp.duo.DuoScreenActivity"
+			android:configChanges="locale|keyboard|keyboardHidden|navigation|uiMode|orientation|screenSize|screenLayout|smallestScreenSize|density"
+			android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
+			android:launchMode="singleInstance"
+			android:taskAffinity="org.ppsspp.ppssppduo.secondscreen"
+			android:excludeFromRecents="true"
+			android:resizeableActivity="true"
+			android:exported="false" />
+	</application>
+</manifest>

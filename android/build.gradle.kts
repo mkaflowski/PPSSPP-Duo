@@ -202,6 +202,8 @@ android {
 		// copy of normal/res).
 		create("duo") {
 			res.directories.add("duo/res")
+			// Merged into the main manifest: DuoScreenActivity.
+			manifest.srcFile("duo/AndroidManifest.xml")
 		}
 	}
 	productFlavors {

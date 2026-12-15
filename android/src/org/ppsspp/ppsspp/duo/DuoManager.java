@@ -18,12 +18,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-// Owns the second screen: picks the display, shows and dismisses the Presentation, and follows
-// display hotplug and the activity lifecycle. Driven by PpssppActivity, UI thread only.
+// Owns the second screen: picks the display, shows and dismisses it, and follows display hotplug and
+// the activity lifecycle. Driven by PpssppActivity, UI thread only.
 //
-// The Presentation is shown between onStart and onStop. It survives onPause, so a dialog or a
-// permission prompt on the main screen doesn't blank the second one.
-public final class DuoManager implements DisplayManager.DisplayListener, DuoPresentation.Listener {
+// The second screen is a Presentation where the display takes one (FLAG_PRESENTATION), else
+// DuoScreenActivity: that's display 0 when Swap screens has put the game on the other display.
+// It's shown between onStart and onStop and survives onPause, so a dialog or a permission prompt on
+// the main screen doesn't blank it.
+public final class DuoManager implements DisplayManager.DisplayListener, DuoScreen.Listener {
 	private static final String TAG = "PPSSPPDuo";
 	// Display events come in bursts (added, then changed a few times while the panel powers up).
 	private static final long REFRESH_DEBOUNCE_MS = 300;
@@ -37,6 +39,15 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 	// display event; it's cleared when the setting changes or a display comes or goes.
 	private static int moveAttemptedTo = -1;
 
+	// How long DuoScreenActivity gets to come up before we count the display as failed.
+	private static final long ACTIVITY_START_TIMEOUT_MS = 3000;
+	// Times DuoScreenActivity may be put back after something else covered it, before we leave
+	// display 0 alone. Reset by display and settings changes.
+	private static final int MAX_ACTIVITY_RESTORES = 3;
+
+	// The manager of the started PpssppActivity, which DuoScreenActivity reports to.
+	private static DuoManager active;
+
 	private final Activity activity;
 	private final DisplayManager displayManager;
 	private final DuoSettings settings;
@@ -46,9 +57,102 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 	// Displays that threw on show(). Cleared when displays are added or removed.
 	private final Set<Integer> failedDisplays = new HashSet<>();
 
-	private DuoPresentation presentation;
+	// What shows the second screen now, or null.
+	private Shown shown;
 	private boolean started;
 	private boolean paused;
+	private int activityRestores;
+
+	// The second screen, in whichever window has it.
+	private interface Shown {
+		int displayId();
+		boolean isShowing();
+		void close();
+		void onHostPause();
+		void onHostResume();
+	}
+
+	private final class PresentationShown implements Shown {
+		final DuoPresentation presentation;
+
+		PresentationShown(DuoPresentation presentation) {
+			this.presentation = presentation;
+		}
+
+		@Override
+		public int displayId() {
+			return presentation.getDisplay().getDisplayId();
+		}
+
+		@Override
+		public boolean isShowing() {
+			return presentation.isShowing();
+		}
+
+		@Override
+		public void close() {
+			try {
+				presentation.dismiss();
+			} catch (IllegalArgumentException e) {
+				// The window is already gone (display removed under us).
+				Log.w(TAG, "dismiss: " + e);
+			}
+		}
+
+		@Override
+		public void onHostPause() {
+			presentation.getScreen().onHostPause();
+		}
+
+		@Override
+		public void onHostResume() {
+			presentation.getScreen().onHostResume();
+		}
+	}
+
+	// From the launch until DuoScreenActivity is gone. activity and screen are null until it's created.
+	private final class ActivityShown implements Shown {
+		final int displayId;
+		DuoScreenActivity activity;
+		DuoScreen screen;
+
+		ActivityShown(int displayId) {
+			this.displayId = displayId;
+		}
+
+		@Override
+		public int displayId() {
+			return displayId;
+		}
+
+		@Override
+		public boolean isShowing() {
+			return true;
+		}
+
+		@Override
+		public void close() {
+			handler.removeCallbacks(activityTimeoutRunnable);
+			if (activity != null) {
+				activity.closeFromManager();
+			}
+			// Still launching: attachScreenActivity turns it away, as we're no longer `shown`.
+		}
+
+		@Override
+		public void onHostPause() {
+			if (screen != null) {
+				screen.onHostPause();
+			}
+		}
+
+		@Override
+		public void onHostResume() {
+			if (screen != null) {
+				screen.onHostResume();
+			}
+		}
+	}
 
 	public DuoManager(Activity activity) {
 		this.activity = activity;
@@ -59,6 +163,8 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 
 	public void onStart() {
 		started = true;
+		active = this;
+		activityRestores = 0;
 		if (displayManager != null) {
 			displayManager.registerDisplayListener(this, handler);
 		}
@@ -72,19 +178,22 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 		}
 		handler.removeCallbacks(refreshRunnable);
 		dismiss();
+		if (active == this) {
+			active = null;
+		}
 	}
 
 	public void onPause() {
 		paused = true;
-		if (presentation != null) {
-			presentation.onHostPause();
+		if (shown != null) {
+			shown.onHostPause();
 		}
 	}
 
 	public void onResume() {
 		paused = false;
-		if (presentation != null) {
-			presentation.onHostResume();
+		if (shown != null) {
+			shown.onHostResume();
 		}
 	}
 
@@ -95,13 +204,15 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 	// g_Config.bDualScreen changed (System settings).
 	public void onConfigChanged() {
 		moveAttemptedTo = -1;
+		activityRestores = 0;
 		scheduleRefresh(0);
 	}
 
 	@Override
 	public void onDisplayConfigChanged() {
-		// Called from inside the presentation; don't dismiss it in the middle of a click handler.
+		// Called from inside the second screen; don't dismiss it in the middle of a click handler.
 		moveAttemptedTo = -1;
+		activityRestores = 0;
 		scheduleRefresh(0);
 	}
 
@@ -109,6 +220,7 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 	public void onDisplayAdded(int displayId) {
 		failedDisplays.clear();
 		moveAttemptedTo = -1;
+		activityRestores = 0;
 		scheduleRefresh(REFRESH_DEBOUNCE_MS);
 	}
 
@@ -116,6 +228,7 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 	public void onDisplayRemoved(int displayId) {
 		failedDisplays.clear();
 		moveAttemptedTo = -1;
+		activityRestores = 0;
 		scheduleRefresh(REFRESH_DEBOUNCE_MS);
 	}
 
@@ -162,11 +275,10 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 			? DuoDisplayPicker.candidates(displayManager, activityDisplayId(), settings.getPreferredDisplay(), failedDisplays)
 			: java.util.Collections.emptyList();
 
-		if (presentation != null) {
-			Display current = presentation.getDisplay();
+		if (shown != null) {
 			boolean stillBest = !candidates.isEmpty()
-				&& candidates.get(0).getDisplayId() == current.getDisplayId()
-				&& presentation.isShowing();
+				&& candidates.get(0).getDisplayId() == shown.displayId()
+				&& shown.isShowing();
 			if (stillBest) {
 				return;
 			}
@@ -240,11 +352,16 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 
 	private boolean show(Display display) {
 		Log.i(TAG, "Showing second screen on " + DuoDisplayPicker.describe(display));
+		if ((display.getFlags() & Display.FLAG_PRESENTATION) == 0) {
+			// The system turns a Presentation away from this display (always display 0).
+			return showActivity(display);
+		}
 		DuoPresentation p = new DuoPresentation(activity, display, settings, mods, this);
+		PresentationShown s = new PresentationShown(p);
 		p.setOnDismissListener(dialog -> {
 			// Also fires when the system dismisses us (display removed).
-			if (presentation == dialog) {
-				presentation = null;
+			if (shown == s) {
+				shown = null;
 				if (started) {
 					scheduleRefresh(REFRESH_DEBOUNCE_MS);
 				}
@@ -256,24 +373,88 @@ public final class DuoManager implements DisplayManager.DisplayListener, DuoPres
 			Log.w(TAG, "Display " + display.getDisplayId() + " refused the second screen: " + e);
 			return false;
 		}
-		presentation = p;
+		shown = s;
 		if (paused) {
-			p.onHostPause();
+			s.onHostPause();
 		}
 		return true;
 	}
 
-	private void dismiss() {
-		if (presentation == null) {
+	private boolean showActivity(Display display) {
+		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+			// No way to pick the display.
+			return false;
+		}
+		if (activityRestores > MAX_ACTIVITY_RESTORES) {
+			return false;
+		}
+		ActivityShown s = new ActivityShown(display.getDisplayId());
+		try {
+			Intent intent = new Intent(activity, DuoScreenActivity.class);
+			intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+			ActivityOptions options = ActivityOptions.makeBasic();
+			options.setLaunchDisplayId(display.getDisplayId());
+			activity.startActivity(intent, options.toBundle());
+		} catch (RuntimeException e) {
+			// SecurityException if the system won't launch on that display.
+			Log.w(TAG, "Couldn't start the second screen on display " + display.getDisplayId() + ": " + e);
+			return false;
+		}
+		shown = s;
+		handler.removeCallbacks(activityTimeoutRunnable);
+		handler.postDelayed(activityTimeoutRunnable, ACTIVITY_START_TIMEOUT_MS);
+		return true;
+	}
+
+	// The launch went nowhere: try another display.
+	private final Runnable activityTimeoutRunnable = () -> {
+		if (shown instanceof ActivityShown && ((ActivityShown)shown).activity == null) {
+			Log.w(TAG, "The second screen didn't start on display " + shown.displayId());
+			failedDisplays.add(shown.displayId());
+			shown = null;
+			refresh();
+		}
+	};
+
+	// From DuoScreenActivity.onCreate. The screen to show, or null if we didn't ask for that activity.
+	static DuoScreen attachScreenActivity(DuoScreenActivity screenActivity) {
+		DuoManager m = active;
+		if (m == null || !(m.shown instanceof ActivityShown)) {
+			return null;
+		}
+		ActivityShown s = (ActivityShown)m.shown;
+		if (s.activity != null) {
+			return null;
+		}
+		m.handler.removeCallbacks(m.activityTimeoutRunnable);
+		s.activity = screenActivity;
+		s.screen = new DuoScreen(screenActivity, m.settings, m.mods, m);
+		if (m.paused) {
+			s.screen.onHostPause();
+		}
+		return s.screen;
+	}
+
+	// From DuoScreenActivity.onDestroy.
+	static void screenActivityGone(DuoScreenActivity screenActivity, boolean closedByManager) {
+		DuoManager m = active;
+		if (m == null || !(m.shown instanceof ActivityShown) || ((ActivityShown)m.shown).activity != screenActivity) {
 			return;
 		}
-		DuoPresentation p = presentation;
-		presentation = null;
-		try {
-			p.dismiss();
-		} catch (IllegalArgumentException e) {
-			// The window is already gone (display removed under us).
-			Log.w(TAG, "dismiss: " + e);
+		m.shown = null;
+		if (!closedByManager && m.started) {
+			// Covered by Home or another app: put it back, a few times.
+			m.activityRestores++;
+			m.scheduleRefresh(1000);
 		}
+	}
+
+	private void dismiss() {
+		if (shown == null) {
+			return;
+		}
+		Shown s = shown;
+		shown = null;
+		s.close();
 	}
 }
